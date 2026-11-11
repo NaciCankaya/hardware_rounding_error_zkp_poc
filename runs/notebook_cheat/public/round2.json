@@ -1,0 +1,35 @@
+{
+ "replay_reproduces_round1_root": true,
+ "r1_rebuild_seconds_cpu": 0.13011574745178223,
+ "tokens": {
+  "200": {
+   "root": "21739fdd352cb3ad2e539922fbb8a29326350aa38324718b627a5294d64c3f00",
+   "key_commitment": "4522dc2eb141de3e760d1d268eafdb38abad7da62610afeacbd8823f5d4110f7",
+   "groups": 5186,
+   "leaves": 2735978,
+   "chunks": 18086,
+   "data_bytes": 15563776,
+   "tree_bytes_kept": 367968,
+   "hash_seconds_python": 0.22383975982666016,
+   "fa2_replay_seconds": 1.0557291507720947,
+   "fa2_heads_differing_from_hardware": 0,
+   "fa2_interior_bytes": 10020096,
+   "hash_seconds_gpu_estimate": 4.1545810401383664e-05
+  },
+  "435": {
+   "root": "b5c256ee3afe2add97153ddd2e73f7e2358dc02fd67295f05f1b967ce8d2489e",
+   "key_commitment": "e1f872ff12c585a52675dff8a047634ea9a7660be8f4f3a3f73c1fe5e769e325",
+   "groups": 5186,
+   "leaves": 3298154,
+   "chunks": 28454,
+   "data_bytes": 27145984,
+   "tree_bytes_kept": 441696,
+   "hash_seconds_python": 0.25796961784362793,
+   "fa2_replay_seconds": 2.0139894485473633,
+   "fa2_heads_differing_from_hardware": 0,
+   "fa2_interior_bytes": 21602304,
+   "hash_seconds_gpu_estimate": 7.246325727272061e-05
+  }
+ },
+ "gpu_blake3_bytes_per_second": 374617220115.2118
+}

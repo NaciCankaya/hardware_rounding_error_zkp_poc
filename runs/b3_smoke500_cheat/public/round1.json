@@ -1,0 +1,48 @@
+{
+ "root": "c5f64f86f4b624b1ac6c72f1694ee28a770c51b8ab7f37cbd1d4f61451337508",
+ "kernel_error_flag": 0,
+ "bounds_checked_kernel_same_root": true,
+ "repeat_roots_identical": true,
+ "data_bytes": 76290048,
+ "forward_seconds": 0.026070451736450194,
+ "forward_keeping_tensors_seconds": 0.026689910888671876,
+ "serve_seconds": 0.027162504196166993,
+ "hash_gpu_seconds_median": 0.000204352006316185,
+ "hash_gpu_seconds_min": 0.00020291200280189513,
+ "hash_gpu_bytes_per_second": 373326640512.4485,
+ "key_commitment": "93b43604ec8878c6674cd5bea87d6d71e590ba1a66619ab2dfe1f10e5ca41488",
+ "chunks": 74502,
+ "kernels": {
+  "down_proj": [
+   "nvjet_sm90_tst_80x128_64x8_2x1_v_bz_TNN"
+  ],
+  "gate_proj": [
+   "nvjet_sm90_tst_320x128_64x3_1x2_h_bz_coopB_TNT"
+  ],
+  "k_proj": [
+   "nvjet_sm90_tst_64x64_64x13_1x2_h_bz_TNT"
+  ],
+  "lm_head": [
+   "Memset +nvjet_sm90_tst_128x256_64x4_2x1_v_bz_coopA_TNN"
+  ],
+  "o_proj": [
+   "nvjet_sm90_tst_80x128_64x8_2x1_v_bz_TNN"
+  ],
+  "q_proj": [
+   "nvjet_sm90_tst_128x128_64x6_1x2_h_bz_TNT"
+  ],
+  "up_proj": [
+   "nvjet_sm90_tst_320x128_64x3_1x2_h_bz_coopB_TNT"
+  ],
+  "v_proj": [
+   "nvjet_sm90_tst_64x64_64x13_1x2_h_bz_TNT"
+  ],
+  "fa2": [
+   "flash::flash_fwd_kernel"
+  ],
+  "in_emulator_domain": true
+ },
+ "gpu": "NVIDIA H100 80GB HBM3",
+ "M": 500,
+ "first_tokens": "Call me Ishmael. Some years ago\u2014never mind how long precisely\u2014"
+}

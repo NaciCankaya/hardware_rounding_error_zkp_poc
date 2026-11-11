@@ -1,0 +1,574 @@
+"""The two-round protocol.  Each phase is a function on a run directory, so it can be called from the
+notebook, from the command line, or from a Slurm job:
+
+  prover    serve       GPU   prefill; commit R1 (hidden state + key/value rows of every token)
+  verifier  challenge1        pick tokens
+  prover    replay      GPU   rerun the prefill, keep the challenged tokens' interior rows
+  prover    commit2           FA2 interiors through the emulator; commit R2 per challenged token
+
+Every commitment (W, R1, R0, R2) is one keyed BLAKE3 hash of one message (poc/b3commit.py).
+  verifier  challenge2        pick elements
+  prover    prove             one (placeholder) proof per sampled element
+  verifier  verify            check every proof against the public roots
+
+run_dir/public is what the verifier sees; run_dir/private is the prover's.
+"""
+import json
+import math
+import os
+import pickle
+import time
+
+import numpy as np
+
+from . import b3commit as BC
+from . import config
+from . import blake3 as B3
+from . import layer0 as L0
+from . import r1 as R1
+from . import rope as RP
+from . import placeholder, sampling
+from . import slices as S
+
+DEFAULTS = {
+    "model": "Qwen/Qwen3-4B",
+    "gpu_profile": "H100",
+    "seq_len": 500,
+    "text_file": "data/moby_dick.txt",            # paths in a config are relative to the repository root
+    "text_offset": 26774,
+    "weights_dir": "runs/weights_qwen3_4b",
+    "n_tokens": 2,              # tokens challenged in round one
+    "phi": 0.001,               # fraction of a challenged token's work that gets proven
+    "weighting": "work",        # work | bits | uniform | combined (max of the work and the bits rule)
+    "phi_bits": 0.033,          # combined weighting: fraction of a challenged token's output bits sampled (3.3% ~ plain bits weighting at phi 0.1%)
+    "r1_kv": True,              # False: protocol variant without key/value rows in round one (they move to R2)
+    "context_len": 0,           # > 0: the request continues an earlier one whose KV cache (this many tokens of the
+                                # same text, committed by that request's round one, "R0") it reads
+    "evasion": 0.2,             # cheater's allowed chance of going undetected, for the reported bound
+    "min_per_kind": 0,          # test aid: also sample this many elements of every kind
+    "verifier_seed": 1,
+    "force_tokens": [],         # test aid: always challenge these tokens
+    "force_elements": [],       # test aid: always sample these element specs (in every challenged token)
+    "cheat": None,              # dishonest prover: {"layer", "module", "token", "index", "bit"}
+    "cheat_prefix": None,       # dishonest prover: {"text": ..., "mode": "shared" | "per_challenge"}: computes with
+                                # the first tokens replaced by this hidden text, while committing the declared token
+                                # ids.  per_challenge (needs r1_kv False): each challenged token is shown its own
+                                # history, the declared text's run for prefix positions, the hidden run otherwise
+    "layer0_checks": 0,         # verifier: layer-0 spot checks on tokens drawn from the whole sequence (poc/layer0.py)
+}
+MIN_SEQ = 385                   # below this FA2 uses split-KV kernels on H100 (32 heads), outside the emulator
+
+
+# ============================================================
+# Files
+# ============================================================
+def _p(run, *parts):
+    path = os.path.join(run, *parts)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
+
+
+def _dump(run, name, obj):
+    with open(_p(run, "public", name), "w") as f:
+        json.dump(obj, f, indent=1)
+    return obj
+
+
+def load(run, name):
+    with open(os.path.join(run, "public", name)) as f:
+        return json.load(f)
+
+
+def init(run, **overrides):
+    cfg = {**DEFAULTS, **overrides}
+    assert cfg["seq_len"] >= MIN_SEQ, f"seq_len must be >= {MIN_SEQ} on H100 (FA2 split-KV below that)"
+    assert cfg["context_len"] % S.BLOCK == 0, f"context_len must be a multiple of {S.BLOCK}"
+    assert not cfg["context_len"] or (cfg["r1_kv"] and not cfg["cheat"] and not cfg["cheat_prefix"]
+                                      and not cfg["layer0_checks"]), "context_len: honest prover with KV in R1 only"
+    _dump(run, "config.json", cfg)
+    key_path = _p(run, "private", "prover_key.bin")
+    if not os.path.exists(key_path):
+        with open(key_path, "wb") as f:
+            f.write(os.urandom(32))
+    return cfg
+
+
+def _ids(cfg, tok):
+    """(declared token ids, token ids actually computed, hidden prefix length); the two differ only for
+    the hidden-prefix prover."""
+    from . import gpu
+    ids = gpu.tokenize(tok, config.path(cfg["text_file"]), cfg["text_offset"], cfg["seq_len"])
+    cp = cfg.get("cheat_prefix")
+    if not cp:
+        return ids, ids, 0
+    import torch
+    hidden = tok(cp["text"], return_tensors="pt", add_special_tokens=False)["input_ids"].to(ids.device)
+    assert hidden.shape[1] < ids.shape[1]
+    return ids, torch.cat([hidden, ids[:, hidden.shape[1]:]], 1), hidden.shape[1]
+
+
+def _per_challenge(cfg):
+    cp = cfg.get("cheat_prefix") or {}
+    if cp.get("mode") == "per_challenge":
+        assert not cfg.get("r1_kv", True), "per-challenge histories need the variant without KV rows in round one"
+        return True
+    return False
+
+
+def _key(run):
+    with open(os.path.join(run, "private", "prover_key.bin"), "rb") as f:
+        return f.read()
+
+
+def _dims(cfg):
+    return S.Dims()
+
+
+# ============================================================
+# Commitments
+# ============================================================
+def commit(k, layout, get, keep_from=BC.KEEP_FROM):
+    """Hierarchical keyed BLAKE3 commitment of the groups' values (get(name) -> array): one hash per
+    group, one over the group digests.  Returns (tree, stats)."""
+    t0 = time.time()
+    tree = BC.HierTree(layout, get, k, keep_from)
+    return tree, {"root": tree.root, "key_commitment": BC.key_commitment(k), "groups": len(layout.groups),
+                  "leaves": sum(n for n, _, _ in layout.groups.values()), "chunks": tree.n_chunks(),
+                  "data_bytes": layout.data_bytes, "tree_bytes_kept": tree.stored_bytes(),
+                  "hash_seconds_python": time.time() - t0}
+
+
+def r2_getter(rows, fa2, d, hist=None, t=None):
+    """rows: this token's interior rows (name -> [L, ...]); fa2: its FA2 interiors (kind -> [L, heads, ...]);
+    hist: the key/value rows it reads ({"k", "v"}: [L, M, kvh, D]), committed in R2 only without KV in R1."""
+    def get(name):
+        if name[:2] in ("k/", "v/"):
+            kind, l, g = name.split("/")
+            return hist[kind][int(l), :t + 1, int(g)]
+        if name in ("embed", "final_norm"):
+            return rows[name][None]
+        if name == "logits":
+            return rows[name]
+        l, rest = name[1:].split("/", 1)
+        l = int(l)
+        if rest.startswith("fa2/"):
+            _, h, kind = rest.split("/")
+            return fa2(l, int(h))[kind] if callable(fa2) else fa2[kind][l, int(h)]
+        a = rows[rest][l]
+        return a[None] if rest in ("rms1", "rms2") else a.reshape(-1) if rest == "q_rope" else a
+    return get
+
+
+class FA2Rows:
+    """The prover's FA2 interiors of one challenged token, recomputed with the emulator per (layer, head)
+    when an opening needs them (they are not stored).  Sampled elements come in layer/head order, so a
+    small cache serves the consecutive openings of one head."""
+
+    def __init__(self, E, d, t, rows, hist, keep=64):
+        self.E, self.d, self.t, self.rows, self.hist, self.keep, self.cache = E, d, t, rows, hist, keep, {}
+        self.recomputed = 0
+
+    def __call__(self, l, h):
+        if (l, h) not in self.cache:
+            if len(self.cache) >= self.keep:
+                self.cache.pop(next(iter(self.cache)))
+            d, m = self.d, self.t + 1
+            g = h // (d.heads // d.kv_heads)
+            r = S.fa2_row(self.E, self.rows["q_rope"][l, h], self.hist["k"][l, :m, g], self.hist["v"][l, :m, g],
+                          d.scale_log2)
+            assert np.array_equal(r["out"], self.rows["fa2_out"][l, h]), (l, h)
+            self.cache[(l, h)] = r
+            self.recomputed += 1
+        return self.cache[(l, h)]
+
+
+def fa2_interiors(E, d, t, rows, r1):
+    """Replay FA2 for one token with the emulator, one row per (layer, head).  Returns the interior
+    arrays and how many head outputs differ from the hardware's (must be 0)."""
+    m, c = t + 1, d.scale_log2
+    out = {"score": np.zeros((d.layers, d.heads, m), S.F4), "soft": np.zeros((d.layers, d.heads, m), S.SOFT),
+           "state": np.zeros((d.layers, d.heads, S.n_tiles(m), 2), S.F4),
+           "acc": np.zeros((d.layers, d.heads, S.n_blocks(m), d.head_dim), S.F4)}
+    bad = 0
+    for l in range(d.layers):
+        for h in range(d.heads):
+            g = h // (d.heads // d.kv_heads)
+            r = S.fa2_row(E, rows["q_rope"][l, h], r1["k"][l, :m, g], r1["v"][l, :m, g], c)
+            for kind in out:
+                out[kind][l, h] = r[kind]
+            bad += int(not np.array_equal(r["out"], rows["fa2_out"][l, h]))
+    return out, bad
+
+
+# ============================================================
+# Prover phases
+# ============================================================
+def commit_weights(cfg):
+    """Once per model: the public weights root."""
+    from . import weights
+    d = config.path(cfg["weights_dir"])
+    os.makedirs(d, exist_ok=True)
+    key_path = os.path.join(d, "weights_key.bin")
+    if not os.path.exists(key_path):
+        with open(key_path, "wb") as f:
+            f.write(os.urandom(32))
+    stats = weights.commit(cfg["model"], _dims(cfg), open(key_path, "rb").read(), os.path.join(d, "tree.pkl"))
+    with open(os.path.join(d, "root.json"), "w") as f:
+        json.dump(stats, f, indent=1)
+    return stats
+
+
+def serve(run, loaded=None):
+    """GPU.  The prefill a client would get, plus the round-one commitment."""
+    from . import gpu
+    cfg = load(run, "config.json")
+    tok, model = loaded or gpu.load(cfg["model"])
+    if cfg.get("context_len"):
+        return _serve_ctx(run, cfg, tok, model)
+    ids, used, P = _ids(cfg, tok)
+    kern = gpu.kernels(model, used)
+    key = R1.key(_key(run))
+    patch = None
+    if _per_challenge(cfg):                               # commit the declared text's states for the prefix positions
+        hA = gpu.last_hidden(model, ids)
+        patch = lambda h: __import__("torch").cat([hA[:P], h[P:]])
+    hs = gpu.cheat_hooks(model, cfg["cheat"])             # the dishonest prover's flipped bit, if any
+    try:
+        stats = gpu.time_round1(model, used, key, commit_ids=ids, kv=cfg.get("r1_kv", True), hidden_patch=patch)
+    finally:
+        for h in hs:
+            h.remove()
+    stats.update(key_commitment=R1.key_commitment(key), chunks=stats["data_bytes"] // R1.CH, kernels=kern,
+                 gpu=__import__("torch").cuda.get_device_name(0), M=cfg["seq_len"], first_tokens=tok.decode(ids[0, :16]),
+                 weights=_weights_pub(cfg))
+    return _dump(run, "round1.json", stats)
+
+
+def _weights_pub(cfg):
+    """The weights commitment (root, key commitment) in force when round one is committed."""
+    w = json.load(open(os.path.join(config.path(cfg["weights_dir"]), "root.json")))
+    return {"root": w["root"], "key_commitment": w["key_commitment"]}
+
+
+def _ctx_ids(cfg, tok):
+    """(context ids [1, C], this request's ids [1, N]): one text, the first C tokens served earlier."""
+    from . import gpu
+    C, N = cfg["context_len"], cfg["seq_len"]
+    ids = gpu.tokenize(tok, config.path(cfg["text_file"]), cfg["text_offset"], C + N)
+    return ids[:, :C], ids[:, C:]
+
+
+def _serve_ctx(run, cfg, tok, model):
+    """The earlier request (C tokens, its own round one R0), then this request: N new tokens reading the
+    earlier request's KV cache, committing only their own rows (R1)."""
+    from . import gpu
+    import torch
+    C = cfg["context_len"]
+    ctx_ids, ids = _ctx_ids(cfg, tok)
+    k0, k1 = R1.key(_key(run), "R0"), R1.key(_key(run))
+    prior = gpu.time_round1(model, ctx_ids, k0)
+    prior.update(key_commitment=R1.key_commitment(k0), chunks=prior["data_bytes"] // R1.CH, M=C,
+                 kernels=gpu.kernels(model, ctx_ids))
+    past = gpu.prefill_cache(model, ctx_ids)
+    kern = gpu.kernels(model, ids, past)
+    stats = gpu.time_round1(model, ids, k1, past=past, kv_from=C)
+    stats.update(key_commitment=R1.key_commitment(k1), chunks=stats["data_bytes"] // R1.CH, kernels=kern,
+                 gpu=torch.cuda.get_device_name(0), M=cfg["seq_len"], context=C, prior_request=prior,
+                 r0_root=prior["root"], r0_key_commitment=prior["key_commitment"],
+                 first_tokens=tok.decode(ids[0, :16]), weights=_weights_pub(cfg))
+    return _dump(run, "round1.json", stats)
+
+
+def _replay_ctx(run, cfg, tok, model, tokens):
+    from . import gpu
+    C = cfg["context_len"]
+    ctx_ids, ids = _ctx_ids(cfg, tok)
+    t0 = time.time()
+    r0, _, _ = gpu.run(model, ctx_ids)                    # the earlier request's round-one data
+    past = gpu.prefill_cache(model, ctx_ids)
+    r1, rope, rows = gpu.run(model, ids, rows=[t - C for t in tokens], past=past)   # k/v: all C + N positions
+    rope["offset"] = np.array(C)
+    np.savez(_p(run, "private", "r0.npz"), **r0)
+    np.savez(_p(run, "private", "r1.npz"), **r1)
+    np.savez(_p(run, "private", "rows.npz"), **rows)
+    np.savez(_p(run, "public", "rope.npz"), **rope)
+    return {"replay_seconds": time.time() - t0, "tokens": tokens}
+
+
+def replay(run, loaded=None):
+    """GPU.  Rerun the same prefill and keep the challenged tokens' interior rows."""
+    from . import gpu
+    cfg = load(run, "config.json")
+    tokens = load(run, "challenge1.json")["tokens"]
+    tok, model = loaded or gpu.load(cfg["model"])
+    if cfg.get("context_len"):
+        return _replay_ctx(run, cfg, tok, model, tokens)
+    ids, used, P = _ids(cfg, tok)
+    t0 = time.time()
+    r1, rope, rows = gpu.run(model, used, rows=tokens, cheat=cfg["cheat"])
+    r1["tokens"] = ids[0].cpu().numpy().astype(np.uint32)   # the declared ids (what round one committed)
+    if _per_challenge(cfg):
+        # Each challenged token gets its own history: the declared text's run if it lies in the prefix,
+        # the hidden run otherwise.  Round one held the declared run's states for the prefix positions.
+        r1A, _, rowsA = gpu.run(model, ids, rows=tokens)
+        r1["hidden"][:P] = r1A["hidden"][:P]
+        pick = [t < P for t in tokens]
+        for name in rows:
+            for i in range(len(tokens)):
+                if pick[i]:
+                    rows[name][i] = rowsA[name][i]
+        rows["hist_k"] = np.stack([(r1A if pick[i] else r1)["k"] for i in range(len(tokens))])
+        rows["hist_v"] = np.stack([(r1A if pick[i] else r1)["v"] for i in range(len(tokens))])
+    np.savez(_p(run, "private", "r1.npz"), **r1)
+    np.savez(_p(run, "private", "rows.npz"), **rows)
+    np.savez(_p(run, "public", "rope.npz"), **rope)        # cos/sin are public inputs
+    return {"replay_seconds": time.time() - t0, "tokens": tokens}
+
+
+def commit2(run):
+    """CPU.  Rebuild R1 (must reproduce the committed root), replay FA2 with the emulator, commit R2."""
+    from .emu import Emulator
+    cfg, d, key = load(run, "config.json"), _dims(load(run, "config.json")), _key(run)
+    tokens = load(run, "challenge1.json")["tokens"]
+    r1 = dict(np.load(os.path.join(run, "private", "r1.npz")))
+    rows = dict(np.load(os.path.join(run, "private", "rows.npz")))
+    t0 = time.time()
+    kv, C = cfg.get("r1_kv", True), cfg.get("context_len", 0)
+    tree1 = B3.Tree(R1.message(r1, d, cfg["seq_len"], kv, C), R1.key(key), BC.KEEP_FROM)   # CPU rebuild of the GPU's tree
+    s1 = {"root": tree1.root, "rebuild_seconds": time.time() - t0}
+    with open(_p(run, "private", "r1_tree.pkl"), "wb") as f:
+        pickle.dump(tree1, f)
+    extra = {}
+    if C:
+        r0 = dict(np.load(os.path.join(run, "private", "r0.npz")))
+        tree0 = B3.Tree(R1.message(r0, d, C), R1.key(key, "R0"), BC.KEEP_FROM)
+        with open(_p(run, "private", "r0_tree.pkl"), "wb") as f:
+            pickle.dump(tree0, f)
+        extra = {"replay_reproduces_r0_root": tree0.root == load(run, "round1.json")["r0_root"],
+                 "cache_equals_earlier_requests_rows": bool(np.array_equal(r0["k"], r1["k"][:, :C])
+                                                            and np.array_equal(r0["v"], r1["v"][:, :C]))}
+        del r0
+    E, out = Emulator(cfg["gpu_profile"]), {}
+    rate = load(run, "round1.json")["hash_gpu_bytes_per_second"]          # this run's GPU BLAKE3 rate
+    for i, t in enumerate(tokens):
+        rows_t = {k: v[i] for k, v in rows.items()}
+        hist = {"k": rows_t.pop("hist_k"), "v": rows_t.pop("hist_v")} if "hist_k" in rows_t else r1
+        t0 = time.time()
+        fa2, bad = fa2_interiors(E, d, t, rows_t, hist)
+        t_fa2 = time.time() - t0
+        stale = _p(run, "private", f"fa2_{t}.npz")             # interiors are no longer stored (FA2Rows recomputes)
+        if os.path.exists(stale):
+            os.remove(stale)
+        tree2, s2 = commit(BC.key(key, f"R2/{t}"), BC.groups_layout("R2", d, t, not kv), r2_getter(rows_t, fa2, d, hist, t))
+        with open(_p(run, "private", f"r2_tree_{t}.pkl"), "wb") as f:
+            pickle.dump(tree2, f)
+        fa2_bytes = sum(v.nbytes for v in fa2.values())
+        s2.update(fa2_replay_seconds=t_fa2, fa2_heads_differing_from_hardware=bad, fa2_interior_bytes=fa2_bytes,
+                  hash_seconds_gpu_estimate=s2["data_bytes"] / rate)
+        out[str(t)] = s2
+    return _dump(run, "round2.json", {"replay_reproduces_round1_root": s1["root"] == load(run, "round1.json")["root"],
+                                      "r1_rebuild_seconds_cpu": s1["rebuild_seconds"], **extra,
+                                      "tokens": out, "gpu_blake3_bytes_per_second": rate})
+
+
+class Prover:
+    """Opens committed leaves and produces one proof per sampled element."""
+
+    def __init__(self, run):
+        from .weights import Checkpoint
+        self.run, self.cfg = run, load(run, "config.json")
+        self.d, self.key = _dims(self.cfg), _key(run)
+        self.r1 = dict(np.load(os.path.join(run, "private", "r1.npz")))
+        self.rows = dict(np.load(os.path.join(run, "private", "rows.npz")))
+        self.tokens = load(run, "challenge1.json")["tokens"]
+        from .emu import Emulator
+        self.E = Emulator(self.cfg["gpu_profile"])
+        self.rope = dict(np.load(os.path.join(run, "public", "rope.npz")))
+        self.ck = Checkpoint(self.cfg["model"])
+        wd = config.path(self.cfg["weights_dir"])
+        wpub = json.load(open(os.path.join(wd, "root.json")))
+        self.trees = {"W": pickle.load(open(os.path.join(wd, "tree.pkl"), "rb")),
+                      "R1": pickle.load(open(os.path.join(run, "private", "r1_tree.pkl"), "rb"))}
+        r1pub = load(run, "round1.json")
+        self.roots = {"W": wpub["root"], "Wkey": wpub["key_commitment"], "R1": r1pub["root"], "R1key": r1pub["key_commitment"]}
+        self.kv, self.ctx = self.cfg.get("r1_kv", True), self.cfg.get("context_len", 0)
+        self.keys = {"W": BC.key(open(os.path.join(wd, "weights_key.bin"), "rb").read(), "W"), "R1": R1.key(self.key)}
+        r1msg = R1.message(self.r1, self.d, self.cfg["seq_len"], self.kv, self.ctx)
+        self.read = {"W": self.ck.group, "R1": lambda lo, hi: r1msg[lo:hi]}     # W, R2: group getters; R1, R0: bytes
+        if self.ctx:
+            r0msg = R1.message(dict(np.load(os.path.join(run, "private", "r0.npz"))), self.d, self.ctx)
+            self.keys["R0"], self.read["R0"] = R1.key(self.key, "R0"), (lambda lo, hi: r0msg[lo:hi])
+            self.trees["R0"] = pickle.load(open(os.path.join(run, "private", "r0_tree.pkl"), "rb"))
+            self.roots.update(R0=r1pub["r0_root"], R0key=r1pub["r0_key_commitment"])
+        for tree, root in [("W", "W"), ("R1", "R1")] + ([("R0", "R0")] if self.ctx else []):
+            assert self.trees[tree].root == self.roots[root], tree
+
+    def token(self, t):
+        i = self.tokens.index(t)
+        j = t - self.ctx                                   # row of the RoPE tables (they start at the context end)
+        self.tok = S.Token(self.d, self.cfg["seq_len"], t, self.rope["cos"][j], self.rope["sin"][j], self.kv, self.ctx)
+        rows_t = {k: v[i] for k, v in self.rows.items()}
+        hist = {"k": rows_t.pop("hist_k"), "v": rows_t.pop("hist_v")} if "hist_k" in rows_t else self.r1
+        self.fa2 = FA2Rows(self.E, self.d, t, rows_t, hist)
+        self.read["R2"] = r2_getter(rows_t, self.fa2, self.d, hist, t)
+        self.keys["R2"] = BC.key(self.key, f"R2/{t}")
+        self.trees["R2"] = pickle.load(open(os.path.join(self.run, "private", f"r2_tree_{t}.pkl"), "rb"))
+        r2pub = load(self.run, "round2.json")["tokens"][str(t)]
+        self.roots.update(R2=r2pub["root"], R2key=r2pub["key_commitment"])
+        assert self.trees["R2"].root == self.roots["R2"]
+        return self.tok
+
+    def open(self, ref):
+        tree, group, start, count = ref
+        fn = BC.open_hier if tree in ("W", "R2") else BC.open_leaves
+        return fn(self.trees[tree], self.read[tree], self.keys[tree], self.tok.layouts[tree], tree, group, start, count)
+
+    def layer0(self, j):
+        """Proof that the committed layer-0 key/value rows of token j follow from its committed token id."""
+        M = self.cfg["seq_len"]
+        assert self.kv, "layer-0 spot checks need the key/value rows in round one"
+        self.tok = S.Token(self.d, M, j, self.rope["cos"][j], self.rope["sin"][j])   # only W / R1 layouts used
+        tid = int(self.r1["tokens"][j])
+        witness = {"inputs": [self.open(r) for r in L0.input_refs(self.d, j, tid)],
+                   "outputs": [self.open(r) for r in L0.output_refs(self.d, j)], "token_id": tid}
+        statement = {"check": "layer0", "token": j, "M": M,
+                     "roots": {k: self.roots[k] for k in L0_ROOTS}}
+        return statement, placeholder.prove(statement, witness)
+
+    def prove(self, spec):
+        spec = tuple(spec)
+        aux = {"token_id": int(self.r1["tokens"][self.tok.t])} if spec[0] == "embed" else None
+        out = self.tok.output(spec)
+        witness = {"inputs": [self.open(r) for r in self.tok.inputs(spec, aux)],
+                   "output": self.open((out[0], out[1], out[2], 1)), "aux": aux}
+        statement = {"token": self.tok.t, "M": self.cfg["seq_len"], "element": list(spec), "roots": dict(self.roots)}
+        return statement, placeholder.prove(statement, witness)
+
+
+L0_ROOTS = ("W", "Wkey", "R1", "R1key")
+
+
+def prove(run):
+    P, t0, n, rec = Prover(run), time.time(), 0, 0
+    for t, specs in load(run, "challenge2.json")["elements"].items():
+        P.token(int(t))
+        proofs = [P.prove(s) for s in specs]
+        n += len(proofs)
+        rec += P.fa2.recomputed
+        with open(_p(run, "proofs", f"token_{t}.pkl"), "wb") as f:
+            pickle.dump(proofs, f)
+    l0 = load(run, "challenge2.json").get("layer0_tokens", [])
+    if l0:
+        with open(_p(run, "proofs", "layer0.pkl"), "wb") as f:
+            pickle.dump([P.layer0(j) for j in l0], f)
+    return {"proofs": n, "layer0_proofs": len(l0), "fa2_rows_recomputed": rec, "prove_seconds": time.time() - t0}
+
+
+# ============================================================
+# Verifier phases
+# ============================================================
+def challenge1(run):
+    cfg = load(run, "config.json")
+    rng = np.random.default_rng([cfg["verifier_seed"], 1])
+    forced = [int(t) for t in cfg["force_tokens"]]
+    C = cfg.get("context_len", 0)
+    pool = [t for t in range(C, C + cfg["seq_len"]) if t not in forced]
+    extra = rng.choice(pool, size=max(0, cfg["n_tokens"] - len(forced)), replace=False).tolist()
+    return _dump(run, "challenge1.json", {"tokens": sorted(forced + [int(t) for t in extra])})
+
+
+def _token(run, cfg, t):
+    rope = np.load(os.path.join(run, "public", "rope.npz"))
+    C = cfg.get("context_len", 0)
+    return S.Token(_dims(cfg), cfg["seq_len"], t, rope["cos"][t - C], rope["sin"][t - C], cfg.get("r1_kv", True), C)
+
+
+def challenge2(run):
+    cfg = load(run, "config.json")
+    rng = np.random.default_rng([cfg["verifier_seed"], 2])
+    elements, plans = {}, {}
+    for t in load(run, "challenge1.json")["tokens"]:
+        tok = _token(run, cfg, t)
+        pl = sampling.plan(tok, cfg["phi"], cfg["weighting"], cfg.get("phi_bits"))
+        specs = sampling.draw(tok, pl, rng, cfg["min_per_kind"])
+        specs = list(dict.fromkeys([tuple(s) for s in cfg["force_elements"]] + specs))
+        elements[str(t)] = [list(s) for s in specs]
+        plans[str(t)] = {k: pl[k] for k in ("lam", "lam_bits", "phi", "phi_bits", "weighting", "total_work", "elements",
+                                            "expected_elements", "proven_work_fraction", "sampled_bits_fraction",
+                                            "work_weighted_mean_element")}
+        plans[str(t)]["sampled"] = len(specs)
+        if cfg["weighting"] in ("bits", "combined"):
+            rate = cfg["n_tokens"] / cfg["seq_len"]
+            plans[str(t)]["falsifiable_bits_if_token_challenged"] = sampling.falsified_bits_bound(pl, cfg["evasion"])
+            plans[str(t)]["falsifiable_bits_overall"] = sampling.falsified_bits_bound(pl, cfg["evasion"], rate)
+        if cfg["weighting"] in ("work", "combined"):
+            rate = cfg["n_tokens"] / cfg["seq_len"]
+            plans[str(t)]["skippable_work_if_token_challenged"] = sampling.skipped_work_bound(pl, cfg["evasion"])
+            plans[str(t)]["skippable_work_overall"] = sampling.skipped_work_bound(pl, cfg["evasion"], rate)
+    l0 = []
+    if cfg.get("layer0_checks"):
+        rng0 = np.random.default_rng([cfg["verifier_seed"], 3])
+        l0 = sorted(int(j) for j in rng0.choice(cfg["seq_len"], size=min(cfg["layer0_checks"], cfg["seq_len"]), replace=False))
+    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "layer0_tokens": l0})
+
+
+def verify(run):
+    from .emu import Emulator
+    cfg = load(run, "config.json")
+    E, t0 = Emulator(cfg["gpu_profile"]), time.time()
+    r1pub = load(run, "round1.json")
+    wpub = json.load(open(os.path.join(config.path(cfg["weights_dir"]), "root.json")))
+    roots = {"W": wpub["root"], "Wkey": wpub["key_commitment"], "R1": r1pub["root"], "R1key": r1pub["key_commitment"]}
+    w_at_r1 = r1pub.get("weights")                       # recorded at round one (runs served before this: absent)
+    failures = []
+    if w_at_r1 is not None and w_at_r1 != {"root": roots["W"], "key_commitment": roots["Wkey"]}:
+        failures.append({"reason": "the weights commitment differs from the one in force at round one"})
+    if cfg.get("context_len"):
+        roots.update(R0=r1pub["r0_root"], R0key=r1pub["r0_key_commitment"])
+    r2 = load(run, "round2.json")["tokens"]
+    by_kind, n = {}, 0
+    rope = np.load(os.path.join(run, "public", "rope.npz"))
+    rope_ok, rope_bad, rope_amb = RP.check(rope["cos"], rope["sin"], offset=cfg.get("context_len", 0))   # its own tables
+    if not rope_ok:
+        failures.append({"reason": f"RoPE tables are not those of positions 0..M-1 ({rope_bad} entries differ)"})
+    for t, specs in load(run, "challenge2.json")["elements"].items():
+        tok = _token(run, cfg, int(t))
+        want = {**roots, "R2": r2[t]["root"], "R2key": r2[t]["key_commitment"]}
+        with open(os.path.join(run, "proofs", f"token_{t}.pkl"), "rb") as f:
+            proofs = pickle.load(f)
+        if [tuple(st["element"]) for st, _ in proofs] != [tuple(s) for s in specs]:
+            failures.append({"token": int(t), "reason": "proofs do not cover the challenged elements"})
+            continue
+        for statement, proof in proofs:
+            n += 1
+            kind = statement["element"][0]
+            ok, reason = (False, "statement names different commitment roots") if statement["roots"] != want \
+                else placeholder.verify(statement, proof, tok, E)
+            c = by_kind.setdefault(kind, [0, 0])
+            c[0] += 1
+            c[1] += int(not ok)
+            if not ok:
+                failures.append({"token": int(t), "element": statement["element"], "reason": reason})
+    l0_tokens = load(run, "challenge2.json").get("layer0_tokens", [])
+    l0 = [0, 0]
+    if l0_tokens:
+        with open(os.path.join(run, "proofs", "layer0.pkl"), "rb") as f:
+            l0_proofs = pickle.load(f)
+        if [st["token"] for st, _ in l0_proofs] != l0_tokens:
+            failures.append({"reason": "layer-0 proofs do not cover the challenged tokens"})
+        tok0 = _token(run, cfg, 0)
+        for statement, proof in l0_proofs:
+            j = statement["token"]
+            ok, reason = (False, "statement names different commitment roots") \
+                if statement["roots"] != {k: roots[k] for k in L0_ROOTS} \
+                else placeholder.verify_layer0(statement, proof, tok0, E, rope["cos"][j], rope["sin"][j])
+            l0[0] += 1
+            l0[1] += int(not ok)
+            if not ok:
+                failures.append({"token": j, "element": ["layer0", j], "reason": reason})
+    return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind,
+                                       "weights_root_recorded_at_round_one": w_at_r1 is not None,
+                                       "layer0_checks": l0, "layer0_tokens": l0_tokens,
+                                       "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
+                                       "failures": failures[:50], "n_failures": len(failures),
+                                       "verify_seconds": time.time() - t0})

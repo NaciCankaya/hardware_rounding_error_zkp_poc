@@ -1,0 +1,13 @@
+# Versions every result in this repository was produced with (Python 3.12.15, CUDA 13.0 runtime,
+# NVIDIA H100 80GB HBM3).  Bit-exact replay depends on the GPU kernels that run, so keep these.
+torch==2.13.0          # cu130 build
+transformers==5.12.1
+numpy==2.3.5
+numba==0.65.1
+safetensors==0.8.0
+huggingface_hub==1.33.0
+pytest==9.1.1
+# FlashAttention 2.8.3, built from source (tag v2.8.3) with nvcc 13.4.92, forward kernels only:
+# the local build removes the backward kernels from setup.py and replaces run_mha_bwd with an
+# error, nothing else.  Point POC_FA2_PATH at the build, or install it into the environment.
+# flash-attn==2.8.3

@@ -1,0 +1,138 @@
+"""Readable summaries of a run, and extrapolation of the commitment footprint to longer contexts."""
+import json
+import os
+import pickle
+
+from . import b3commit as BC
+from . import protocol as P
+from . import slices as S
+
+
+def _fmt_bytes(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def round1(run):
+    r = P.load(run, "round1.json")
+    M = r["M"]
+    if "prior_request" in r:
+        p = r["prior_request"]
+        print(f"earlier request  {p['M']} tokens, its own round one R0 {p['root'][:16]}…: {_fmt_bytes(p['data_bytes'])}; "
+              f"prefill {1e3 * p['forward_seconds']:.1f} ms, + commitment {1e3 * p['serve_seconds']:.1f} ms "
+              f"(+{100 * (p['serve_seconds'] / p['forward_seconds'] - 1):.2f}%), hash alone {1e3 * p['hash_gpu_seconds_median']:.2f} ms")
+        print(f"this request     reads the earlier request's {r['context']} cached positions; commits only its own rows")
+    print(f"round-one root   {r['root']}  (keyed BLAKE3; key commitment {r['key_commitment'][:16]}…)")
+    print(f"sequence         {M} tokens, starting {r['first_tokens']!r}")
+    print(f"committed        {_fmt_bytes(r['data_bytes'])} ({_fmt_bytes(r['data_bytes'] / M)} per token), "
+          f"{r['chunks']:,} BLAKE3 chunks, hashed in place on the GPU")
+    print(f"timing           plain prefill {1e3 * r['forward_seconds']:.1f} ms; prefill + commitment "
+          f"{1e3 * r['serve_seconds']:.1f} ms end to end (+{100 * (r['serve_seconds'] / r['forward_seconds'] - 1):.1f}%)")
+    print(f"GPU hash alone   {1e3 * r['hash_gpu_seconds_median']:.3f} ms median "
+          f"({r['hash_gpu_bytes_per_second'] / 1e12:.2f} TB/s); same root with bounds checks: "
+          f"{r['bounds_checked_kernel_same_root']}, error flag {r['kernel_error_flag']}")
+    print(f"kernels          inside the emulator's domain: {r['kernels']['in_emulator_domain']}")
+    for k, v in r["kernels"].items():
+        if k != "in_emulator_domain":
+            print(f"                   {k:<10} {', '.join(v)}")
+    return r
+
+
+def round2(run):
+    r = P.load(run, "round2.json")
+    print(f"replay reproduces the round-one root: {r['replay_reproduces_round1_root']} "
+          f"(CPU rebuild of the BLAKE3 tree: {r['r1_rebuild_seconds_cpu']:.1f} s)")
+    if "replay_reproduces_r0_root" in r:
+        print(f"replay reproduces the earlier request's root R0: {r['replay_reproduces_r0_root']}; "
+              f"KV cache equals that request's committed rows: {r['cache_equals_earlier_requests_rows']}")
+    for t, v in r["tokens"].items():
+        print(f"token {t}: root {v['root'][:16]}…  {_fmt_bytes(v['data_bytes'])} in {v['chunks']:,} BLAKE3 chunks "
+              f"({v['leaves']:,} leaves; FA2 interior {_fmt_bytes(v['fa2_interior_bytes'])}), tree kept {_fmt_bytes(v['tree_bytes_kept'])}; "
+              f"FA2 replay {v['fa2_replay_seconds']:.1f} s, "
+              f"{v['fa2_heads_differing_from_hardware']} of {S.Dims().layers * S.Dims().heads} heads differ from hardware; "
+              f"hashing {v['hash_seconds_python']:.1f} s numpy / {1e3 * v['hash_seconds_gpu_estimate']:.2f} ms at the GPU kernel's rate")
+    return r
+
+
+def challenge2(run):
+    c = P.load(run, "challenge2.json")
+    cfg = P.load(run, "config.json")
+    for t, pl in c["plans"].items():
+        extra = f", {100 * pl['sampled_bits_fraction']:.2f}% of its output bits" if "sampled_bits_fraction" in pl else ""
+        print(f"token {t}: {pl['sampled']:,} of {pl['elements']:,} elements sampled "
+              f"({pl['weighting']} weighting, {100 * pl.get('proven_work_fraction', pl['phi']):.2f}% of the token's work proven{extra})")
+        if "falsifiable_bits_overall" in pl:
+            print(f"   output bits a cheater can falsify with a {100 * cfg['evasion']:.0f}% chance of going undetected: "
+                  f"{pl['falsifiable_bits_if_token_challenged']:,.0f} if this token is challenged "
+                  f"(about {pl['falsifiable_bits_if_token_challenged'] / 16:,.0f} BF16 values)")
+        if "skippable_work_overall" in pl:
+            print(f"   work-weighted mean element: {pl['work_weighted_mean_element']:,.0f} multiply-accumulates")
+            print(f"   work a cheater can skip with a {100 * cfg['evasion']:.0f}% chance of going undetected: "
+                  f"{pl['skippable_work_if_token_challenged'] / 16e6:.2f}M block FMAs if this token is challenged, "
+                  f"{pl['skippable_work_overall'] / 16e6:.0f}M overall ({cfg['n_tokens']} of {cfg['seq_len']} tokens challenged; "
+                  f"one token is {pl['total_work'] / 16e6:.0f}M)")
+    return c
+
+
+def verdict(run):
+    v = P.load(run, "verdict.json")
+    print(f"ACCEPTED: {v['accepted']}   ({v['proofs_checked']:,} proofs checked in {v['verify_seconds']:.1f} s, {v['n_failures']} failed)")
+    print(f"   {'element kind':<12} {'checked':>8} {'failed':>7}")
+    for kind, (n, bad) in sorted(v["by_kind"].items(), key=lambda kv: -kv[1][0]):
+        print(f"   {kind:<12} {n:>8} {bad:>7}")
+    if v.get("layer0_checks", [0])[0]:
+        print(f"   {'layer-0 spot checks':<12} {v['layer0_checks'][0]:>8} {v['layer0_checks'][1]:>7}   (tokens {v['layer0_tokens']})")
+    if "rope_tables_ok" in v:
+        print(f"   RoPE tables equal the verifier's own: {v['rope_tables_ok']} ({v['rope_ambiguous_entries']} entries where both neighbours are accepted)")
+    for f in v["failures"][:10]:
+        print(f"   FAILED token {f.get('token')} element {f.get('element')}: {f['reason']}")
+    return v
+
+
+def one_proof(run, token, index=0):
+    """Size and shape of one statement and its (placeholder) proof."""
+    with open(os.path.join(run, "proofs", f"token_{token}.pkl"), "rb") as f:
+        st, proof = pickle.load(f)[index]
+    w = proof["witness"]
+    print("statement (public):", json.dumps({**st, "roots": {k: v[:16] + "…" for k, v in st["roots"].items()}}))
+    print(f"proof system: {proof['system']}")
+    for name, o in [(f"input {i}", o) for i, o in enumerate(w["inputs"])] + [("output", w["output"])]:
+        what = f"{o['tree']}:{o['group']}[{o['start']}:+{o['count']}]"
+        ch = f"{len(o['chunks'])} chunk(s), path {len(o['chunks'][0][2])}"
+        if o.get("rows"):
+            print(f"   {name:<8} {what:<26} {len(o['rows'])} row(s) of {len(o['rows'][0]):,} bytes; their digests: {ch}; "
+                  f"tensor digest: 1 chunk, path {len(o['top'][2])}")
+        elif "top" in o:
+            print(f"   {name:<8} {what:<26} tensor message: {ch}; tensor digest: 1 chunk, path {len(o['top'][2])}")
+        else:
+            print(f"   {name:<8} {what:<26} {ch}")
+    return st, proof
+
+
+def extrapolate(run, contexts=(500, 8000, 64000), r1_rate_run=None):
+    """Second-round footprint of one challenged token at other context lengths, from this run's
+    measured rates.  Data and chunk counts are exact; times scale the measured per-byte and per-key rates.
+    GPU hash times use this run's GPU BLAKE3 rate up to its own length and the rate of `r1_rate_run`
+    (a long run) beyond it, since the kernel is latency-bound on short messages."""
+    d = S.Dims()
+    r2, r1 = P.load(run, "round2.json"), P.load(run, "round1.json")
+    t, v = max(r2["tokens"].items(), key=lambda kv: int(kv[0]))
+    m0 = int(t) + 1
+    py_per_byte = v["hash_seconds_python"] / v["data_bytes"]
+    fa2_per_key = v["fa2_replay_seconds"] / m0
+    r1_rate = P.load(r1_rate_run or run, "round1.json")["hash_gpu_bytes_per_second"]
+    gpu_rate = lambda b: r1["hash_gpu_bytes_per_second"] if b <= r1["data_bytes"] else r1_rate
+    print(f"rates measured on token {t} of this run: numpy BLAKE3 {1 / py_per_byte / 1e6:.0f} MB/s, "
+          f"{1e3 * fa2_per_key:.2f} ms of FA2 replay per key position; "
+          f"GPU BLAKE3 {r1_rate / 1e12:.2f} TB/s (from {os.path.basename(os.path.normpath(r1_rate_run or run))})")
+    print(f"{'context':>8} {'R2 data':>10} {'R2 chunks':>10} {'tree kept':>10} {'R2 hash, GPU est.':>18} {'hash, this PoC':>15} "
+          f"{'FA2 replay':>11} {'R1 data (whole seq.)':>21} {'R1 hash, GPU est.':>18}")
+    for m in contexts:
+        data = BC.groups_layout("R2", d, m - 1).data_bytes
+        chunks = -(-data // BC.CH)
+        b1 = r1["data_bytes"] / r1["M"] * m
+        print(f"{m:>8} {_fmt_bytes(data):>10} {chunks / 1e3:>9.0f}k {_fmt_bytes(64 * chunks / 2 ** BC.KEEP_FROM):>10} "
+              f"{1e3 * data / gpu_rate(data):>15.2f} ms {py_per_byte * data:>13.1f} s {fa2_per_key * m:>9.0f} s "
+              f"{_fmt_bytes(b1):>21} {1e3 * b1 / gpu_rate(b1):>15.2f} ms")
