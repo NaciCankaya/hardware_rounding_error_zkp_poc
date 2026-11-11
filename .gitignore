@@ -1,0 +1,25 @@
+# Machine-specific settings (see poc/config.py)
+local.env
+
+# Runs: only the verifier-side outputs are kept (configs, roots, challenges, verdicts).
+# private/ holds the prover's keys and data; proofs/ and logs/ are large and regenerated.
+/runs/*/*
+!/runs/*/public/
+!/runs/weights_qwen3_4b/root.json
+# runs from before the keyed-BLAKE3 commitments, not cited anywhere
+/runs/smoke500/
+/runs/smoke500_cheat/
+/runs/smoke8000/
+/runs/ctx_smoke/
+
+# Hardware tables (built by scripts/make_h100_tables.py), builds, caches
+/tables/
+/build/
+/logs/
+/attack/
+__pycache__/
+*.pyc
+*.nbi
+*.nbc
+.ipynb_checkpoints/
+.pytest_cache/

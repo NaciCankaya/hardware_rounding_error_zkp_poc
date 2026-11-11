@@ -1,0 +1,45 @@
+{
+ "accepted": true,
+ "proofs_checked": 1901,
+ "by_kind": {
+  "gemm": [
+   1697,
+   0
+  ],
+  "rms": [
+   1,
+   0
+  ],
+  "rope": [
+   2,
+   0
+  ],
+  "fa2_value": [
+   17,
+   0
+  ],
+  "lm_head": [
+   164,
+   0
+  ],
+  "fa2_score": [
+   19,
+   0
+  ],
+  "fa2_soft": [
+   1,
+   0
+  ]
+ },
+ "weights_root_recorded_at_round_one": true,
+ "layer0_checks": [
+  0,
+  0
+ ],
+ "layer0_tokens": [],
+ "rope_tables_ok": true,
+ "rope_ambiguous_entries": 6,
+ "failures": [],
+ "n_failures": 0,
+ "verify_seconds": 3.7132394313812256
+}

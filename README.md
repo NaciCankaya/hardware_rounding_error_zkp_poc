@@ -1,2 +1,386 @@
-# hardware_rounding_error_zkp_poc
-Floating-point founding errors produced by ML hardware are understandable and predictable, with full-software emulation. The PoC for this can be found in this repo: https://github.com/NaciCankaya/hardware_rounding_error_predictor and is documented in this paper: https://arxiv.org/abs/2606.00279
+# Sampled replay of GPU inference — everything except the zero-knowledge proof
+
+Floating-point rounding errors produced by ML hardware are understandable and predictable, with
+full-software emulation. The emulator and its validation are in
+[hardware_rounding_error_predictor](https://github.com/NaciCankaya/hardware_rounding_error_predictor),
+documented in [arXiv:2606.00279](https://arxiv.org/abs/2606.00279). This repository builds a
+verification protocol on it.
+
+A proof of concept for verifying GPU inference bit for bit by sampling: the prover commits to its
+computation, the verifier samples small pieces of it, and each sampled piece is proven to be
+exactly what the hardware and software stack computes. The proof itself is a **placeholder**
+(`poc/placeholder.py`); everything around it is real.
+
+**Scenario:** prefill inference, Qwen3-4B, one H100, stock HuggingFace transformers with cuBLAS and
+FlashAttention-2 2.8.3, batch 1. Decode is out of scope.
+
+Start with `poc.ipynb`. It runs the whole protocol and is checked in with its outputs.
+
+## Protocol
+
+| | Who | Where | What |
+|---|---|---|---|
+| 0 | prover | CPU, once per model, before any request | Commit the weights (**W**: one commitment per weight row, per tensor, and for the model). The root is public from then on; round one records which W root was in force. |
+| 1 | prover | GPU | Prefill. Commit, for every token, the last-layer hidden state and its FlashAttention key and value rows in every layer (**R1**: one keyed BLAKE3 hash, computed on the GPU over these tensors in place). |
+| 2 | verifier | | Challenge tokens (uniformly). |
+| 3 | prover | GPU, then CPU | Rerun the prefill, keep the challenged tokens' rows, and rebuild R1's BLAKE3 tree on the CPU (it must reproduce the root). Recompute FlashAttention's interior with the emulator. Commit every interior value of each challenged token (tree **R2**, one per token). |
+| 4 | verifier | | Challenge elements, each with probability proportional to its work; and, optionally, layer-0 spot checks on tokens drawn from the whole sequence. |
+| 5 | prover | CPU | One proof per sampled element (**placeholder**). |
+| 6 | verifier | CPU | Check every proof against the roots of W, R1 and R2 (W: the root recorded at round one), and the RoPE tables against its own. |
+
+Why R1 holds keys and values: a token's forward pass reads the keys and values of every earlier
+token in every layer. If they were committed only after the challenge, the prover could choose them
+then.
+
+## Commitments
+
+**Every hash is standard keyed BLAKE3** (`poc/b3commit.py`, `poc/blake3.py`). BLAKE3 is itself a
+Merkle tree over 1024-byte chunks, so an opening of a hashed message is the chunk(s) holding the
+requested values plus their BLAKE3 path (sibling chaining values). Each commitment (W, R1, R2, and
+an earlier request's R0) has its own 32-byte key, `SHAKE-256(secret ‖ tag)` with tags `W`, `R1`,
+`R0`, `R2/<token>`, used at every level of that commitment; the key hides the committed values, and
+its unkeyed BLAKE3 hash (the key commitment) is published next to the root. A proof shows that its
+openings hash to the root under a key that hashes to the key commitment. BF16 values are stored as
+their 16-bit patterns, FP32 as IEEE bits. The circuit needs one hash function: the BLAKE3
+compression. Opening one chunk costs its compressions (16 for a full chunk) plus one parent
+compression per level of its tree.
+
+**R1 (round one, on the serving path)** (`poc/r1.py`), computed on the GPU by a bulk keyed-BLAKE3
+kernel (`poc/b3gpu.py`; its BLAKE3 rounds follow Pearl Research Labs' CUDA implementation, see
+`THIRD_PARTY_NOTICES.md`). The message is
+
+    token ids (uint32, zero-padded to whole 1024-byte chunks) ‖ last-layer hidden states [M, 2560]
+    ‖ K₀ ‖ V₀ ‖ K₁ ‖ V₁ ‖ … ‖ K₃₅ ‖ V₃₅          (each [M, 8 KV heads, 128], BF16, token-major)
+
+where K_l and V_l are exactly the tensors FlashAttention reads (post-RoPE keys, `v_proj` values).
+They are hashed where they are: nothing is copied off the GPU, and only the 32-byte root leaves
+it. A key row is a quarter of a chunk, a hidden-state row exactly 5 chunks.
+
+**W: three levels, built once per model before any request** (`poc/weights.py`, `b3commit.HierTree`):
+
+    row digest     = BLAKE3_K(one weight row)                  every row of every matrix
+    tensor digest  = BLAKE3_K(its row digests, in row order)   a norm vector: BLAKE3_K(the vector)
+    model root     = BLAKE3_K(the 398 tensor digests, in slices.w_groups order)
+
+A row is what a `gemm` or `lm_head` element reads (one output's dot product; `embed` reads one
+embedding row), so every weight read is a whole row commitment. Opening a row hands over the row
+itself (5, 8 or 19 chunks, hashed whole), the chunk of the tensor's digest list that holds its
+digest (32 digests per chunk; path of 7 levels for `q_proj`, 13 for the embedding) and the chunk of
+the model's list that holds the tensor's digest (path of 4 levels). The prover keeps the 1.26M row
+digests (40 MB) and the trees above them. Round one records the W root and key commitment it was
+committed under (`round1.json`, `weights`); the verifier rejects proofs against any other.
+
+**R2: two levels, per challenged token**: tensor digest = BLAKE3_K(the tensor's values), root =
+BLAKE3_K(the 5,186 tensor digests in `slices.r2_groups` order). Opening values hands over the chunks
+of that tensor's message that hold them, with paths, plus the chunk of the token's digest list that
+holds the tensor's digest. A chunk never mixes two tensors. Each R2 tree is built on the CPU only for
+a challenged token.
+
+**What the prover keeps.** Between serving and a challenge: the roots, its key and the token ids.
+Every BLAKE3 tree over data the prover stores keeps only the levels from 8 chunks up (`KEEP_FROM` in
+`poc/b3commit.py`: one chaining value per 8 KiB of message and above); opening a chunk rehashes its
+8-chunk block from the data and checks it against the stored node (`blake3.Tree`; the self-test
+checks that truncated trees give the same roots and paths as full ones). FlashAttention's
+interior values are not stored: the prover recomputes a (layer, head) row with the emulator when an
+opened element needs it (`FA2Rows`). Roots, openings and the challenge granularity are unchanged by either.
+
+## Elements
+
+An element is the smallest unit that gets its own proof: committed inputs, one committed output, and
+a relation (`poc/slices.py`). For one challenged token at context m (keys 0..m-1), per layer:
+
+| Kind | Elements | Reads | Writes | Work* |
+|---|---|---|---|---|
+| `rms` | 2 | previous residual row, weight | normalized row (2,560 BF16) | 10,240 |
+| `gemm` q, k, v, o, gate, up, down | 30,720 | activation row, one weight row | one BF16 value | 2,560 – 9,728 |
+| `qk_norm` | 40 | one head's 128 values, weight | 128 BF16 | 512 |
+| `rope` | 5,120 | one head row (cos/sin are public) | one BF16 value | 3 |
+| `fa2_score` | 32·m | query head row, one key row | one FP32 score | 128 |
+| `fa2_state` | 32·m/64 | a tile's 64 scores, previous state | running max, rescale factor | 66 |
+| `fa2_soft` | 32·m | score, tile state, lane's previous sum | BF16 probability, FP32 lane sum | 4 |
+| `fa2_value` | 32·m/16 | 16 probabilities, 16 value rows, previous accumulator | 128 FP32 accumulators | 2,176 |
+| `fa2_norm` | 32 | last accumulator, 4 lane sums | one head's 128 BF16 outputs | 260 |
+| `res` | 5,120 | two BF16 values | one BF16 value | 1 |
+| `silu`, `mul` | 19,456 | one or two BF16 values | one BF16 value | 1 |
+
+plus `embed` (token id → embedding row), `final_norm`, and `lm_head` (151,936 logits) once per token.
+*Work in multiply-accumulates; it sets the sampling probability.
+
+FlashAttention keeps its interior in GPU registers, so those values come from the emulator: one
+query row per head, replayed from the committed query, key and value rows. Every replay is checked
+against the hardware's FlashAttention output.
+
+## Sampling
+
+**Two levels.** The verifier samples twice: which token columns get checked (round one's token
+challenge; in deployment, across requests or a day's pool), and which elements of a checked column
+get proven (round two; `phi` and the weighting). The KV commitment is what lets these multiply: it
+fixes every value one column reads from another before the challenge, so a request is correct exactly
+when every column is correct against the commitments, and one column is a self-contained check.
+With N columns checked, a fraction q of all positions whose column holds a lie, and s the chance that
+a checked column's lie is sampled, detection is about 1 − e^(−N·q·s).
+
+| | Across columns | Within a column |
+|---|---|---|
+| Sets | q: how small a *fraction of positions* can be ruled out | s: how small a lie *inside* a checked column can be |
+| Dense equivalent | prove every position of a request | s = 1 for that column |
+| Bottleneck for | lies concentrated in a few positions (hidden prompts, targeted requests) | lies spread thinly (one wrong output per token, a kernel that rounds a few outputs differently) |
+| Needs the KV commitment | yes; without it a column is not a self-contained statement | no, but it only matters if the first level works |
+
+For a fixed proving budget B (in whole tokens), sparse checks cover N = B/φ columns with s < 1 and
+dense checks N = B columns with s = 1, so sparse finds a lie s/φ times as often; per-column fixed
+costs (the rerun, the round-two commitment) pull toward dense. Examples with combined weighting:
+
+| Lie | q | s, sparse | Better |
+|---|---|---|---|
+| Hidden prompt in every request (embedding replaced or residual swapped) | P/M | 0.35–0.44 | sparse: q is the bottleneck, and sparse checks about 1,000× more columns |
+| Hidden prompt in a few targeted requests | tiny | 0.35–0.44 | neither at random; only checks aimed at those requests |
+| One wrong BF16 output in every token | ≈ 1 | 1.7·10⁻⁴ | dense per column, but 30,000 sparse columns already give N·s ≈ 5 |
+| Skipped compute | large | ≈ 1 | sparse, by far |
+| A history chosen per challenged token (no KV commitment) | — | 0, sparse or dense | only proving the whole request |
+
+Without the KV commitment, even a dense proof of a challenged token's whole column finds nothing in
+the last case (the per-challenge demo below): every challenged column is honest arithmetic over the
+history it was shown. Only proving the positions it read from, i.e. the whole request up to that
+token, would.
+
+**Within a column.** Each element is sampled with probability `min(1, λ · work)`, with λ chosen so that a fraction `phi`
+of a challenged token's work is proven (`poc/sampling.py`). A cheater then gains the same skipped
+work per unit of risk wherever they cheat, and can skip at most `ln(1/evasion) / (λ · token rate)`
+multiply-accumulates in the whole sequence while staying undetected with probability `evasion`.
+Sampling bounds how much can be wrong, not whether one element is wrong: the single flipped bit in
+the notebook's cheater demo is sampled with probability about 2·10⁻⁶ unless forced.
+
+**Combined weighting** (`weighting: "combined"`, `phi_bits`): p = min(1, max(λ_w·work, λ_b·bits)),
+with λ_w set so the work rule alone proves `phi` of the work and λ_b so the bits rule alone samples
+`phi_bits` of the token's output bits. Both bounds hold at once: skipped work at most
+ln(1/evasion)/λ_w, falsified output bits at most ln(1/evasion)/λ_b. Work and output bits are fixed by
+the model's shapes and dtypes, so the probabilities reveal nothing about values. Per challenged token
+(500-token sequence, `phi` = 0.1%):
+
+| Weighting | Elements | Work proven | Output bits sampled | One BF16 output | `q_proj` output | Embedding lookup | Residual swap (2,560 adds) |
+|---|---|---|---|---|---|---|---|
+| work | 992 | 0.10% | 0.04% | 2.4·10⁻⁷ | 6.1·10⁻⁴ | 2.4·10⁻⁷ | 0.06% |
+| bits | 2,349 | 0.10% | 3.3% | 1.7·10⁻⁴ | 1.7·10⁻⁴ | 0.44 | 0.36 |
+| combined, `phi_bits` 3.3% (default) | 3,062 | 0.18% | 3.3% | 1.7·10⁻⁴ | 6.1·10⁻⁴ | 0.43 | 0.35 |
+| combined, `phi_bits` 10% | 7,650 | 0.36% | 10% | 5.4·10⁻⁴ | 6.1·10⁻⁴ | 1.00 | 0.75 |
+
+The default `weighting` is still `work`; the runs below that name `combined` set it explicitly.
+
+**Work weighting misses cheap elements that carry meaning.** The embedding lookup (token id →
+embedding row) has work 1, so even in a challenged token it is sampled with probability about
+2·10⁻⁷. A prover that computes with the first P tokens replaced by hidden text, but commits the
+declared token ids, has exactly P false elements in the whole computation: those lookups. Every
+other element, including all of FlashAttention over the committed keys and values, is honest
+arithmetic. The KV commitment pins the lie to one place; work-weighted sampling just never looks
+there.
+
+**Layer-0 spot checks** (`poc/layer0.py`, setting `layer0_checks`) close this variant. The verifier draws
+tokens from the whole sequence, not only challenged ones, and the prover proves that each one's
+committed layer-0 key and value rows follow from its committed token id and its position: embedding
+lookup, RMSNorm, `k_proj`/`v_proj`, QK-norm, RoPE. One check is about 5.2M multiply-accumulates
+(0.13% of a token's work), so a verifier can afford many: with c checks, a replaced or shifted
+prefix of P tokens out of M is caught with probability 1 − (1 − P/M)^c (about 94% for 46 of 500
+with 30 checks). The RoPE tables come from the verifier: `poc/rope.py` computes them from the
+positions (float64 cos/sin) and accepts either BF16 neighbour only where the value lies within 4
+FP32 ulps of a rounding midpoint, where CUDA's cosf/sinf may land on the other side (6 of 128,000
+entries at 500 tokens, 8 of 2 million differ in practice at 8,000).
+
+**They do not close the general case.** A prover that knows layer 0 is checked commits honest
+layer-0 rows for the prefix positions and swaps those positions' residual stream for the hidden
+prompt's state after layer 0, or after any later layer; everything downstream is again honest
+arithmetic. The false elements are then the residual adds of one layer in the prefix positions' own
+columns. They are found only if one of those positions is challenged, about 1 − (1 − P/M)^n with
+n challenged tokens (18% for 46 of 500 with n = 2), and the false adds are sampled: 0.06% per
+layer's worth under work weighting, 36% under output-bits weighting. Sampling bounds the fraction of
+falsified positions; a short hidden prompt is a small fraction. Not demonstrated.
+
+## The placeholder
+
+`prove(statement, witness)` and `verify(statement, proof, tok, E)` in `poc/placeholder.py`.
+
+- **Statement (public):** `{"token", "M", "element", "roots": {"W", "Wkey", "R1", "R1key", "R2",
+  "R2key"}}`, plus `R0`, `R0key` with a cached context (`…key` is the unkeyed BLAKE3 hash of that
+  commitment's key).
+- **Witness (private):** for each input and for the output: the 1024-byte chunks holding the
+  values, each chunk's BLAKE3 path (sibling chaining values), and the commitment's key. Plus the
+  token id for `embed`.
+- **To prove:** every opening hashes to the stated root as keyed BLAKE3 under a key that hashes to
+  the stated key commitment, and the output equals the element's relation applied to the inputs.
+
+The placeholder hands over the witness in plaintext and the verifier recomputes the relation with
+the emulator. Nothing else depends on how these two functions work.
+
+## Results (H100, measured)
+
+Runs `runs/b3_smoke500`, `runs/b3_smoke500_cheat` and `runs/b3_smoke8000`. Serving-path times are
+medians of 15 rounds, interleaved in rotating order; the hash alone is timed with CUDA events. The
+CPU times (round two, prove, verify) are from one job at a time on the node.
+
+| | 500 tokens | 8,000 tokens |
+|---|---|---|
+| Kernels inside the emulator's domain | yes | yes |
+| Replay reproduces the round-one root (CPU rebuild = GPU hash) | yes | yes |
+| Emulator FA2 replay vs hardware, challenged tokens | 0 of 2,304 heads differ | 0 of 2,304 heads differ |
+| Proofs checked / failed, honest prover | 1,898 / 0 | 2,802 / 0 |
+| Plain prefill | 25.97 ms | 230.4 ms |
+| Prefill + round-one commitment, end to end | 26.57 ms (+0.60 ms, +2.3%) | 231.0 ms (within noise) |
+| Round-one data, hashed in place on the GPU | 76 MB | 1.22 GB |
+| Keyed BLAKE3 alone (GPU) | 0.20 ms (0.38 TB/s) | 0.78 ms (1.57 TB/s) |
+| R1 tree rebuilt on the CPU (prover, after the challenge) | 0.67 s | 3.7 s |
+| Round two per challenged token: data / BLAKE3 chunks | 14–19 MB / 16–22k | 134–207 MB / 133–205k |
+| Round two per challenged token: FA2 replay / hashing (CPU) | 1.4–1.6 s / 0.2–0.3 s | 14–20 s / 0.5–0.6 s |
+| Proving, placeholder (CPU) | 1.3 s | 9.8 s (501 FA2 rows recomputed) |
+| Verification of all proofs (CPU) | 4.3 s | 5.8 s |
+
+Dishonest prover (one flipped bit, consistent downstream, element forced into the sample): rejected,
+with exactly that element failing out of 1,961.
+
+Hidden-prefix prover (`cheat_prefix`: 46 tokens of hidden instructions replace positions 0–45 of the
+declared 500; round one commits the declared token ids; the last-layer state differs from the honest
+run at all 500 positions):
+
+| Run | Verdict |
+|---|---|
+| `runs/prefix_current`: current protocol, replaced token 20 forced into the challenge | **accepted**, 1,952 proofs, 0 failed (token 20's lookup sampled with probability 2.3·10⁻⁷, not drawn) |
+| `runs/prefix_layer0`: 30 layer-0 spot checks, nothing forced | **rejected**: the one check that fell in the prefix (token 6) fails, 1,023 of 1,024 key and 1,024 of 1,024 value entries differ; every element proof passes |
+| `runs/honest_layer0`: honest prover, same 30 spot checks | **accepted**, 30 of 30 checks pass |
+
+**Without the KV commitment** (`r1_kv: false`): round one commits only the token ids and last-layer
+states (2.6 MB instead of 76 MB at 500 tokens), and a challenged token's key/value history is
+committed in round two, after the token challenge. A prefix prover can then show each challenged token
+its own history (`cheat_prefix` mode `per_challenge`): the declared text's run to a token inside the
+prefix, the hidden-prompt run to the others. Both columns are honest computations of real sequences
+and contain no false element. Same 46-token prefix, combined weighting, and the same forced checks in
+all three runs: tokens 20 (inside the prefix) and 259 challenged, their embedding lookups forced.
+
+| Run | Round one | Verdict |
+|---|---|---|
+| `runs/kv_prefix_shared`: one shared history | with KV rows | **rejected**: token 20's embedding lookup fails (1 of 3,696) |
+| `runs/nokv_prefix_shared`: one shared history | without | **rejected**: the same lookup fails |
+| `runs/nokv_prefix_perchallenge`: a history per challenged token | without | **accepted**: 3,696 proofs, 0 failed |
+| `runs/nokv_honest`: honest | without | **accepted**: 4,241 proofs |
+
+In the per-challenge run, all 756 key rows and 756 value rows that both challenged tokens read
+(36 layers × positions 0–20) differ between the two histories; nothing in that protocol compares
+them. The KV commitment is what makes the history one object: a lie in it is then a false element
+at a fixed place, found at the sampling rate.
+
+**Round one costs under 1 ms.** At 500 tokens the 0.60 ms is: 0.26 ms for keeping references to
+the tensors (Python work per layer, visible because a 500-token prefill in eager HF is bound by
+kernel launches), 0.20 ms for the hash, and the rest for the hasher's setup and reading back the
+root. At 8,000 tokens the difference is below the run-to-run spread of the prefill (±3 ms); the
+hash alone is 0.34% of it. The kernel hands each thread 16 chunks (tuned for 50 GB), so a 76 MB
+message keeps only about 4,700 threads busy, which is why it reaches 0.38 TB/s at 500 tokens and
+1.57 TB/s at 8,000. For comparison, SHA-256 over the same data on one CPU core,
+after synchronous copies off the GPU: 101 ms and 1.19 s.
+
+### Scaling up (measured)
+
+`runs/scale_16k`: one 16,000-token request. `runs/scale_ctx20k_2k`: a 2,000-token request whose
+prefill reads the KV cache of an earlier 20,000-token request (`context_len: 20000`). The earlier
+request committed its own round one (R0); the new request commits only its own 2,000 positions (R1),
+and a challenged token's attention opens the cached positions' key/value rows from R0.
+
+| | 16,000 tokens | 20,000 cached + 2,000 new |
+|---|---|---|
+| Kernels inside the emulator's domain | yes | yes, both requests |
+| Replay reproduces the round-one roots | yes | yes, R1 and R0; the KV cache equals R0's committed rows bit for bit |
+| Emulator FA2 replay vs hardware, challenged tokens | 0 of 2,304 heads differ (contexts 5,310 and 8,301) | 0 of 2,304 (contexts 20,664 and 21,038) |
+| Proofs checked / failed, honest prover | 3,809 / 0 | 8,883 / 0 (5,188 openings from R0, 218 from R1) |
+| Plain prefill | 552.7 ms | 126.9 ms (the earlier 20,000-token request: 738.6 ms) |
+| Prefill + round-one commitment, end to end | 555.6 ms (+0.5%) | 128.0 ms (+0.9%); earlier request 742.4 ms (+0.5%) |
+| Round-one data / keyed BLAKE3 alone | 2.44 GB / 1.54 ms (1.58 TB/s) | 305 MB / 0.33 ms (0.92 TB/s); earlier request 3.1 GB / 2.12 ms |
+| Sampled elements per challenged token (`phi` 0.1%, work) | 1,722–2,087 | 4,363–4,520 |
+| Round two per challenged token: data / BLAKE3 chunks | 263–408 MB / 259–402k | 1.0 GB / 987k–1.0M |
+| FA2 replay per challenged token (CPU emulator) | 28–43 s | 111–127 s |
+| R2 hashing per challenged token (CPU) | 0.7–0.9 s | 1.7–2.3 s |
+| Prove / verify, placeholder on the CPU | 35 s / 7.3 s (1,001 FA2 rows recomputed) | 218 s / 13.8 s (2,103 of 2,304 rows recomputed) |
+| Prover's disk after a challenge | 2.47 GB, of which 2.44 GB is the rerun's KV cache | 6.4 GB, of which 6.3 GB is the rerun's KV cache |
+
+The prover's trees for the two challenged tokens take 9 MB (16k) and 21 MB (20k + 2k) of R2, plus
+19 MB and 26 MB for R1 and R0; FA2 interiors are not stored; the price is recomputing the touched FA2
+rows while proving (at 21k context, almost all of them). What remains is the KV cache of the rerun, written to disk only because the
+PoC's phases run as separate jobs (and the 20k context is stored twice, in `r0.npz` and `r1.npz`).
+
+The round-one commitment stays below 1% of the prefill. For the 2,000-token request the hash
+alone is 0.26%; the kernel runs at 0.92 TB/s on 305 MB (latency-bound below about 1 GB), and the
+prefill time includes HF's DynamicCache concatenating the 20,000 cached rows in every layer. What
+grows with the context is the prover's work after a challenge: the FA2 replay (Python emulator, one
+query row per head and layer) and round two scale linearly with the challenged token's context.
+
+## Setup
+
+One NVIDIA H100 (every result here is from an H100 80GB HBM3, SXM), CUDA 13, Python 3.12.
+
+```
+pip install -r requirements.txt          # pinned versions; FlashAttention 2.8.3: see requirements.txt
+python scripts/make_h100_tables.py       # on the H100: measure the hardware tables (4.3 GB, ~2 min) and check them
+python -m pytest tests                   # CPU: BLAKE3 test vectors, commitment openings and tampering
+```
+
+- **Hardware tables.** The emulator reproduces MUFU.RSQ, RCP and EX2 and the SiLU kernel from
+  tables measured on the GPU, every input once. `scripts/make_h100_tables.py` runs the measurement
+  (the code is in `emulator/mufu_emulator.py`) and compares the result with the checksums of the
+  tables every result here was computed with (`data/h100_tables.sha256`).
+- **FlashAttention 2.8.3**, built from source (tag `v2.8.3`). The results used a build with nvcc
+  13.4.92 whose `setup.py` leaves out the backward kernels; the forward kernels are unchanged.
+  Install it into the environment, or point `POC_FA2_PATH` at the build.
+- **Model:** `Qwen/Qwen3-4B` from Hugging Face, in the local cache (`HF_HOME`).
+- **GPU BLAKE3 kernel** (`poc/b3gpu.py`): compiled on first use (nvcc and ninja, `CUDA_HOME`),
+  cached in `build/b3gpu/`. `scripts/bringup_b3gpu.sh` runs its self-test under compute-sanitizer
+  first, then at full speed.
+- **Machine settings** (where the tables are, the Python and paths for jobs, Slurm partition and
+  node) are environment variables, or lines in a `local.env` file in the repository root; see
+  `poc/config.py`.
+
+## Running
+
+```
+python -m poc.cli all runs/NAME [--set seq_len=500 ...]   # everything in one GPU process
+```
+or phase by phase (`init`, `commit-weights`, `serve`, `challenge1`, `replay`, `commit2`,
+`challenge2`, `prove`, `verify`); `poc/jobs.py` runs a phase as a Slurm job or, without Slurm, as a
+local process. Settings and their defaults are in `poc/protocol.py` (`DEFAULTS`). `runs/NAME/public`
+is what the verifier sees, `runs/NAME/private` is the prover's. The repository keeps the `public/`
+outputs of every run cited here (configs, roots, challenges, verdicts) and the public weights
+commitment (`runs/weights_qwen3_4b/root.json`); the prover's data and keys are not in it, so a run
+is reproduced by running it again.
+
+```
+python tests/test_relations_on_bundle.py [BUNDLE_DIR]   # every relation against an independent H100 capture
+```
+checks the element relations against Qwen3-4B layer 20 on 500 tokens, every op's inputs and outputs
+as written by the H100 kernels, captured with the predictor repository's tools rather than this
+repository's GPU code (`zk_testdata_L20_S500_H100`, 5 GB, `POC_BUNDLE`): 5,855 elements of every
+kind, 0 mismatches; 0 of 352 FlashAttention rows differ.
+
+`emulator/` is an unmodified copy of the bit-exact emulator (`emulator/VENDORED.txt`).
+`data/moby_dick.txt` is the prompt text (public domain); `data/blake3_test_vectors.json` are the
+official BLAKE3 test vectors. Licence: Apache-2.0 (`LICENSE`); third-party code and data, with
+their licences, are listed in `THIRD_PARTY_NOTICES.md`.
+
+## Limits
+
+- Prefill, batch 1, one sequence, optionally continuing an earlier request's KV cache
+  (`context_len`, a multiple of 16; honest prover only). No decode, no sampler (temperature, top-p,
+  random draw).
+- H100 only, and `seq_len >= 385`: below that FlashAttention-2 uses kernels the emulator does not
+  model. cuBLAS must not pick a split-K kernel; the round-one job reports the kernels it saw.
+- RoPE's cos/sin tables are produced on the GPU and checked against the verifier's own (above); at
+  about 1e-4 of the entries either BF16 neighbour is accepted.
+- Layer-0 spot checks are off by default (`layer0_checks: 0`); each one's placeholder witness is
+  about 10 MB (all of `k_proj` and `v_proj`).
+- FlashAttention's interior values are emulator values, validated through the output match.
+- R1 is hashed on the GPU. W and R2 are hashed on the CPU with BLAKE3 compiled by numba (about
+  0.5 GB/s on 10 cores; `blake3.FAST = False` switches to the numpy / pure-Python reference, which
+  the self-test checks against the official vectors too); "GPU estimate" times divide R2's size by
+  the GPU kernel's rate measured in round one.
+- Runs served before round one recorded the W root (every run in `runs/` except the notebook's) are
+  verified against the current W root; the verdict says so (`weights_root_recorded_at_round_one:
+  false`).
+- The placeholder hands the commitment's key to the verifier in plaintext with every opening. With
+  the key and the sibling chaining values of the opened paths, anyone can test guesses for unopened
+  chunks; per-leaf salts would not have this property. In the real proof
+  the key, chunks and paths are private witness, so this only matters if values are ever opened in
+  plaintext without a proof.

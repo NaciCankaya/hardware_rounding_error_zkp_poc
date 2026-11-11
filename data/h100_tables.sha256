@@ -1,0 +1,6 @@
+# SHA-256 of each table's array data (scripts/make_h100_tables.py), name, dtype, shape
+8be3f03ba7c884c2c11e74ecc80b9aa111a723bee3c4156dd9a9cc684f8429f9  mufu_rsq_even.npy  int8 8388608
+dbc39220ce0b74170aa3b7b6e25ea695b20610104cdca1ebc6a204848b60444a  mufu_rsq_odd.npy  int8 8388608
+862bea101da795bf5fd46df9dfe5142a79c29edd831e2da30aa84385d885e8fe  mufu_rcp.npy  int8 8388608
+42fcbb4d48be0729cc79e9aec72328bc40a55cb5a76664106c3aaf3404cb9b19  mufu_ex2_full.npy  int8 4294967296
+5f48cf06e46dc6cfd0977367a6a09d01eb4794c3b6c1fcd9338f52a8859ab5e2  silu_bf16.npy  uint16 65536

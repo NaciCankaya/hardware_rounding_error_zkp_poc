@@ -1,0 +1,85 @@
+{
+ "accepted": false,
+ "proofs_checked": 1898,
+ "by_kind": {
+  "gemm": [
+   1704,
+   0
+  ],
+  "fa2_score": [
+   15,
+   0
+  ],
+  "fa2_value": [
+   12,
+   0
+  ],
+  "rope": [
+   1,
+   0
+  ],
+  "mul": [
+   1,
+   0
+  ],
+  "lm_head": [
+   164,
+   0
+  ],
+  "silu": [
+   1,
+   0
+  ]
+ },
+ "weights_root_recorded_at_round_one": false,
+ "layer0_checks": [
+  30,
+  1
+ ],
+ "layer0_tokens": [
+  6,
+  46,
+  63,
+  64,
+  108,
+  112,
+  129,
+  175,
+  195,
+  205,
+  210,
+  217,
+  232,
+  243,
+  275,
+  282,
+  289,
+  292,
+  340,
+  348,
+  359,
+  369,
+  372,
+  388,
+  390,
+  401,
+  422,
+  424,
+  435,
+  450
+ ],
+ "rope_tables_ok": true,
+ "rope_ambiguous_entries": 6,
+ "failures": [
+  {
+   "token": 6,
+   "element": [
+    "layer0",
+    6
+   ],
+   "reason": "committed layer-0 rows do not follow from the token id (1023 key and 1024 value entries differ)"
+  }
+ ],
+ "n_failures": 1,
+ "verify_seconds": 9.361778020858765
+}

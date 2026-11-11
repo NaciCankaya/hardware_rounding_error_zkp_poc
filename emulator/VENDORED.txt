@@ -1,0 +1,10 @@
+Copied from https://github.com/NaciCankaya/hardware_rounding_error_predictor at commit
+c21146d (main, "Merge pull request #8 from NaciCankaya/fix/ex2-flush-to-zero"), Apache-2.0 (LICENSE).
+
+Files (unmodified, byte-identical to that commit):
+  emulate_pytorch_reduce.py   PyTorch's reduction tree (RMSNorm sums)
+  mufu_emulator.py            MUFU.RSQ / RCP / EX2; measures its tables on the GPU when they are missing
+  tc_emulator.py              tensor-core block FMA (H100 MMA accumulation order)
+  tc_profiles.py              per-GPU tensor-core profiles
+
+The PoC never edits these files; poc/emu.py wraps them.

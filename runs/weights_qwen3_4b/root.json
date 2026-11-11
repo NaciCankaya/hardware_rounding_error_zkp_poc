@@ -1,0 +1,9 @@
+{
+ "root": "c02b95f032f87f7975c0896d7c1e1f89b51f98f86b6da6e502c816ed2e149029",
+ "key_commitment": "00bae10a6187c07d44749209181db2e4e6deb05886fc0cc6ff16cc66b14123b0",
+ "tensors": 398,
+ "row_commitments": 1257856,
+ "bytes": 8044936192,
+ "tree_bytes_kept": 40587744,
+ "seconds": 55.54329586029053
+}
