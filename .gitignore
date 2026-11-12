@@ -15,6 +15,7 @@ local.env
 # Hardware tables (built by scripts/make_h100_tables.py), builds, caches
 /tables/
 /build/
+/zk/target/
 /logs/
 /attack/
 __pycache__/
@@ -23,3 +24,6 @@ __pycache__/
 *.nbc
 .ipynb_checkpoints/
 .pytest_cache/
+
+# test-vector package (scripts/export_vectors.py), extracted into build/
+zk_poc_vectors_*.tar.gz

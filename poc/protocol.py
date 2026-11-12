@@ -8,7 +8,7 @@ notebook, from the command line, or from a Slurm job:
 
 Every commitment (W, R1, R0, R2) is one keyed BLAKE3 hash of one message (poc/b3commit.py).
   verifier  challenge2        pick elements
-  prover    prove             one (placeholder) proof per sampled element
+  prover    prove             one proof per sampled element: zero-knowledge for the MLP's (poc/zk.py), else placeholder
   verifier  verify            check every proof against the public roots
 
 run_dir/public is what the verifier sees; run_dir/private is the prover's.
@@ -27,7 +27,7 @@ from . import blake3 as B3
 from . import layer0 as L0
 from . import r1 as R1
 from . import rope as RP
-from . import placeholder, sampling
+from . import placeholder, sampling, zk
 from . import slices as S
 
 DEFAULTS = {
@@ -449,10 +449,11 @@ L0_ROOTS = ("W", "Wkey", "R1", "R1key")
 
 
 def prove(run):
-    P, t0, n, rec = Prover(run), time.time(), 0, 0
+    P, t0, n, rec, zs = Prover(run), time.time(), 0, 0, {}
     for t, specs in load(run, "challenge2.json")["elements"].items():
         P.token(int(t))
         proofs = [P.prove(s) for s in specs]
+        proofs, zs[t] = zk.prove_token(run, P.cfg, P.tok, proofs)
         n += len(proofs)
         rec += P.fa2.recomputed
         with open(_p(run, "proofs", f"token_{t}.pkl"), "wb") as f:
@@ -461,7 +462,7 @@ def prove(run):
     if l0:
         with open(_p(run, "proofs", "layer0.pkl"), "wb") as f:
             pickle.dump([P.layer0(j) for j in l0], f)
-    return {"proofs": n, "layer0_proofs": len(l0), "fa2_rows_recomputed": rec, "prove_seconds": time.time() - t0}
+    return {"proofs": n, "layer0_proofs": len(l0), "fa2_rows_recomputed": rec, "prove_seconds": time.time() - t0, "zk": zs}
 
 
 # ============================================================
@@ -526,7 +527,7 @@ def verify(run):
     if cfg.get("context_len"):
         roots.update(R0=r1pub["r0_root"], R0key=r1pub["r0_key_commitment"])
     r2 = load(run, "round2.json")["tokens"]
-    by_kind, n = {}, 0
+    by_kind, by_system, n = {}, {"zk": 0, "placeholder": 0}, 0
     rope = np.load(os.path.join(run, "public", "rope.npz"))
     rope_ok, rope_bad, rope_amb = RP.check(rope["cos"], rope["sin"], offset=cfg.get("context_len", 0))   # its own tables
     if not rope_ok:
@@ -539,11 +540,13 @@ def verify(run):
         if [tuple(st["element"]) for st, _ in proofs] != [tuple(s) for s in specs]:
             failures.append({"token": int(t), "reason": "proofs do not cover the challenged elements"})
             continue
+        zk_checked = zk.verify_token(run, cfg, tok, specs, want, proofs)
         for statement, proof in proofs:
             n += 1
-            kind = statement["element"][0]
+            kind, spec = statement["element"][0], tuple(statement["element"])
             ok, reason = (False, "statement names different commitment roots") if statement["roots"] != want \
-                else placeholder.verify(statement, proof, tok, E)
+                else zk_checked[spec] if spec in zk_checked else placeholder.verify(statement, proof, tok, E)
+            by_system["zk" if spec in zk_checked else "placeholder"] += 1
             c = by_kind.setdefault(kind, [0, 0])
             c[0] += 1
             c[1] += int(not ok)
@@ -566,7 +569,7 @@ def verify(run):
             l0[1] += int(not ok)
             if not ok:
                 failures.append({"token": j, "element": ["layer0", j], "reason": reason})
-    return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind,
+    return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind, "by_system": by_system,
                                        "weights_root_recorded_at_round_one": w_at_r1 is not None,
                                        "layer0_checks": l0, "layer0_tokens": l0_tokens,
                                        "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
