@@ -228,8 +228,14 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
 - **Batches:** one proof covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
   `res`, or one RMSNorm row, of one layer and token, in challenge order (`zk_caps` in the run
   config changes the caps). The verifier forms the batches itself from the challenge.
-- **Scope:** BF16 inputs that are ±0 or have exponents in [-40, 40], FP32 intermediates normal, and
-  RMSNorm over at least 16 tokens. `prove` reports an element outside (or one whose relation does
+- **Scope:** the GEMMs take every BF16 input, as the emulator computes them: subnormals, ±inf
+  (whose products count as zero) and NaN as its `extract_parts` decodes them, the maximum
+  exponent's floor of -200, and block results that underflow to +0 or overflow to ±inf
+  (`fixed_to_fp32_trunc`); edge-case vectors from the emulator check it
+  (`zk/tests/full_range_vectors.json`, written by `zk/tests/gen_full_range_vectors.py`). The
+  residual add and RMSNorm take BF16 inputs that are ±0 or have exponents in [-40, 40], the
+  product ±0 or normal inputs, all with normal FP32 intermediates, and RMSNorm at least 16
+  tokens; SiLU takes every input. `prove` reports an element outside (or one whose relation does
   not hold) and gives it no proof, so it fails verification; the rest of its batch is proven. Of
   the 1,506 covered elements of the test vectors' honest run, none is outside.
 - **Files:** `prove` writes one proof per batch, `proofs/zk_<t>/<i>.bin`, and puts `{"system":
@@ -243,7 +249,8 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
 ```
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
                                           # build.rs runs python3 (or POC_PYTHON), standard library only
-cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line
+cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
+                                          # the GEMM's edge cases (tests/full_range.rs)
 POC_VECTORS=PACKAGE python -m pytest -s tests/test_zk_mlp.py    # on the test-vector package (POC_ZK_FULL=1: every batch)
 ```
 
@@ -261,11 +268,11 @@ Ryzen AI MAX+ 395, 11 GB):
 | `mul` | 35 | 50 | 1.3 s | 0.20 s | 10.4 MB |
 | `res` | 26 | 29 | 1.7 s | 0.21 s | 10.5 MB |
 
-Proving all of them took 16 minutes, at 4.3 GB peak memory. At the caps (synthetic data,
-`cargo test --release --test poc bench -- --ignored`): 32 `gate` elements 5.9 s, 8 `down` 6.7 s,
-4.3 GB each. A proof is about 11 MB whatever its batch: opening the BLAKE3 rows (9,168 columns)
-at 114 FRI queries dominates it. FRI has blowup 4, 114 queries and 16 bits of grinding: 128 bits
-proven security for every operation at its cap.
+Proving all of them took 16 minutes, at 4.3 GB peak memory (measured before the GEMMs took every
+BF16 input). At the caps (synthetic data, `cargo test --release --test poc bench -- --ignored`):
+32 `gate` elements 6.0 s, 8 `down` 6.0 s, 4.5 GB each. A proof is about 11 MB whatever its batch:
+opening the BLAKE3 rows (9,168 columns) at 114 FRI queries dominates it. FRI has blowup 4, 114
+queries and 16 bits of grinding: 128 bits proven security for every operation at its cap.
 
 ## Results (H100, measured)
 

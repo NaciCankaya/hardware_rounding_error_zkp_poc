@@ -20,15 +20,16 @@ pub struct BlockFmaInput {
 }
 
 /// Fills `row` for one block FMA, following Python `block_fma` step by step, and returns
-/// the result. Fails exactly when the Python reference raises `OutOfScope`.
+/// the result. Fails only for an accumulator that is subnormal or NaN, which no block FMA
+/// produces.
 pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> Result<u32, OutOfScope> {
     // acc = decode_fp32(acc_bits)
-    let (acc_sign, acc_exp, acc_sig) = decode::fill_fp32(&mut row.acc_in, input.acc)?;
+    let (acc_sign, acc_exp, acc_sig) = decode::fill_acc(&mut row.acc_in, input.acc)?;
 
     // prods = [product(a, b) for a, b in zip(a_bits, b_bits)]
     let mut prods = Vec::with_capacity(NFMA);
     for i in 0..NFMA {
-        prods.push(product::fill(&mut row.prods[i], input.a[i], input.b[i])?);
+        prods.push(product::fill(&mut row.prods[i], input.a[i], input.b[i]));
     }
 
     // m = max_exponent(acc, prods)
@@ -49,7 +50,7 @@ pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> R
     let total = aligned_acc + aligned.iter().sum::<i64>();
 
     // acc_out = normalise_to_fp32(total, m)
-    normalise::fill(&mut row.normalise, total, m)
+    Ok(normalise::fill(&mut row.normalise, total, m))
 }
 
 /// One row as a vector of field elements, and the result.

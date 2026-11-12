@@ -144,7 +144,7 @@ impl HiddenKWalkAir {
 fn acc_in_pattern_columns() -> Vec<usize> {
     let idx: Vec<usize> = (0..NUM_COLS).collect();
     let row: &BlockFmaCols<usize> = view(&idx);
-    row.acc_in.pattern_columns()
+    row.acc_in.fp32.pattern_columns()
 }
 
 impl<F: Field> BaseAir<F> for HiddenKWalkAir {
@@ -203,7 +203,7 @@ where
         // acc = mma(acc, a_row[k:k+16], b_col[k:k+16]), per chain
         let io = eval_block_fma::<AB>(builder, &row.fma);
         builder.when(s.start).assert_zero(io.acc_in);
-        builder.when_transition().when(s.link).assert_eq(fp32_pattern::<AB>(&next.fma.acc_in), io.acc_out.clone());
+        builder.when_transition().when(s.link).assert_eq(fp32_pattern::<AB>(&next.fma.acc_in.fp32), io.acc_out.clone());
 
         // the operands are the data words base .. base+8 of a_rows[r] and of b_cols[c]
         for (stream, operands) in [(s.a_stream.into(), &io.a), (s.b_stream.into(), &io.b)] {

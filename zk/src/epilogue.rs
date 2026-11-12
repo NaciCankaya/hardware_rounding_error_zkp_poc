@@ -9,8 +9,13 @@
 //! lo + rounding_bias = carry·2^16 + rest gives (bits + rounding_bias) >> 16 = hi + carry,
 //! with hi = bits >> 16. h, lo and rest are one 16-bit limb each (`range.rs`).
 //!
-//! `& 0xFFFF` is a no-op here: `bits` is a block FMA result, +0 or a normal number, so
-//! bits <= 0xFF7FFFFF and hi + carry <= 0xFF80.
+//! `& 0xFFFF` is a no-op here: `bits` is a block FMA result, +0, a normal number or ±inf
+//! (0x7F800000 / 0xFF800000), so bits <= 0xFF800000 and hi + carry <= 0xFF80 (where
+//! hi = 0xFF80, lo = 0 and there is no carry). ±inf gives lo = 0, lsb = 0, no carry: BF16
+//! ±inf (0x7F80 / 0xFF80). The largest normal numbers round up to it, as in Python:
+//! 0x7F7FFFFF has lsb = 1 and lo = 0xFFFF, so the carry makes hi + carry = 0x7F80. The
+//! other operations (`bf16_add.rs`, `rmsnorm.rs`, the product) convert only zeros and
+//! normal numbers.
 
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_lookup::InteractionBuilder;

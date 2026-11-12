@@ -231,7 +231,7 @@ pub enum Error {
     /// The statement is malformed: its layer, elements or layout.
     Statement(String),
     /// Values or shapes the circuits do not cover (`decode::OutOfScope`), such as a BF16
-    /// exponent outside [-40, 40].
+    /// exponent outside [-40, 40] in the residual add.
     OutOfScope(String),
     /// The openings are incomplete, inconsistent, or do not hash to the public roots.
     Opening(String),

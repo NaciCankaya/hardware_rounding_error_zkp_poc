@@ -21,8 +21,9 @@
 //! is N · 2^5 and the biased exponent biased_big − shift + 11 − z. A zero sum is +0, or −0
 //! for two negative zeros.
 //!
-//! Scope: the operands are entries of the `Bf16` table (±0 or exponents in [-40, 40]), so
-//! the sum's biased exponent lies in [69, 178]: normal, no check needed.
+//! Scope: the operands are entries of the `Bf16InScope` table (±0 or exponents in
+//! [-40, 40]; `decode::eval_bf16`, not the GEMM's table of every pattern), so the sum's
+//! biased exponent lies in [69, 178]: normal, no check needed.
 //!
 //! No wrap-around: shift and z are entries of `Pow2` below 32, so −2^8 < P < 2^39, and N
 //! is checked to be 0 or in [2^18, 2^19). P · 2^z = N modulo p ~ 2^64 holds over the

@@ -1,13 +1,17 @@
 //! One H100 BF16 block FMA as AIR constraints: one trace row = one call of `block_fma`
-//! of the Python reference. `eval_block_fma` constrains one row and
-//! returns its input and output bit patterns; the K-walk AIR (`hidden.rs`) chains the rows
-//! of a K-walk and sends the operands on the bus.
+//! of the Python reference, on every input as the emulator's
+//! `hw_block_fma_pre` (`emulator/tc_emulator.py`) computes it: every BF16 pattern
+//! (`extract_parts`), a floor of -200 for the maximum exponent, and results that
+//! underflow to +0 or overflow to ±inf (`fixed_to_fp32_trunc`). `eval_block_fma`
+//! constrains one row and returns its input and output bit patterns; the K-walk AIR
+//! (`hidden.rs`) chains the rows of a K-walk and sends the operands on the bus.
 //!
 //! `eval_block_fma` follows `block_fma` line by line; each Python function is one module:
 //!
 //! | Python                          | Rust                                   |
 //! |---------------------------------|----------------------------------------|
-//! | `decode_fp32`, `decode_bf16`    | `decode::eval_fp32`, `decode::eval_bf16` |
+//! | `decode_fp32` (`fp32_parts`)    | `decode::eval_acc`                     |
+//! | `decode_bf16` (`extract_parts`) | `decode::eval_parts`                   |
 //! | `product` (step 1)              | `product::eval` (decodes a and b)      |
 //! | `max_exponent` (step 2)         | `max_exponent::eval`                   |
 //! | `align_accumulator` (step 3a)   | `align::eval_accumulator`              |
@@ -28,7 +32,7 @@
 use p3_lookup::InteractionBuilder;
 
 use crate::align::{self, AlignCols};
-use crate::decode::{self, Fp32Cols};
+use crate::decode::{self, AccCols};
 use crate::max_exponent::{self, MaxExponentCols};
 use crate::normalise::{self, NormaliseCols};
 use crate::product::{self, ProductCols};
@@ -38,8 +42,8 @@ pub const NFMA: usize = 16; // products per block FMA (H100)
 /// One trace row: the columns of each step, in the order of `block_fma`.
 #[repr(C)]
 pub struct BlockFmaCols<T> {
-    /// `acc = decode_fp32(acc_bits)`.
-    pub acc_in: Fp32Cols<T>,
+    /// `acc = decode_fp32(acc_bits)`: ±0, normal or ±inf.
+    pub acc_in: AccCols<T>,
     /// Step 1: `prods[i] = product(a_bits[i], b_bits[i])`, including the operands.
     pub prods: [ProductCols<T>; NFMA],
     /// Step 2: `m = max_exponent(acc, prods)`.
@@ -73,7 +77,7 @@ pub fn eval_block_fma<AB: InteractionBuilder>(builder: &mut AB, row: &BlockFmaCo
     let m = row.max_exponent.max_exp;
 
     // acc = decode_fp32(acc_bits)
-    let (acc_bits, acc) = decode::eval_fp32::<AB>(builder, &row.acc_in);
+    let (acc_bits, acc) = decode::eval_acc::<AB>(builder, &row.acc_in);
 
     // prods = [product(a, b) for a, b in zip(a_bits, b_bits)]
     let (mut a_bits, mut b_bits, mut prods) = (Vec::new(), Vec::new(), Vec::new());

@@ -1,22 +1,33 @@
 //! Step 3 of the reference: `align_product(p, max_exp)` and
-//! `align_accumulator(acc, max_exp)`.
+//! `align_accumulator(acc, max_exp)` (the emulator's `align_raw_product` and `align_fp32`).
 //!
 //! Python places a term in the 27-bit window, truncating toward zero, and returns the
 //! signed value. With the distance `d = max_exp - exponent` from `max_exponent.rs`, every
 //! branch of both functions computes
 //!     v = floor(sig * 2^shift / 2^d),   returned as -v if sign else v,
-//! with `shift = SHIFT_CONST = 11` for a product (`raw_sig`) and `NEAB = 2` for the
-//! accumulator (`sig`):
-//!   * d <= shift: the left shift `sig << (shift - d)`, exact;
-//!   * d >  shift: the right shift `sig >> (d - shift)`, truncating;
-//!   * the early `return 0`s: the floor is 0 there too;
-//!   * `v &= WINDOW_MASK` never changes v, since sig * 2^shift < 2^27.
+//! with `shift = SHIFT_CONST = 11` for a product (`raw_sig` < 2^16, whatever its leading
+//! bit: subnormal and NaN operands give products below 2^15) and `NEAB = 2` for the
+//! accumulator (`sig`, 0 or in [2^23, 2^24): the accumulator is never subnormal, so the
+//! emulator's fixed leading bit 23 holds), for every d in [0, 508]:
+//!   * `align_raw_product`, `shift = 11 - d`: if `shift >= 0` the left shift
+//!     `sig << (11 - d)`, exact; else the right shift `sig >> (d - 11)`, truncating. Its
+//!     early `return 0`s, `shift + msb < 0` and `trunc > msb` (msb the leading bit of
+//!     `raw_sig`), both mean `raw_sig < 2^(msb+1) <= 2^(d - 11)`: the floor is 0 there too;
+//!   * `align_fp32`, `lsb_pos = 2 - d`: if `lsb_pos >= 0` the left shift `sig << (2 - d)`;
+//!     else the right shift `sig >> (d - 2)`. Its early `return 0`s, `msb_pos = 25 - d < 0`
+//!     and `trunc = d - 2 >= 24`, both mean d >= 26, where `sig * 4 < 2^26 <= 2^d`: the
+//!     floor is 0 there too;
+//!   * a zero significand (±0, ±inf, a zero product) returns 0 = the floor;
+//!   * `v &= WINDOW_MASK` never changes v, since sig * 2^shift < 2^27 (2^16 * 2^11 and
+//!     2^24 * 2^2).
+//!
+//! The early returns come before any shift, so the emulator never shifts by d >= 32.
 //!
 //! Constraints: (d, 2^d, dropped) is looked up in the `Pow2` table (`table.rs`), which
-//! also proves 0 <= d < 2^8 for `max_exponent.rs`. If d < 32, `sig * 2^shift = v * 2^d + r`
+//! also proves 0 <= d < 2^9 for `max_exponent.rs`. If d < 32, `sig * 2^shift = v * 2^d + r`
 //! with `0 <= r < 2^d` (division with remainder, which determines v); if d >= 32 the term
-//! is dropped, v = 0. The values v, r and 2^d - 1 - r are range-checked below 2^32, two
-//! 16-bit limbs (`range.rs`).
+//! is dropped, v = 0 (the floor is 0: sig * 2^shift < 2^27). The values v, r and
+//! 2^d - 1 - r are range-checked below 2^32, two 16-bit limbs (`range.rs`).
 
 use p3_air::AirBuilder;
 use p3_field::{Field, PrimeCharacteristicRing};
