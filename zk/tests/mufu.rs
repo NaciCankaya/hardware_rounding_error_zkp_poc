@@ -329,6 +329,155 @@ fn rcp_cheats_rejected() {
     }));
 }
 
+/// MUFU.EX2 against a prover that fits the other columns to a false one: each cheat is a false
+/// result for its input that holds every constraint but one, without which this test fails.
+///   * `ftz` = -1 on a negative x: the bound's slack is then 3·be - 2, a small integer, and the
+///     result twice the true pattern: `assert_bool(ftz)`;
+///   * `tiny` = 1 with `big` = -1 (or -1 with 1) on a mid x: the case is still mid, the bounds'
+///     slacks are small, and the result is off by the patterns of 1 and inf: `assert_bool(big)`,
+///     `assert_bool(tiny)`;
+///   * a remainder of 2^15 more with the quotient one less, and a remainder one off with the
+///     quotient the field element that fits: the ranges of `s_rem` and `s`;
+///   * a negative x that is not whole taken as if it were (`comp` = 0, the fraction not
+///     complemented): the result is a power of two: `comp` = sign · [fr != 0];
+///   * a mantissa of 24 bits under the exponent below (the same pattern): the range of `mant`;
+///   * bits of xl that are not bits (2, 0 in places 15, 16 for 0, 1): the squarer keeps other
+///     partial products: `assert_bool`;
+///   * a NaN declared infinite: `inf` forces a zero mantissa.
+#[test]
+fn ex2_cheats_rejected() {
+    use poc_zk::range;
+    let w = FnAir::Ex2.width();
+    let one = u64::from(0x3F80_0000u32);
+    let inf = u64::from(0x7F80_0000u32);
+    let v = Val::from_u64;
+    // the result columns of a row, set to `out`
+    let set_out = |r: &mut Ex2Row<Val>, mid_out: Val, out: Val| (r.f.mid_out, r.f.out, r.y) = (mid_out, out, out);
+    let cheat = |x: u32, f: &dyn Fn(&mut Ex2Row<Val>)| {
+        let mut t = FnAir::Ex2.trace(&[x]);
+        assert!(!rejected(FnAir::Ex2, t.clone()));
+        f(view_mut(&mut t.values[..w]));
+        rejected(FnAir::Ex2, t)
+    };
+    // -3.1415927: n = 3, be = 122, the result be·2^23 + s
+    let x = 0xC049_0FDBu32;
+    let honest = u64::from(ex2::ex2(x).unwrap());
+    let be = honest >> 23;
+    assert!(cheat(x, &|r| {
+        r.f.ftz = -Val::ONE;
+        range::fill(&mut r.f.be_slack, (3 * be - 2) as i64);
+        r.f.neg = v(2 * honest);
+        set_out(r, v(2 * honest), v(2 * honest));
+    }));
+    let biased = i64::from((x >> 23) & 0xFF);
+    assert!(cheat(x, &|r| {
+        (r.f.tiny, r.f.big) = (Val::ONE, -Val::ONE);
+        range::fill(&mut r.f.case_lo, 133 - biased);
+        set_out(r, v(honest), v(honest + one));
+    }));
+    // 3.1415927: the result (127 + n)·2^23 + s
+    let x = 0x4049_0FDBu32;
+    let honest = u64::from(ex2::ex2(x).unwrap());
+    let biased = i64::from((x >> 23) & 0xFF);
+    assert!(cheat(x, &|r| {
+        (r.f.tiny, r.f.big) = (-Val::ONE, Val::ONE);
+        range::fill(&mut r.f.case_lo, 3 * biased - 341);
+        set_out(r, v(honest), v(honest + inf - one));
+    }));
+    // its interpolation: t = sig << 1, f = fr
+    let t = ((1u64 << 23) | u64::from(x & 0x7F_FFFF)) << 1;
+    let (n, f) = (t >> 23, t & ((1 << 23) - 1));
+    let (c0, c1, c2) = ex2::ROM[(f >> ex2::XL_BITS) as usize];
+    let xl = f & ((1 << ex2::XL_BITS) - 1);
+    let sum = (c0 << 13) + c1 * xl + c2 * ex2::square(xl) + ex2::BIAS;
+    let pos = |s: Val| v((127 + n) << 23) + s;
+    // the columns that follow from s for a positive x: mant_n, neg (be = 126 - n >= 1), the result
+    let with_s = |r: &mut Ex2Row<Val>, s: Val| {
+        r.f.mant_n = s;
+        r.f.neg = v((126 - n) << 23) + s;
+        set_out(r, pos(s), pos(s));
+    };
+    assert!(cheat(x, &|r| {
+        let s = (sum >> 15) - (1 << 23) - 1;
+        range::fill(&mut r.f.s, s as i64);
+        r.f.s_rem[0] = v((sum & 0x7FFF) + (1 << 15));
+        with_s(r, v(s));
+    }));
+    assert!(cheat(x, &|r| {
+        let rem = (sum & 0x7FFF) ^ 1;
+        let s = (v(sum) - v(rem)) * v(1 << 15).inverse() - v(1 << 23);
+        (r.f.s[0], r.f.s[1]) = (s, Val::ZERO);
+        r.f.s_rem[0] = v(rem);
+        with_s(r, s);
+    }));
+    // bits 2, 0 in places 15, 16 of xl = 0x10004: the partial product of places 16 and 2 is
+    // kept, that of places 15 and 2 dropped
+    let x = 0x4040_8002u32;
+    let t = ((1u64 << 23) | u64::from(x & 0x7F_FFFF)) << 1;
+    let (n, f) = (t >> 23, t & ((1 << 23) - 1));
+    let xl = f & ((1 << ex2::XL_BITS) - 1);
+    assert_eq!(xl, 0x1_0004);
+    let (c0, c1, c2) = ex2::ROM[(f >> ex2::XL_BITS) as usize];
+    assert!(cheat(x, &|r| {
+        let mut bits: Vec<u64> = (0..ex2::XL_BITS).map(|i| (xl >> i) & 1).collect();
+        (bits[15], bits[16]) = (2, 0);
+        let mut q = 0;
+        for i in 0..ex2::XL_BITS {
+            if 2 * i >= ex2::SQUARER_CUT {
+                q += (bits[i] * bits[i]) << (2 * i - ex2::SQUARER_CUT);
+            }
+            for j in (i + 1).max(ex2::SQUARER_CUT.saturating_sub(i + 1))..ex2::XL_BITS {
+                q += (bits[i] * bits[j]) << (i + j + 1 - ex2::SQUARER_CUT);
+            }
+        }
+        assert_ne!(q, ex2::square(xl));
+        let sum = (c0 << 13) + c1 * xl + c2 * q + ex2::BIAS;
+        let s = (sum >> 15) - (1 << 23);
+        (r.f.xl[15], r.f.xl[16]) = (Val::TWO, Val::ZERO);
+        range::fill(&mut r.f.s, s as i64);
+        range::fill(&mut r.f.s_rem, (sum & 0x7FFF) as i64);
+        r.f.mant_n = v(s);
+        r.f.neg = v((126 - n) << 23) + v(s);
+        let out = v((127 + n) << 23) + v(s);
+        set_out(r, out, out);
+    }));
+    // -3.1415927 as if it were whole: comp = 0, f = fr, the result 2^-3
+    let x = 0xC049_0FDBu32;
+    let t = ((1u64 << 23) | u64::from(x & 0x7F_FFFF)) << 1;
+    let (n, fr) = (t >> 23, t & ((1 << 23) - 1));
+    assert!(cheat(x, &|r| {
+        let (c0, c1, c2) = ex2::ROM[(fr >> ex2::XL_BITS) as usize];
+        let xl = fr & ((1 << ex2::XL_BITS) - 1);
+        let sum = (c0 << 13) + c1 * xl + c2 * ex2::square(xl) + ex2::BIAS;
+        range::fill(&mut r.f.hi, (fr >> ex2::XL_BITS) as i64);
+        for (i, b) in r.f.xl.iter_mut().enumerate() {
+            *b = v((xl >> i) & 1);
+        }
+        r.f.comp = Val::ZERO;
+        (r.f.c0, r.f.c1, r.f.c2) = (v(c0), v(c1), v(c2));
+        range::fill(&mut r.f.s, ((sum >> 15) - (1 << 23)) as i64);
+        range::fill(&mut r.f.s_rem, (sum & 0x7FFF) as i64);
+        // whole = sign - comp = 1: no fraction bits, be = 127 - n
+        let be = 127 - n;
+        r.f.mant_n = Val::ZERO;
+        range::fill(&mut r.f.be_slack, be as i64 - 1);
+        r.f.neg = v(be << 23);
+        set_out(r, v(be << 23), v(be << 23));
+    }));
+    // the pattern of 3.1415927 as the exponent below with a mantissa of 24 bits
+    let x = 0x4049_0FDBu32;
+    assert!(cheat(x, &|r| {
+        let out = ex2::fill_fields(&mut r.f, 0, i64::from(x >> 23) - 1, u64::from(x & 0x7F_FFFF) + (1 << 23));
+        assert_ne!(out, u64::from(ex2::ex2(x).unwrap()));
+        r.y = v(out);
+    }));
+    // a NaN declared infinite: +inf's row with a mantissa of 1
+    assert!(cheat(0x7F80_0000, &|r| {
+        r.f.mant[0] = Val::ONE;
+        r.x += Val::ONE;
+    }));
+}
+
 /// `rcp` is the emulator's MUFU.RCP on every positive normal input below 2^126, with the H100's
 /// table (POC_TABLES, as `poc/config.py`; half a minute):
 ///     POC_TABLES=../build/vectors/zk_poc_vectors_Qwen3-4B_H100/tables \

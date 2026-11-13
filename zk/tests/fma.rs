@@ -240,43 +240,106 @@ fn cases() -> Vec<(u32, u32, u32)> {
     set
 }
 
+/// The columns that are free by design, each with the column that is zero then: the inverses
+/// of values that are zero, and `neg` and `small` after an exact cancellation (X = 0).
+fn free_if_zero() -> [(usize, usize); 8] {
+    let idx: Vec<usize> = (0..WIDTH).collect();
+    let cols: &FmaRow<usize> = view(&idx);
+    let f = &cols.f;
+    [
+        (f.neg, f.x),
+        (f.small, f.x),
+        (f.nz_inv, f.x),
+        (f.sticky_inv, f.sticky),
+        (f.c_sticky_inv, f.c_sticky),
+        (f.a.class.snz_inv, f.a.class.snz),
+        (f.b.class.snz_inv, f.b.class.snz),
+        (f.c.class.snz_inv, f.c.class.snz),
+    ]
+}
+
+/// A row with its free cells set to zero.
+fn without_free(row: &[Val]) -> Vec<Val> {
+    let mut r = row.to_vec();
+    for (free, zero) in free_if_zero() {
+        if row[zero] == Val::ZERO {
+            r[free] = Val::ZERO;
+        }
+    }
+    r
+}
+
+/// A case's neighbours: the same alignment with one quantity changed. A splice of a case with a
+/// neighbour differs in what follows from that quantity only, so the one constraint that links
+/// it across the cut must reject it.
+fn neighbours((a, b, c): (u32, u32, u32)) -> Vec<(u32, u32, u32)> {
+    let sign = 1 << 31;
+    let mut out = vec![
+        (a ^ 0x101, b, c),               // another product
+        (a ^ 0x40_0000, b, c),           // another product, its leading bits
+        (a, b, c ^ 0x202),               // another addend
+        (a, b, c ^ 0x40_0000),
+        (a ^ sign, b, c ^ sign),         // both signs: the same magnitudes
+        (a ^ sign, b, c),                // add for subtract
+        (a, b, c.wrapping_add(1 << 23)), // the addend one binade up, down
+        (a, b, c.wrapping_sub(1 << 23)),
+        (a.wrapping_add(1 << 23), b, c), // the product one binade up, down
+        (a.wrapping_sub(1 << 23), b, c),
+        (a, b, 0),                       // no addend, no product
+        (0, b, c),
+    ];
+    out.retain(|&t| t != (a, b, c));
+    in_scope(out)
+}
+
 /// Rows spliced from two honest ones: the operands and the columns before a cut from one, the
-/// result and the columns from the cut on from the other, for every pair and every cut. The
-/// columns are in the order they are derived, so a splice holds every constraint within either
-/// part: every splice that differs from the honest row of its operands must break a constraint
-/// or a lookup across the cut. Removing a constraint that links two columns makes this test
-/// fail.
+/// result and the columns from the cut on from the other, for every case with each of its
+/// neighbours, both ways, and every cut. The columns are in the order they are derived, so a
+/// splice holds every constraint within either part: every splice that differs from the honest
+/// row of its operands must break a constraint or a lookup across the cut. Removing a constraint
+/// that links two columns makes this test fail.
 #[test]
 fn splices_rejected() {
-    let set = cases();
-    let honest = trace(&set);
-    let row = |i: usize| &honest.values[i * WIDTH..(i + 1) * WIDTH];
+    let pairs: Vec<((u32, u32, u32), (u32, u32, u32))> = cases().into_iter().flat_map(|t| neighbours(t).into_iter().flat_map(move |n| [(t, n), (n, t)])).collect();
     let mut spliced: Vec<Vec<Val>> = vec![];
-    for a in 0..set.len() {
-        for b in (0..set.len()).filter(|&b| b != a) {
+    let mut origin: Vec<(usize, usize)> = vec![];
+    for (base, chunk) in pairs.chunks(128).enumerate() {
+        let honest = trace(&chunk.iter().flat_map(|&(x, y)| [x, y]).collect::<Vec<_>>());
+        for i in 0..chunk.len() {
+            let (ra, rb) = (&honest.values[2 * i * WIDTH..(2 * i + 1) * WIDTH], &honest.values[(2 * i + 1) * WIDTH..(2 * i + 2) * WIDTH]);
             for cut in 4..WIDTH {
-                let mut r = row(a).to_vec();
-                r[3] = row(b)[3];
-                r[cut..].copy_from_slice(&row(b)[cut..]);
-                if r != row(a) && spliced.last() != Some(&r) {
+                let mut r = ra.to_vec();
+                r[3] = rb[3];
+                r[cut..].copy_from_slice(&rb[cut..]);
+                // the honest row but for its free cells is no false result
+                if without_free(&r) != without_free(ra) && spliced.last() != Some(&r) {
                     spliced.push(r);
+                    origin.push((128 * base + i, cut));
                 }
             }
         }
     }
+    let padding = trace(&[]).values[..WIDTH].to_vec();
     let height = spliced.len().next_power_of_two();
     let mut values: Vec<Val> = spliced.iter().flatten().copied().collect();
-    values.extend((spliced.len()..height).flat_map(|_| row(set.len()).to_vec()));
+    values.extend((spliced.len()..height).flat_map(|_| padding.clone()));
     let (rows, _) = stark::check_batch(&[FmaAir], vec![RowMajorMatrix::new(values, WIDTH)], &[vec![]]);
     let broken: std::collections::HashSet<usize> = rows[0].iter().copied().collect();
+    // the others alone, for their lookups
     let mut by_lookup = 0;
     for (i, r) in spliced.iter().enumerate().filter(|(i, _)| !broken.contains(i)) {
-        let mut alone = honest.clone();
+        let mut alone = trace(&[]);
         alone.values[..WIDTH].copy_from_slice(r);
-        assert!(rejected(alone), "splice {i} is accepted");
+        if !rejected(alone) {
+            let (pair, cut) = origin[i];
+            let (x, y) = pairs[pair];
+            let honest = trace(&[x]);
+            let differ: Vec<usize> = (0..WIDTH).filter(|&k| honest.values[k] != r[k]).collect();
+            panic!("the splice of {x:#010x?} with {y:#010x?} at column {cut} is accepted: result {:#x} for {:#x}, columns that differ from the honest row: {differ:?}", r[3].as_canonical_u64(), honest.values[3].as_canonical_u64());
+        }
         by_lookup += 1;
     }
-    println!("{} splices rejected, {by_lookup} of them by a lookup only", spliced.len());
+    println!("{} pairs, {} splices rejected, {by_lookup} of them by a lookup only", pairs.len(), spliced.len());
 }
 
 /// Every column of a row is fixed by its operands: with any single cell changed by +1 or -1,
@@ -291,17 +354,7 @@ fn every_column_is_fixed() {
     let idx: Vec<usize> = (0..WIDTH).collect();
     let cols: &FmaRow<usize> = view(&idx);
     let f = &cols.f;
-    // (a column that is free, the column that is zero then)
-    let free_if_zero = [
-        (f.neg, f.x),
-        (f.small, f.x),
-        (f.nz_inv, f.x),
-        (f.sticky_inv, f.sticky),
-        (f.c_sticky_inv, f.c_sticky),
-        (f.a.class.snz_inv, f.a.class.snz),
-        (f.b.class.snz_inv, f.b.class.snz),
-        (f.c.class.snz_inv, f.c.class.snz),
-    ];
+    let free_if_zero = free_if_zero();
     let (mut checked, mut free) = (0, 0);
     for (r, t) in set.iter().enumerate() {
         for col in 0..WIDTH {

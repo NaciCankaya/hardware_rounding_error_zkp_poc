@@ -241,7 +241,16 @@ pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &Ex2Cols<AB::Var>) -> (
 /// Fills the columns for the value `bits` and returns `ex2(bits)`.
 pub fn fill<F: Field>(c: &mut Ex2Cols<F>, bits: u32) -> Result<u32, OutOfScope> {
     let out = ex2(bits)?;
-    let (sign, biased, mant) = (u64::from(bits >> 31), i64::from((bits >> 23) & 0xFF), u64::from(bits & 0x7F_FFFF));
+    let filled = fill_fields(c, u64::from(bits >> 31), i64::from((bits >> 23) & 0xFF), u64::from(bits & 0x7F_FFFF));
+    debug_assert_eq!(filled, u64::from(out));
+    Ok(out)
+}
+
+/// Fills the columns from the fields of a pattern, sign·2^31 + biased·2^23 + mant, and returns
+/// the result column's value. `fill` calls it with a pattern's own fields; tests of the
+/// constraints call it with fields that are not (a mantissa of 24 bits under the exponent
+/// below), which a prover could claim for the same pattern: the range checks reject them.
+pub fn fill_fields<F: Field>(c: &mut Ex2Cols<F>, sign: u64, biased: i64, mant: u64) -> u64 {
     let (tiny, big) = (biased <= 103, biased >= 134);
     let mid = !tiny && !big;
     let inf = biased == 255;
@@ -254,7 +263,7 @@ pub fn fill<F: Field>(c: &mut Ex2Cols<F>, bits: u32) -> Result<u32, OutOfScope> 
     range::fill(&mut c.case_lo, if tiny { 103 - biased } else if big { biased - 134 } else { biased - 104 });
     range::fill(&mut c.case_hi, if mid { 133 - biased } else { 0 });
     // the shift: outside mid, none
-    let sig = (1 << 23) | mant;
+    let sig = (1 << 23) + mant;
     let left = !mid || biased >= 127;
     let shift = if mid { (biased - 127).unsigned_abs() } else { 0 };
     let (t, rem) = if left { (sig << shift, 0) } else { (sig >> shift, sig & ((1 << shift) - 1)) };
@@ -287,10 +296,10 @@ pub fn fill<F: Field>(c: &mut Ex2Cols<F>, bits: u32) -> Result<u32, OutOfScope> 
     let ftz = be < 1;
     let neg = if ftz { 0 } else { ((be as u64) << 23) + mant_n };
     let mid_out = if sign == 0 { ((127 + n) << 23) + s } else { neg };
+    let out = if tiny { u64::from(ONE) } else if big { (1 - sign) * u64::from(INF) } else { mid_out };
     c.mant_n = F::from_u64(mant_n);
     c.ftz = F::from_bool(ftz);
     range::fill(&mut c.be_slack, if ftz { -be } else { be - 1 });
-    (c.neg, c.mid_out, c.out) = (F::from_u64(neg), F::from_u64(mid_out), F::from_u32(out));
-    debug_assert!(!mid || mid_out == u64::from(out));
-    Ok(out)
+    (c.neg, c.mid_out, c.out) = (F::from_u64(neg), F::from_u64(mid_out), F::from_u64(out));
+    out
 }

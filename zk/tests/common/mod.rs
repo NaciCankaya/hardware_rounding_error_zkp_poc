@@ -202,6 +202,12 @@ pub fn flat_spot(st: &Statement) -> Option<(bool, usize)> {
 
 /// Random tensors with the operation's outputs on its elements.
 pub fn data(st: &Statement) -> Data {
+    data_with(st, 0)
+}
+
+/// `data` from other random tensors: `salt` = 0 gives `data`'s.
+pub fn data_with(st: &Statement, salt: u64) -> Data {
+    let bf16 = |seed: u64, n: usize| bf16(seed + 1000 * salt, n);
     let d = st.dims;
     let tensors = st.tensors();
     let mut r2: Vec<Vec<u16>> = tensors.iter().enumerate().map(|(i, &g)| bf16(10 + i as u64, st.bytes(g) / 2)).collect();

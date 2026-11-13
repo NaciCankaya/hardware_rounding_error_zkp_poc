@@ -354,6 +354,62 @@ fn rope_cheats_rejected() {
     }
 }
 
+/// Small statements of the attention block's operations, for `column_splices`.
+fn small_ops() -> Vec<Op> {
+    vec![
+        Op::Rope(Qk::Q, vec![3, 200]),
+        Op::Rope(Qk::K, vec![5, 69]),
+        Op::State(7, vec![6, 5]),
+        Op::Soft(7, vec![384, 385, 320, 17]),
+        Op::Norm(vec![7]),
+        Op::Value(7, vec![24, 20]),
+        Op::Score(7, vec![3, 385]),
+    ]
+}
+
+/// Traces spliced by columns from two honest ones of the same statement on other data: the
+/// columns before a cut from one, those from the cut on from the other, on every row. The
+/// columns are in the order they are derived, so a splice holds every constraint within either
+/// part; it is a consistent trace only if no constraint links the parts. Every splice must break
+/// a row constraint of the operation's AIR (but for the cuts inside the first operand's table
+/// entry, which its lookup rejects). Removing a constraint that links two columns of a row makes
+/// this test fail.
+#[test]
+fn column_splices() {
+    use p3_matrix::dense::RowMajorMatrix;
+    for op in small_ops() {
+        let st = blank(20, op.clone(), 500, 385, 0);
+        let traces: Vec<RowMajorMatrix<Val>> = (0..2)
+            .map(|salt| {
+                let (own, o) = open(&st, &data_with(&st, salt));
+                let [t, _] = poc::traces(&own, &o).unwrap();
+                t
+            })
+            .collect();
+        let air = st.airs().unwrap().0[0].clone();
+        let (w, a, b) = (traces[0].width, &traces[0].values, &traces[1].values);
+        let mut holds = vec![];
+        let mut tried = 0;
+        for cut in 1..w {
+            let mut values = a.clone();
+            for (row, other) in values.chunks_mut(w).zip(b.chunks(w)) {
+                row[cut..].copy_from_slice(&other[cut..]);
+            }
+            if values == *a || values == *b {
+                continue;
+            }
+            tried += 1;
+            if stark::check_batch(&[air.clone()], vec![RowMajorMatrix::new(values, w)], &[vec![]]).0[0].is_empty() {
+                holds.push(cut);
+            }
+        }
+        println!("{op:?}: {tried} of {} cuts differ from both traces; every row constraint holds at {holds:?}", w - 1);
+        // the cuts inside the first operand's table entry (pattern, sign, exponent, significand):
+        // the lookup of that entry rejects them, not a row constraint
+        assert!(tried > 100 && holds.iter().all(|&cut| cut <= 3), "{op:?}: {holds:?}");
+    }
+}
+
 /// Scores against a cached context: the keys before it are opened from R0, the others from R1.
 #[test]
 fn cached_context() {
