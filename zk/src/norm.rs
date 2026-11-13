@@ -246,3 +246,120 @@ where
         BUS.send(builder, [AB::Expr::ZERO, s.out_at.into(), out], Count::bounded(s.active.into(), 1));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+
+    use std::collections::BTreeSet;
+
+    use p3_field::PrimeCharacteristicRing;
+
+    use super::*;
+    use crate::faults::breaks;
+    use crate::stark::Val;
+
+    const DIM: usize = 4;
+
+    /// One head of a token with 3 keys: lanes 0 and 1 have keys, lanes 2 and 3 none. Rows 0..4
+    /// are its outputs, row 4 is the first padding row.
+    fn air() -> NormAir {
+        let h = head(3, 3);
+        assert_eq!(h.lanes.map(|l| l.is_some()), [true, true, false, false]);
+        NormAir { heads: vec![h], dim: DIM }
+    }
+
+    const ACC: [f32; DIM] = [1.5, -0.75, 3.0, 0.125];
+    const LANES: [f32; 4] = [0.5, 1.25, 0.0, 0.0];
+
+    fn honest() -> RowMajorMatrix<Val> {
+        let lanes = [Some(LANES[0].to_bits()), Some(LANES[1].to_bits()), None, None];
+        let t = air().trace(&[(ACC.map(f32::to_bits).to_vec(), lanes)]).unwrap().0;
+        assert!(breaks(&air(), &t).nothing());
+        t
+    }
+
+    fn row(t: &mut RowMajorMatrix<Val>, r: usize) -> &mut NormCols<Val> {
+        view_mut(&mut t.values[r * NUM_COLS..(r + 1) * NUM_COLS])
+    }
+
+    /// What a prover gives the head's gadgets; `None`: the honest operand for what the gadgets
+    /// before it give.
+    #[derive(Clone, Copy, Default)]
+    struct Claim {
+        /// The lane sums added on the first row.
+        lanes: Option<[u32; 4]>,
+        /// The operands of the last add, and the reciprocal's argument.
+        total: Option<(u32, u32)>,
+        rcp: Option<u32>,
+        /// inv on the first row, and from a later row on.
+        inv: Option<u32>,
+        switch: Option<(usize, u32)>,
+        /// The factor of a row's product.
+        factor: Option<(usize, u32)>,
+    }
+
+    /// Fills the head's rows from the claim, every gadget on the results of those before it.
+    fn fill(t: &mut RowMajorMatrix<Val>, claim: Claim) {
+        let mut inv = 0;
+        for d in 0..DIM {
+            let row = row(t, d);
+            let l = if d == 0 { claim.lanes.unwrap_or(LANES.map(f32::to_bits)) } else { [0; 4] };
+            let a = fp32::fill_add(&mut row.sum02, l[0], l[2]).unwrap();
+            let b = fp32::fill_add(&mut row.sum13, l[1], l[3]).unwrap();
+            let (ta, tb) = if d == 0 { claim.total.unwrap_or((a, b)) } else { (a, b) };
+            let total = fp32::fill_add(&mut row.total, ta, tb).unwrap();
+            let r = rcp::fill(&mut row.rcp, if d == 0 { claim.rcp.unwrap_or(total) } else { ONE }).unwrap();
+            if d == 0 {
+                inv = claim.inv.unwrap_or(r);
+            }
+            if let Some((_, other)) = claim.switch.filter(|s| s.0 == d) {
+                inv = other;
+            }
+            row.inv = Val::from_u32(inv);
+            let factor = claim.factor.filter(|f| f.0 == d).map_or(inv, |f| f.1);
+            let product = fp32::fill_mul(&mut row.scaled, ACC[d].to_bits(), factor).unwrap();
+            epilogue::fill(&mut row.cast, product);
+        }
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        let air = air();
+        let b = f32::to_bits;
+        let mut hit = BTreeSet::new();
+        let mut t = honest();
+        fill(&mut t, Claim::default());
+        assert_eq!(t, honest());
+        let mut cheat = |at: usize, claim: Claim| {
+            let mut t = honest();
+            fill(&mut t, claim);
+            assert_ne!(t, honest());
+            hit.insert(breaks(&air, &t).one_constraint(at));
+        };
+        // the last add on other operands than the two sums before it
+        cheat(0, Claim { total: Some((b(2.0), b(LANES[1]))), ..Claim::default() });
+        cheat(0, Claim { total: Some((b(LANES[0]), b(2.0))), ..Claim::default() });
+        // a sum for a lane without keys
+        cheat(0, Claim { lanes: Some([b(0.5), b(1.25), b(4.0), 0]), ..Claim::default() });
+        // the reciprocal of another value than the total; another inv than the reciprocal;
+        // another inv from the third row on; another factor than inv on one row
+        cheat(0, Claim { rcp: Some(b(3.0)), ..Claim::default() });
+        cheat(0, Claim { inv: Some(b(0.25)), ..Claim::default() });
+        cheat(1, Claim { switch: Some((2, b(0.25))), ..Claim::default() });
+        cheat(2, Claim { factor: Some((2, b(0.25))), ..Claim::default() });
+        // a padding row: an inv, and an accumulator, that are not zero (its values are not
+        // sent: harmless by themselves)
+        let mut t = honest();
+        let padding = row(&mut t, DIM);
+        padding.inv = Val::from_u32(b(0.5));
+        fp32::fill_mul(&mut padding.scaled, 0, b(0.5)).unwrap();
+        hit.insert(breaks(&air, &t).one_constraint(DIM));
+        let mut t = honest();
+        fp32::fill_mul(&mut row(&mut t, DIM).scaled, b(1.0), 0).unwrap();
+        hit.insert(breaks(&air, &t).one_constraint(DIM));
+
+        // 9 constraints, each broken alone by a witness above
+        assert_eq!(hit.len(), 9, "{hit:?}");
+    }
+}

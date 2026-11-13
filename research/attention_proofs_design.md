@@ -101,8 +101,14 @@ Each will be counted on the real runs before it is accepted as a limit.
 
 1. `poc/slices.py` is the specification. Every witness generator must reproduce all package vectors of
    its kind and edge-case vectors from the emulator.
-2. For every case split, a witness that claims the wrong case, otherwise consistent, must be rejected.
-3. Mutation: each constraint is disabled in turn; a test must fail.
+2. For every constraint, a witness with one false value and every other column fitted to it, which
+   breaks this constraint and nothing else (`zk/src/faults.rs`, the `tests` module of each circuit,
+   `zk/tests/mufu.rs`). Tampering with one cell, or splicing honest rows, does not do this: such
+   witnesses are rejected by several constraints at once, and a test built on them still passes
+   when one of those is removed.
+3. Mutation: each constraint is disabled in turn; a test must fail. A constraint whose removal no
+   test notices is either shown to follow from the others (stated in its circuit's test) or gets
+   a witness as in 2.
 4. Each equation carries its argument that it holds over the integers (no wrap-around modulo p).
 5. Statement binding: a proof must fail for another root, token, element list or batch; the package's
    tampered openings must fail.

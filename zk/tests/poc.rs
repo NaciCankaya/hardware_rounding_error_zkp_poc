@@ -381,8 +381,9 @@ fn small_ops() -> Vec<Op> {
 /// columns are in the order they are derived, so a splice holds every constraint within either
 /// part; it is a consistent trace only if no constraint links the parts. Every splice must break
 /// a row constraint of the operation's AIR (but for the cuts inside the first operand's table
-/// entry, which its lookup rejects). Removing a constraint that links two columns of a row makes
-/// this test fail.
+/// entry, which its lookup rejects). A splice is usually rejected by several constraints at once,
+/// so this does not show that each of them is needed: that is what the `tests` module of every
+/// AIR is for (`faults.rs`).
 #[test]
 fn column_splices() {
     use p3_matrix::dense::RowMajorMatrix;

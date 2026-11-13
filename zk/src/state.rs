@@ -143,6 +143,20 @@ pub fn state(scores: &[u32], prev: Option<u32>, scale: u32) -> Result<(u32, u32)
     Ok((mx, ex2::ex2(dc)?))
 }
 
+/// Fills a row's gadgets, d = fma(a, b, c), d · scale and the MUFU.EX2 of that, for
+/// `operands` (a, b, c, scale), and the factor written: the EX2's result. Without operands the
+/// gadgets compute on zeros and the factor is 0.
+fn fill_gadgets<F: PrimeField64>(row: &mut StateCols<F>, operands: Option<(u32, u32, u32, u32)>) -> Result<u32, OutOfScope> {
+    let (a, b, c, scale) = operands.unwrap_or((0, 0, 0, 0));
+    let d = fma::fill(&mut row.sub, a, b, c)?;
+    let dc = fp32::fill_mul(&mut row.mul, d, scale)?;
+    let r = ex2::fill(&mut row.ex2, dc)?;
+    let r = if operands.is_some() { r } else { 0 };
+    range::fill(&mut row.r_lo, i64::from(r & 0xFFFF));
+    range::fill(&mut row.r_hi, i64::from(r >> 16));
+    Ok(r)
+}
+
 fn fill_parts<F: Field>(p: &mut Parts<F>, bits: u32) {
     p.sign = F::from_u32(bits >> 31);
     range::fill(&mut p.lo, i64::from(bits & 0xFFFF));
@@ -164,17 +178,8 @@ impl StateAir {
         let mut values = F::zero_vec(self.height() * NUM_COLS);
         let mut rows = values.chunks_mut(NUM_COLS);
         let mut out = Vec::with_capacity(inputs.len());
-        let idle = |row: &mut StateCols<F>, rescale: Option<(u32, u32)>| -> Result<u32, OutOfScope> {
-            // the gadgets: on (prev, mx) if the row rescales, else on zeros
-            let (a, b, c) = rescale.map_or((0, 0, 0), |(prev, mx)| (prev, ONE, mx ^ 1 << 31));
-            let d = fma::fill(&mut row.sub, a, b, c)?;
-            let dc = fp32::fill_mul(&mut row.mul, d, if rescale.is_some() { self.scale } else { 0 })?;
-            let r = ex2::fill(&mut row.ex2, dc)?;
-            let r = if rescale.is_some() { r } else { 0 };
-            range::fill(&mut row.r_lo, i64::from(r & 0xFFFF));
-            range::fill(&mut row.r_hi, i64::from(r >> 16));
-            Ok(r)
-        };
+        // the gadgets: on (prev, 1, -mx) and c if the row rescales, else on zeros
+        let idle = |row: &mut StateCols<F>, rescale: Option<(u32, u32)>| fill_gadgets(row, rescale.map(|(prev, mx)| (prev, ONE, mx ^ 1 << 31, self.scale)));
         for (tile, (scores, prev)) in self.tiles.iter().zip(inputs) {
             assert!(scores.len() == tile.keys && prev.is_some() == tile.prev && (1..=TILE).contains(&tile.keys));
             let (mx, r) = state(scores, *prev, self.scale).map_err(|e| OutOfScope(format!("tile {}: {}", tile.index, e.0)))?;
@@ -323,5 +328,230 @@ where
         for (i, half) in [cur[1].clone(), high(&cur), r_lo, r_hi].into_iter().enumerate() {
             BUS.send(builder, [k(1), at(s.state_at, i as u64), half], Count::bounded(s.last.into(), 1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+
+    use std::collections::BTreeSet;
+
+    use p3_field::PrimeCharacteristicRing;
+
+    use super::*;
+    use crate::faults::breaks;
+    use crate::poc::QWEN3_4B;
+    use crate::stark::Val;
+
+    /// The first rows of tile X (4 scores, no tile before it) and of tile Y (2 scores, then the
+    /// maximum of the tile before it; its last row, Y + 2, rescales).
+    const X: usize = 0;
+    const Y: usize = 4;
+    const SCORES: [f32; 4] = [1.0, 3.0, -2.0, 2.5];
+    /// The maximum before an element's first row.
+    const START: u32 = u32::MAX;
+
+    fn air() -> StateAir {
+        StateAir { tiles: vec![Tile { index: 2, keys: 4, prev: false }, Tile { index: 5, keys: 2, prev: true }], scale: QWEN3_4B.scale_log2() }
+    }
+
+    /// The honest trace with the scores `x` in tile X; tile Y has the scores 0.5 and 3 and the
+    /// maximum 2.75 before it: its state is (3, EX2((2.75 - 3) · c)).
+    fn honest(x: [f32; 4]) -> RowMajorMatrix<Val> {
+        let t = air().trace(&[(x.map(f32::to_bits).to_vec(), None), (vec![0.5f32.to_bits(), 3f32.to_bits()], Some(2.75f32.to_bits()))]).unwrap().0;
+        assert!(breaks(&air(), &t).nothing());
+        t
+    }
+
+    fn row(t: &mut RowMajorMatrix<Val>, r: usize) -> &mut StateCols<Val> {
+        view_mut(&mut t.values[r * NUM_COLS..(r + 1) * NUM_COLS])
+    }
+
+    fn f(v: u64) -> Val {
+        Val::from_u64(v)
+    }
+
+    /// (sign, low half, high half without the sign) of a pattern.
+    fn fields(bits: u32) -> [Val; 3] {
+        [f(u64::from(bits >> 31)), f(u64::from(bits & 0xFFFF)), f(u64::from((bits >> 16) & 0x7FFF))]
+    }
+
+    fn fields_of(x: f32) -> [Val; 3] {
+        fields(x.to_bits())
+    }
+
+    fn set(p: &mut Parts<Val>, x: [Val; 3]) {
+        (p.sign, p.lo[0], p.hi[0]) = (x[0], x[1], x[2]);
+    }
+
+    /// ord of fields, as the constraints compute it.
+    fn ord_of(x: [Val; 3]) -> Val {
+        (Val::ONE - x[0].double()) * (x[2] * f(1 << 16) + x[1])
+    }
+
+    /// The limbs of a value below 2^(16 N); any other value goes whole into the first limb,
+    /// which is then no entry of `Range`.
+    fn limbs<const N: usize>(x: Val) -> [Val; N] {
+        let v = x.as_canonical_u64();
+        core::array::from_fn(|k| if v >> (16 * N).min(63) == 0 { f((v >> (16 * k)) & 0xFFFF) } else if k == 0 { x } else { Val::ZERO })
+    }
+
+    /// Fills a row's comparison from what a prover claims: the maximum before the row, the
+    /// candidate and `take`, any field elements. The slacks and the maximum after the row are
+    /// what the constraints then force. Returns the maximum after the row.
+    fn claim(row: &mut StateCols<Val>, prev: [Val; 3], v: [Val; 3], take: Val) -> [Val; 3] {
+        set(&mut row.prev, prev);
+        set(&mut row.v, v);
+        row.finite = limbs(f(FINITE_HI) - v[2]);
+        row.take = take;
+        let gap = ord_of(v) - ord_of(prev);
+        row.slack = limbs((gap - Val::ONE) * take - gap * (Val::ONE - take));
+        let cur = core::array::from_fn(|i| prev[i] + (v[i] - prev[i]) * take);
+        set(&mut row.cur, cur);
+        cur
+    }
+
+    /// `claim` on consecutive rows from row `first`, the first from the maximum `start`.
+    fn chain(t: &mut RowMajorMatrix<Val>, first: usize, start: [Val; 3], rows: &[([Val; 3], Val)]) -> [Val; 3] {
+        rows.iter().enumerate().fold(start, |cur, (i, &(v, take))| claim(row(t, first + i), cur, v, take))
+    }
+
+    /// The candidates with the `take` an honest prover has for each, from the maximum `start`.
+    fn takes(start: u32, candidates: &[f32]) -> Vec<([Val; 3], Val)> {
+        let mut cur = start;
+        let mut out = vec![];
+        for v in candidates.iter().map(|v| v.to_bits()) {
+            let take = ord(v) > ord(cur);
+            out.push((fields(v), Val::from_bool(take)));
+            if take {
+                cur = v;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        let air = air();
+        let (zero, one, two) = (Val::ZERO, Val::ONE, Val::TWO);
+        let mut hit = BTreeSet::new();
+
+        // --- the candidate's fields
+        // sign = 1/2 for the candidate 3.0, with 2^14 less in its high half: the same pattern
+        // (the halves sent are 3.0's), but ord = 0, so the maximum passes it by
+        let mut t = honest(SCORES);
+        let hidden = [two.inverse(), zero, f(0x4040 - 0x4000)];
+        assert_eq!(hidden[0] * f(1 << 15) + hidden[2], f(0x4040));
+        let cur = chain(&mut t, X, fields(START), &[(fields_of(1.0), one), (hidden, zero), (fields_of(-2.0), zero), (fields_of(2.5), one)]);
+        assert_eq!(cur, fields_of(2.5));
+        hit.insert(breaks(&air, &t).one_constraint(X + 1));
+        // -2.0 with 2^16 more in its low half and one less in the high one: the range of lo
+        let mut t = honest(SCORES);
+        let mut rows = takes(START, &SCORES);
+        rows[2].0 = [one, f(1 << 16), f(0x4000 - 1)];
+        let _ = chain(&mut t, X, fields(START), &rows);
+        breaks(&air, &t).one_range_check(X + 2, 1);
+        // the NaN 0x7FFF1234 as the sign bit with the high half -1: finite by its bound, and
+        // a small positive number in the comparison: the range of hi
+        let mut t = honest(SCORES);
+        let mut rows = takes(START, &SCORES);
+        rows[2].0 = [one, f(0x1234), -one];
+        assert_eq!(rows[2].0[0] * f(1 << 15) + rows[2].0[2], f(0x7FFF));
+        let _ = chain(&mut t, X, fields(START), &rows);
+        breaks(&air, &t).one_range_check(X + 2, 2);
+        // +inf as the last candidate: the state is then (+inf, 0): the bound of a finite value
+        let mut t = honest(SCORES);
+        let mut rows = takes(START, &SCORES);
+        rows[3] = (fields(0x7F80_0000), one);
+        let _ = chain(&mut t, X, fields(START), &rows);
+        breaks(&air, &t).one_range_check(X + 3, 1);
+
+        // --- where the maximum starts, and that it continues
+        // from the largest positive pattern: no candidate is taken
+        let mut t = honest(SCORES);
+        let high = [zero, f(0xFFFF), f(0x7FFF)];
+        assert_eq!(chain(&mut t, X, high, &SCORES.map(|v| (fields_of(v), zero))), high);
+        hit.insert(breaks(&air, &t).one_constraint(X));
+        // from other low and high halves (still below every candidate here)
+        for start in [0xFFFF_1234u32, 0xFFFE_FFFF] {
+            let mut t = honest(SCORES);
+            let _ = chain(&mut t, X, fields(start), &takes(start, &SCORES));
+            hit.insert(breaks(&air, &t).one_constraint(X));
+        }
+        // the second row starts from another maximum than the first row's: one unit more
+        let mut t = honest(SCORES);
+        let other = 1f32.to_bits() + 1;
+        let _ = chain(&mut t, X + 1, fields(other), &takes(other, &SCORES[1..]));
+        hit.insert(breaks(&air, &t).one_constraint(X));
+
+        // --- the comparison
+        // take = 2 on 1.5 after 1.0: the maximum after it is 2·1.5 - 1.0 in every field, 2.0
+        let mut t = honest([1.0, 1.5, -2.0, 2.5]);
+        let cur = chain(&mut t, X, fields(START), &[(fields_of(1.0), one), (fields_of(1.5), two)]);
+        assert_eq!(cur, fields_of(2.0));
+        let _ = chain(&mut t, X + 2, cur, &takes(2f32.to_bits(), &[-2.0, 2.5]));
+        hit.insert(breaks(&air, &t).one_constraint(X + 1));
+        // -2.0 taken after 3.0: the maximum is then 2.5, and the slack of the comparison negative
+        let mut t = honest(SCORES);
+        let cur = chain(&mut t, X, fields(START), &[(fields_of(1.0), one), (fields_of(3.0), one), (fields_of(-2.0), one), (fields_of(2.5), one)]);
+        assert_eq!(cur, fields_of(2.5));
+        breaks(&air, &t).one_range_check(X + 2, 1);
+        // a candidate that is not taken, 6 units below the maximum, becomes the maximum after
+        // its row all the same (its low half; the other fields are equal)
+        let near = [f32::from_bits(0x4040_0009), f32::from_bits(0x4040_0003), -2.0, 2.5];
+        let mut t = honest(near);
+        let _ = chain(&mut t, X, fields(START), &takes(START, &near[..2]));
+        row(&mut t, X + 1).cur.lo[0] = f(3);
+        let _ = chain(&mut t, X + 2, fields(0x4040_0003), &takes(0x4040_0003, &near[2..]));
+        hit.insert(breaks(&air, &t).one_constraint(X + 1));
+
+        // --- the rescale factor, on row Y + 2: the candidate 2.75, the maximum 3
+        let (v, mx, scale) = (2.75f32.to_bits(), 3f32.to_bits(), air.scale);
+        let operands = (v, ONE, mx ^ 1 << 31, scale);
+        // the subtraction on another minuend, another factor than 1, another subtrahend; the
+        // product with another constant than c
+        let mut t = honest(SCORES);
+        let factor = fill_gadgets(row(&mut t, Y + 2), Some(operands)).unwrap();
+        assert!(breaks(&air, &t).nothing());
+        for other in [(2.5f32.to_bits(), ONE, operands.2, scale), (v, 2f32.to_bits(), operands.2, scale), (v, ONE, (-2f32).to_bits(), scale), (v, ONE, operands.2, 0.25f32.to_bits())] {
+            let mut t = honest(SCORES);
+            assert_ne!(fill_gadgets(row(&mut t, Y + 2), Some(other)).unwrap(), factor);
+            hit.insert(breaks(&air, &t).one_constraint(Y + 2));
+        }
+        // the product of another difference, and the EX2 of another product
+        let mut t = honest(SCORES);
+        let r = row(&mut t, Y + 2);
+        let dc = fp32::fill_mul(&mut r.mul, (-0.5f32).to_bits(), scale).unwrap();
+        let out = ex2::fill(&mut r.ex2, dc).unwrap();
+        (r.r_lo[0], r.r_hi[0]) = (f(u64::from(out & 0xFFFF)), f(u64::from(out >> 16)));
+        hit.insert(breaks(&air, &t).one_constraint(Y + 2));
+        let mut t = honest(SCORES);
+        let r = row(&mut t, Y + 2);
+        let out = ex2::fill(&mut r.ex2, (-0.1f32).to_bits()).unwrap();
+        (r.r_lo[0], r.r_hi[0]) = (f(u64::from(out & 0xFFFF)), f(u64::from(out >> 16)));
+        hit.insert(breaks(&air, &t).one_constraint(Y + 2));
+        // the factor written: 2^16 more in the low half with one less in the high one; a low
+        // half one off with the high half the field element that fits; another factor
+        let mut t = honest(SCORES);
+        let r = row(&mut t, Y + 2);
+        let (lo, hi) = (r.r_lo[0], r.r_hi[0]);
+        (r.r_lo[0], r.r_hi[0]) = (lo + f(1 << 16), hi - one);
+        breaks(&air, &t).one_range_check(Y + 2, 1);
+        let mut t = honest(SCORES);
+        let r = row(&mut t, Y + 2);
+        (r.r_lo[0], r.r_hi[0]) = (lo + one, hi - f(1 << 16).inverse());
+        breaks(&air, &t).one_range_check(Y + 2, 1);
+        let mut t = honest(SCORES);
+        row(&mut t, Y + 2).r_hi[0] = hi + one;
+        let written = breaks(&air, &t).one_constraint(Y + 2);
+        // and a factor other than 0 where the row does not rescale: the same constraint
+        let mut t = honest(SCORES);
+        row(&mut t, X + 3).r_lo[0] = f(5);
+        assert_eq!(breaks(&air, &t).one_constraint(X + 3), written);
+        hit.insert(written);
+
+        // 14 constraints, each broken alone by a witness above, and 6 range checks
+        assert_eq!(hit.len(), 14, "{hit:?}");
     }
 }

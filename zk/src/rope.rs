@@ -219,3 +219,88 @@ where
         BUS.send(builder, [AB::Expr::ONE, s.index.into(), sum], active());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::faults::breaks;
+    use crate::stark::Val;
+
+    /// 1.5 and -0.5 rotated with the cosine 0.75 and the sine 0.5.
+    const X: u16 = 0x3FC0;
+    const Y: u16 = 0xBF00;
+    const COS: u16 = 0x3F40;
+    const SIN: u16 = 0x3F00;
+    const NAN: u16 = 0x7FC1;
+
+    fn air() -> RopeAir {
+        RopeAir { rows: vec![RopeRow { cos: COS, sin: SIN, x: 3, y: 67 }] }
+    }
+
+    fn honest() -> RowMajorMatrix<Val> {
+        let t = air().trace(&[(X, Y)]).unwrap().0;
+        assert!(breaks(&air(), &t).nothing());
+        t
+    }
+
+    /// What a prover gives the gadgets of the row; `None`: the honest operand.
+    #[derive(Clone, Copy, Default)]
+    struct Claim {
+        /// The values sent as x and y.
+        sent: Option<(u16, u16)>,
+        /// The operands of the two products.
+        x: Option<u16>,
+        cos: Option<u16>,
+        y: Option<u16>,
+        sin: Option<u16>,
+        /// The operands of the sum.
+        p: Option<u16>,
+        q: Option<u16>,
+    }
+
+    fn fill(t: &mut RowMajorMatrix<Val>, claim: Claim) {
+        let r: &mut RopeCols<Val> = view_mut(&mut t.values[..NUM_COLS]);
+        let (x, y) = claim.sent.unwrap_or((X, Y));
+        (r.x, r.y) = (Val::from_u16(x), Val::from_u16(y));
+        let wide = |v: u16| u32::from(v) << 16;
+        let p = fp32::fill_mul(&mut r.mul_cos, wide(claim.x.unwrap_or(x)), wide(claim.cos.unwrap_or(COS))).unwrap();
+        let p = epilogue::fill(&mut r.cast_cos, p);
+        let q = fp32::fill_mul(&mut r.mul_sin, wide(claim.y.unwrap_or(y)), wide(claim.sin.unwrap_or(SIN))).unwrap();
+        let q = epilogue::fill(&mut r.cast_sin, q);
+        bf16_add::fill(&mut r.add, claim.p.unwrap_or(p), claim.q.unwrap_or(q)).unwrap();
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        let air = air();
+        let mut hit = BTreeSet::new();
+        let mut t = honest();
+        fill(&mut t, Claim::default());
+        assert_eq!(t, honest());
+        let claims = [
+            // a product of another value than the one sent, or with another constant
+            Claim { x: Some(0x4000), ..Claim::default() },
+            Claim { cos: Some(0x3F00), ..Claim::default() },
+            Claim { y: Some(0x4000), ..Claim::default() },
+            Claim { sin: Some(0x3F40), ..Claim::default() },
+            // a NaN in the head row, as x and as y
+            Claim { sent: Some((NAN, Y)), ..Claim::default() },
+            Claim { sent: Some((X, NAN)), ..Claim::default() },
+            // the sum of other values than the two products
+            Claim { p: Some(0x3F80), ..Claim::default() },
+            Claim { q: Some(0x3F80), ..Claim::default() },
+        ];
+        for claim in claims {
+            let mut t = honest();
+            fill(&mut t, claim);
+            assert_ne!(t, honest());
+            hit.insert(breaks(&air, &t).one_constraint(0));
+        }
+        // 8 constraints, each broken alone by a witness above
+        assert_eq!(hit.len(), 8, "{hit:?}");
+    }
+}

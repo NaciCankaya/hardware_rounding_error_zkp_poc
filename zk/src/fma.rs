@@ -360,3 +360,423 @@ pub fn fill<F: Field>(c: &mut FmaCols<F>, a: u32, b: u32, cc: u32) -> Result<u32
     (c.main, c.alt, c.out) = (F::from_u64(main), F::from_u64(alt), F::from_u32(r.out));
     Ok(r.out)
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+    //!
+    //! `fill_over` fills a row as the constraints derive it, column by column, from the operands
+    //! and from what a prover claims in place of any derived value (`Over`): one false value,
+    //! and everything after it fitted to it. With no claim it is `fill`.
+
+    use std::collections::BTreeSet;
+
+    use p3_air::{Air, BaseAir, WindowAccess};
+    use p3_field::PrimeField64;
+    use p3_matrix::dense::RowMajorMatrix;
+
+    use super::*;
+    use crate::cols::{view, view_mut};
+    use crate::faults::{Broken, breaks};
+    use crate::stark::Val;
+    use crate::table::Table;
+
+    /// One fused multiply-add per row: y = fma(a, b, c).
+    #[repr(C)]
+    struct Row<T> {
+        a: T,
+        b: T,
+        c: T,
+        y: T,
+        f: FmaCols<T>,
+    }
+
+    const WIDTH: usize = size_of::<Row<u8>>();
+
+    #[derive(Clone, Copy, Debug)]
+    struct Probe;
+
+    impl<F: Field> BaseAir<F> for Probe {
+        fn width(&self) -> usize {
+            WIDTH
+        }
+
+        fn main_next_row_columns(&self) -> Vec<usize> {
+            vec![]
+        }
+
+        fn max_constraint_degree(&self) -> Option<usize> {
+            Some(3)
+        }
+    }
+
+    impl<AB: InteractionBuilder> Air<AB> for Probe
+    where
+        AB::F: Field,
+    {
+        fn eval(&self, builder: &mut AB) {
+            let row: Vec<AB::Var> = builder.main().current_slice().to_vec();
+            let r: &Row<AB::Var> = view(&row);
+            let ([a, b, c], y) = eval::<AB>(builder, &r.f);
+            builder.assert_eq(a, r.a);
+            builder.assert_eq(b, r.b);
+            builder.assert_eq(c, r.c);
+            builder.assert_eq(y, r.y);
+        }
+    }
+
+    fn f(v: u64) -> Val {
+        Val::from_u64(v)
+    }
+
+    fn fi(v: i128) -> Val {
+        if v >= 0 { f(v as u64) } else { -f((-v) as u64) }
+    }
+
+    /// A field element as the integer of least absolute value.
+    fn int(v: Val) -> i128 {
+        let c = v.as_canonical_u64();
+        if c > Val::ORDER_U64 / 2 { i128::from(c) - i128::from(Val::ORDER_U64) } else { i128::from(c) }
+    }
+
+    /// The limbs of a value below 2^(16 N); any other value goes whole into the first limb,
+    /// which is then no entry of `Range`.
+    fn limbs<const N: usize>(x: Val) -> [Val; N] {
+        let v = x.as_canonical_u64();
+        core::array::from_fn(|k| if v >> (16 * N).min(63) == 0 { f((v >> (16 * k)) & 0xFFFF) } else if k == 0 { x } else { Val::ZERO })
+    }
+
+    /// (nz, inv) of `is_nonzero` for x, or for a claimed nz.
+    fn flag(x: Val, claim: Option<Val>) -> (Val, Val) {
+        (claim.unwrap_or(Val::from_bool(x != Val::ZERO)), if x == Val::ZERO { Val::ZERO } else { x.inverse() })
+    }
+
+    /// 2^v for an integer v in [0, 64), else 0.
+    fn pow2(v: Val) -> Val {
+        match int(v) {
+            e @ 0..64 => f(1 << e),
+            _ => Val::ZERO,
+        }
+    }
+
+    /// What a prover claims in place of a derived value; `None`: what the constraints give.
+    #[derive(Clone, Default)]
+    struct Over {
+        /// (P >> 24, P mod 2^24) and whether the low part is not 0.
+        p: Option<(Val, Val)>,
+        sticky: Option<Val>,
+        sp: Option<Val>,
+        pnz: Option<Val>,
+        both: Option<Val>,
+        sub: Option<Val>,
+        /// (m_a, m_b1, m_b2) and (cap_a, cap_b2).
+        m: Option<[Val; 3]>,
+        caps: Option<[Val; 2]>,
+        shift: Option<Val>,
+        pow: Option<Val>,
+        /// (C >> u, C mod 2^u) and whether the low part is not 0.
+        split: Option<(Val, Val)>,
+        c_sticky: Option<Val>,
+        pt: Option<Val>,
+        ct: Option<Val>,
+        neg: Option<Val>,
+        x: Option<Val>,
+        nz: Option<Val>,
+        small: Option<Val>,
+        x_small: Option<Val>,
+        z: Option<Val>,
+        pow_z: Option<Val>,
+        xn: Option<Val>,
+        sh: Option<Val>,
+        pow_sh: Option<Val>,
+        main: Option<Val>,
+        alt: Option<Val>,
+        out: Option<Val>,
+    }
+
+    /// Values of a filled row that claims are made from.
+    #[derive(Clone, Copy, Debug)]
+    struct Got {
+        out: Val,
+        pow: Val,
+        split: (Val, Val),
+        pt: Val,
+        ct: Val,
+        x: Val,
+        z: Val,
+        sh: Val,
+        main: Val,
+        alt: Val,
+    }
+
+    fn fill_over(c: &mut FmaCols<Val>, a: u32, b: u32, cc: u32, o: &Over) -> Got {
+        let (zero, one, two) = (Val::ZERO, Val::ONE, Val::TWO);
+        let (sa, ba, ma) = decode::fill_operand(&mut c.a, a);
+        let (sb, bb, mb) = decode::fill_operand(&mut c.b, b);
+        let (sc, bc, mc) = decode::fill_operand(&mut c.c, cc);
+        for (slack, sig) in c.normal.iter_mut().zip([ma, mb, mc]) {
+            *slack = limbs(fi(if sig == 0 { 0 } else { i128::from(sig >> 16) - 128 }));
+        }
+        // P, the signs, the classes
+        let p_int = (ma * mb) as u64;
+        let (p_hi, p_lo) = o.p.unwrap_or((f(p_int >> FOLD_BITS), f(p_int & ((1 << FOLD_BITS) - 1))));
+        (c.p_hi, c.p_lo) = (limbs(p_hi), limbs(p_lo));
+        let p = p_hi * f(1 << FOLD_BITS) + p_lo;
+        let sticky;
+        (sticky, c.sticky_inv) = flag(p_lo, o.sticky);
+        c.sticky = sticky;
+        let (sc, cnz, c_sig) = (f(sc as u64), Val::from_bool(mc != 0), f(mc as u64));
+        let sp = o.sp.unwrap_or(f((sa ^ sb) as u64));
+        let pnz = o.pnz.unwrap_or(Val::from_bool(ma != 0 && mb != 0));
+        let both = o.both.unwrap_or(pnz * cnz);
+        let sub = o.sub.unwrap_or(sp + sc - two * sp * sc);
+        (c.sp, c.pnz, c.both, c.sub) = (sp, pnz, both, sub);
+        // the alignment: the honest one for Δ, unless claimed
+        let delta = bc + 150 - ba - bb;
+        let d = fi(i128::from(delta));
+        let honest = if both != one {
+            ([zero; 3], [zero; 2], 0)
+        } else if delta <= 0 {
+            ([one, zero, zero], [Val::from_bool(-delta > A_CAP), zero], (-delta).min(A_CAP))
+        } else if delta <= B1_MAX {
+            ([zero, one, zero], [zero; 2], delta)
+        } else {
+            ([zero, zero, one], [zero, Val::from_bool(delta > B2_CAP)], delta.min(B2_CAP) - (FOLD_BITS as i64 - 1))
+        };
+        let [m_a, m_b1, m_b2] = o.m.unwrap_or(honest.0);
+        let [cap_a, cap_b2] = o.caps.unwrap_or(honest.1);
+        let shift = o.shift.unwrap_or(fi(i128::from(honest.2)));
+        let pow = o.pow.unwrap_or(pow2(shift));
+        (c.m_a, c.m_b1, c.m_b2, c.cap_a, c.cap_b2, c.shift, c.pow) = (m_a, m_b1, m_b2, cap_a, cap_b2, shift, pow);
+        let k = |v: i64| fi(i128::from(v));
+        let (free_a, free_b2) = (m_a - cap_a, m_b2 - cap_b2);
+        c.delta_lo = limbs(-d * m_a + (d - one) * m_b1 + (d - k(B1_MAX + 1)) * m_b2);
+        c.delta_hi = limbs((k(B1_MAX) - d) * m_b1);
+        c.cap_slack = limbs(free_a * (d + k(A_CAP)) - (d + k(A_CAP + 1)) * cap_a + free_b2 * (k(B2_CAP) - d) + (d - k(B2_CAP + 1)) * cap_b2);
+        // A: the addend's split
+        let honest_split = if m_a == one && (0..32).contains(&int(shift)) { (f(mc as u64 >> int(shift)), f(mc as u64 & ((1 << int(shift)) - 1))) } else { (zero, zero) };
+        let (c_hi, c_lo) = o.split.unwrap_or(honest_split);
+        (c.c_hi, c.c_lo) = (limbs(c_hi), limbs(c_lo));
+        c.c_lo_slack = limbs((pow - one - c_lo) * m_a);
+        let c_sticky;
+        (c_sticky, c.c_sticky_inv) = flag(c_lo, o.c_sticky);
+        c.c_sticky = c_sticky;
+        // the aligned terms, their sum and its magnitude
+        let only = pnz - both;
+        let pt = o.pt.unwrap_or(p * two * m_a + (m_b1 + only) * p + (p_hi * two + sticky) * m_b2);
+        let ct = o.ct.unwrap_or((c_hi * two + c_sticky) * m_a + (m_b1 + m_b2) * c_sig * pow);
+        let m = pt + (one - sub * two) * ct;
+        let neg = o.neg.unwrap_or(Val::from_bool(int(m) < 0));
+        let x = o.x.unwrap_or((one - neg * two) * m);
+        (c.pt, c.ct, c.neg, c.x) = (pt, ct, neg, x);
+        let nz;
+        (nz, c.nz_inv) = flag(x, o.nz);
+        c.nz = nz;
+        // normalise and round: the honest shifts for X, unless claimed
+        let msb = |v: i128| if v > 0 { 127 - v.leading_zeros() as i128 } else { 23 };
+        let z_honest = (23 - msb(int(x))).max(0);
+        let small = o.small.unwrap_or(Val::from_bool(z_honest > 0));
+        let z = o.z.unwrap_or(fi(z_honest));
+        let pow_z = o.pow_z.unwrap_or(pow2(z));
+        let xn = o.xn.unwrap_or(x * pow_z);
+        let sh = o.sh.unwrap_or(fi((msb(int(xn)) - 23).max(0)));
+        let pow_sh = o.pow_sh.unwrap_or(pow2(sh));
+        (c.small, c.x_small, c.z, c.pow_z, c.xn, c.sh, c.pow_sh) = (small, limbs(o.x_small.unwrap_or(small * x)), z, pow_z, xn, sh, pow_sh);
+        let rounded = f(fp32::fill_round(&mut c.round, xn.as_canonical_u64(), pow_sh.as_canonical_u64().trailing_zeros().min(40)));
+        // the exponent and the result
+        let product = k(ba + bb - 300);
+        let unit = (product - one) * m_a + (m_b1 + only) * product + (k(bc - 150) - shift) * m_b2;
+        let biased = unit + sh - z + k(150);
+        c.biased_min = limbs((biased - one) * nz);
+        c.biased_max = limbs((k(BIASED_MAX) - biased) * nz);
+        let sign = sp + (sc - sp) * neg;
+        let main = o.main.unwrap_or((sign * f(1 << 31) + (biased - one) * f(1 << 23) + rounded) * nz);
+        let alt = o.alt.unwrap_or(f(u64::from(cc)) * cnz + sp * sc * (one - cnz) * f(1 << 31));
+        let out = o.out.unwrap_or(main * pnz + (one - pnz) * alt);
+        (c.main, c.alt, c.out) = (main, alt, out);
+        Got { out, pow, split: (c_hi, c_lo), pt, ct, x, z, sh, main, alt }
+    }
+
+    /// The trace whose first row is the claim on the triple; the others are fma(0, 0, 0).
+    fn trace((a, b, c): (u32, u32, u32), o: &Over) -> (RowMajorMatrix<Val>, Got) {
+        let mut values = Val::zero_vec(WIDTH * 256);
+        let mut got = None;
+        for (i, row) in values.chunks_mut(WIDTH).enumerate() {
+            let r: &mut Row<Val> = view_mut(row);
+            if i == 0 {
+                let g = fill_over(&mut r.f, a, b, c, o);
+                (r.a, r.b, r.c, r.y) = (Val::from_u32(a), Val::from_u32(b), Val::from_u32(c), g.out);
+                got = Some(g);
+            } else {
+                fill(&mut r.f, 0, 0, 0).unwrap();
+            }
+        }
+        (RowMajorMatrix::new(values, WIDTH), got.unwrap())
+    }
+
+    fn cheat(triple: (u32, u32, u32), o: Over) -> Broken {
+        breaks(&Probe, &trace(triple, &o).0)
+    }
+
+    /// The honest row's values.
+    fn got(triple: (u32, u32, u32)) -> Got {
+        trace(triple, &Over::default()).1
+    }
+
+    /// 1.5 and 1.25 with low bits set (P mod 2^24 is not 0), and an addend 2^e with fraction
+    /// bits: Δ = 23 + e.
+    const A: u32 = 0x3FC0_0001;
+    const B: u32 = 0x3FA0_0003;
+
+    fn addend(delta: i64) -> u32 {
+        (((127 + delta - 23) as u32) << 23) | 0x2A_BCDE
+    }
+
+    fn at(delta: i64) -> (u32, u32, u32) {
+        (A, B, addend(delta))
+    }
+
+    /// What a cheat must break: one constraint, the lookups of one range check, or one lookup
+    /// in `Pow2`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Only {
+        Constraint,
+        Range(usize),
+        Pow2,
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        use Only::*;
+        let (zero, one, two) = (Val::ZERO, Val::ONE, Val::TWO);
+        let mut found: Vec<(&str, Only, Broken)> = vec![];
+        let mut add = |name: &'static str, only: Only, triple: (u32, u32, u32), o: Over| found.push((name, only, cheat(triple, o)));
+
+        // --- the operands
+        // a subnormal multiplicand, 2^-127 · 2^100 + 2^-27: the bound of a normal significand
+        add("normal", Range(1), (0x0040_0000, 0x7180_0000, 0x3200_0000), Over::default());
+        // --- the product
+        let g = got(at(23));
+        let (p_hi, p_lo) = {
+            let p = (u64::from(A & 0x7F_FFFF | 1 << 23)) * u64::from(B & 0x7F_FFFF | 1 << 23);
+            (f(p >> FOLD_BITS), f(p & ((1 << FOLD_BITS) - 1)))
+        };
+        add("the range of p_lo", Range(1), at(23), Over { p: Some((p_hi + one, p_lo - f(1 << FOLD_BITS))), ..Over::default() });
+        add("the range of p_hi", Range(1), at(23), Over { p: Some((p_hi - f(1 << FOLD_BITS).inverse(), p_lo + one)), ..Over::default() });
+        add("P = sig_a · sig_b", Constraint, at(23), Over { p: Some((p_hi, p_lo + one)), ..Over::default() });
+        add("the product's sticky bit", Constraint, at(36), Over { sticky: Some(zero), ..Over::default() });
+        add("the product's sign", Constraint, at(23), Over { sp: Some(one), ..Over::default() });
+        // a product taken for zero: the result is the addend; an addend taken for zero: the product
+        add("pnz", Constraint, at(23), Over { pnz: Some(zero), ..Over::default() });
+        add("both", Constraint, at(23), Over { both: Some(zero), ..Over::default() });
+        add("sub", Constraint, at(23), Over { sub: Some(one), ..Over::default() });
+
+        // --- the alignment (`research/fma_alignment_check.py` has a witness per constraint)
+        add("cap_a is a bit", Constraint, at(-24), Over { caps: Some([-one, zero]), ..Over::default() });
+        add("cap_b2 is a bit", Constraint, at(53), Over { caps: Some([zero, -one]), ..Over::default() });
+        // a mode for a zero addend: the product then counts three times
+        add("the modes' sum", Constraint, (A, B, 0), Over { m: Some([one, zero, zero]), caps: Some([one, zero]), shift: Some(f(24)), ..Over::default() });
+        add("the lower bound of Δ", Range(1), at(0), Over { m: Some([zero, one, zero]), ..Over::default() });
+        add("the upper bound of Δ", Range(1), at(27), Over { m: Some([zero, one, zero]), shift: Some(f(27)), ..Over::default() });
+        // the cap claimed at Δ = -10: the addend shrinks to its sticky bit
+        add("the cap's bound", Range(1), at(-10), Over { caps: Some([one, zero]), shift: Some(f(24)), ..Over::default() });
+        add("2^shift", Pow2, at(23), Over { pow: Some(g.pow * two), ..Over::default() });
+        add("A's shift", Constraint, at(-7), Over { shift: Some(zero), ..Over::default() });
+        add("A's capped shift", Constraint, at(-34), Over { shift: Some(zero), ..Over::default() });
+        add("B1's shift", Constraint, at(23), Over { shift: Some(zero), ..Over::default() });
+        add("B2's shift", Constraint, at(36), Over { shift: Some(zero), ..Over::default() });
+        add("B2's capped shift", Constraint, at(96), Over { shift: Some(zero), ..Over::default() });
+
+        // --- A's split of the addend, C = c_hi · 2^u + c_lo
+        let a7 = got(at(-7));
+        let (c_hi, c_lo) = a7.split;
+        add("the range of c_lo", Range(1), at(-7), Over { split: Some((c_hi + one, c_lo - a7.pow)), ..Over::default() });
+        add("the split", Constraint, at(-7), Over { split: Some((c_hi + one, c_lo)), ..Over::default() });
+        add("c_lo < 2^u", Range(1), at(-7), Over { split: Some((c_hi - one, c_lo + a7.pow)), ..Over::default() });
+        add("the addend's sticky bit", Constraint, at(-7), Over { c_sticky: Some(zero), ..Over::default() });
+        add("c_hi outside A", Constraint, at(23), Over { split: Some((f(5), zero)), ..Over::default() });
+        add("c_lo outside A", Constraint, at(23), Over { split: Some((zero, f(5))), ..Over::default() });
+        // a low part that is not the addend's: the high part is then the field element
+        // (C - c_lo) / 2^24, which for some c_lo is an integer below 2^52: a sum that fits
+        // every later range, of nothing like the operands
+        let c_sig = f(u64::from(addend(-24) & 0x7F_FFFF | 1 << 23));
+        let inv = f(1 << 24).inverse();
+        let forged = (1..1u64 << 24).map(|lo| ((c_sig - f(lo)) * inv, f(lo))).find(|(hi, _)| (1 << 24..1u64 << 52).contains(&hi.as_canonical_u64())).unwrap();
+        add("the range of c_hi", Range(1), at(-24), Over { split: Some(forged), ..Over::default() });
+
+        // --- the sum
+        add("pt", Constraint, at(23), Over { pt: Some(g.pt + one), ..Over::default() });
+        add("ct", Constraint, at(23), Over { ct: Some(g.ct + one), ..Over::default() });
+        add("X", Constraint, at(23), Over { x: Some(g.x + one), ..Over::default() });
+        // neg = 1/2: X = 0 whatever the sum, the result +0
+        add("neg is a bit", Constraint, at(23), Over { neg: Some(two.inverse()), ..Over::default() });
+        // a sum taken for zero: rounded one place higher, without its leading bit, the result +0
+        add("nz", Constraint, at(23), Over { nz: Some(zero), sh: Some(g.sh + one), ..Over::default() });
+
+        // --- the normalisation and the exponent
+        // the rounded product with the other sign cancels down to the rounding error (small:
+        // shifted left); 4 units off it leaves X between 2^24 and 2^32
+        let rounded = (f32::from_bits(A) * f32::from_bits(B)).to_bits();
+        let (tiny, mid) = ((A, B, rounded ^ 1 << 31), (A, B, (rounded + 4) ^ 1 << 31));
+        let (gt, gm) = (got(tiny), got(mid));
+        assert!(int(gt.z) > 0 && (1 << 24..1i128 << 32).contains(&int(gm.x)));
+        add("small is a bit", Constraint, (0x3FC0_0000, 0x4000_0000, 0xC040_0000), Over { small: Some(two), ..Over::default() });
+        add("the range of a small X", Range(1), mid, Over { small: Some(one), ..Over::default() });
+        add("small · X", Constraint, tiny, Over { x_small: Some(zero), ..Over::default() });
+        add("2^z", Pow2, tiny, Over { z: Some(gt.z + one), pow_z: Some(pow2(gt.z)), ..Over::default() });
+        add("z without small", Constraint, at(23), Over { z: Some(one), ..Over::default() });
+        add("X · 2^z", Constraint, at(23), Over { xn: Some(g.x + one), ..Over::default() });
+        add("2^sh", Pow2, at(23), Over { sh: Some(g.sh + one), pow_sh: Some(pow2(g.sh)), ..Over::default() });
+        // 2^-70 · 2^-70 and 2^100 · 2^100: below 2^-126, and an overflow
+        add("the exponent's lower bound", Range(1), (0x1C80_0000, 0x1C80_0000, 0), Over::default());
+        add("the exponent's upper bound", Range(1), (0x7180_0000, 0x7180_0000, 0), Over::default());
+
+        // --- the result
+        add("main", Constraint, at(23), Over { main: Some(g.main + one), ..Over::default() });
+        let z = got((0, B, addend(3)));
+        add("alt", Constraint, (0, B, addend(3)), Over { alt: Some(z.alt + one), ..Over::default() });
+        add("out", Constraint, at(23), Over { out: Some(g.out + one), ..Over::default() });
+
+        // an infinite multiplicand taken for a zero: its significand is 0, as a zero's
+        let (mut t, _) = trace((0, B, addend(3)), &Over::default());
+        let r: &mut Row<Val> = view_mut(&mut t.values[..WIDTH]);
+        decode::fill_operand(&mut r.f.a, 0x7F80_0000);
+        r.a = f(0x7F80_0000);
+        found.push(("finite", Constraint, breaks(&Probe, &t)));
+
+        let mut hit = BTreeSet::new();
+        let mut wrong = vec![];
+        for (name, only, broken) in &found {
+            let ok = match only {
+                Constraint => broken.lookups.is_empty() && broken.constraints.len() == 1 && broken.constraints[0].0 == 0,
+                Range(n) => broken.constraints.is_empty() && broken.lookups == vec![(Table::Range, 0); *n],
+                Pow2 => broken.constraints.is_empty() && broken.lookups == vec![(Table::Pow2, 0)],
+            };
+            if !ok {
+                wrong.push(format!("{name}: expected {only:?}, breaks {broken:?}"));
+            } else if *only == Constraint {
+                hit.insert(broken.constraints[0].1);
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // 31 constraints, each broken alone by a witness above; 12 range checks and 3 lookups of
+        // a power of two. The booleanity of the three modes and the two "a cap only in its
+        // mode" constraints are implied by the others (`research/fma_alignment_check.py`).
+        assert_eq!((found.len(), hit.len()), (46, 31), "{hit:?}");
+    }
+
+    #[test]
+    fn mirror_is_fill() {
+        let mut triples: Vec<(u32, u32, u32)> = (-60..=100).map(at).collect();
+        triples.extend([(A, B, 0), (0, B, addend(3)), (0, B, 0), (A, B ^ 1 << 31, addend(0)), (0x3FC0_0000, 0x4000_0000, 0xC040_0000)]);
+        for (a, b, c) in triples {
+            let mut honest = FmaCols::<Val> { ..unsafe { core::mem::zeroed() } };
+            let out = fill(&mut honest, a, b, c).unwrap();
+            let mut mirror = FmaCols::<Val> { ..unsafe { core::mem::zeroed() } };
+            assert_eq!(fill_over(&mut mirror, a, b, c, &Over::default()).out, Val::from_u32(out), "{a:#x} {b:#x} {c:#x}");
+            let cells = |c: &FmaCols<Val>| unsafe { core::slice::from_raw_parts(c as *const FmaCols<Val> as *const Val, size_of::<FmaCols<u8>>()) }.to_vec();
+            assert_eq!(cells(&honest), cells(&mirror), "{a:#x} {b:#x} {c:#x}");
+            assert!(cheat((a, b, c), Over::default()).nothing());
+        }
+    }
+}

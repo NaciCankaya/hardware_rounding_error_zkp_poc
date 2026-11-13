@@ -240,3 +240,125 @@ where
         send(builder, 2, s.entry_at, 0, vec![p16, l_lo, l_hi], s.active);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+
+    use std::collections::BTreeSet;
+
+    use p3_field::PrimeCharacteristicRing;
+
+    use super::*;
+    use crate::faults::breaks;
+    use crate::poc::QWEN3_4B;
+    use crate::stark::Val;
+
+    /// Token 385's keys 384 (a lane's first key overall), 385 (the next of that lane) and 320 (a
+    /// lane's first key of the tile before: fused with the rescale): rows 0, 1, 2.
+    fn air() -> SoftAir {
+        SoftAir { keys: [384, 385, 320].map(|n| lane(n, 386)).to_vec(), scale: QWEN3_4B.scale_log2() }
+    }
+
+    /// (score, mx, r, the lane's sum before) per key.
+    fn inputs() -> [Inputs; 3] {
+        let b = f32::to_bits;
+        [(b(1.5), b(2.0), 0, None), (b(1.25), b(2.0), 0, Some(b(0.75))), (b(-0.5), b(1.0), b(0.875), Some(b(3.5)))]
+    }
+
+    /// The operands a prover gives the gadgets of a row; `None`: the honest operand for what the
+    /// gadgets before it give.
+    #[derive(Clone, Copy, Default)]
+    struct Claim {
+        /// The constant of mx · c and of the exponent's fused multiply-add, and its addend.
+        c_mul: Option<u32>,
+        c_fma: Option<u32>,
+        addend: Option<u32>,
+        /// The EX2's argument.
+        x: Option<u32>,
+        /// The operands of the lane sum.
+        sum: Option<[u32; 3]>,
+    }
+
+    /// Fills row `i` from the claim, every gadget on the results of those before it. Returns p.
+    fn fill(t: &mut RowMajorMatrix<Val>, i: usize, claim: Claim) -> u32 {
+        let (air, (score, mx, r, l_prev)) = (air(), inputs()[i]);
+        let row: &mut SoftCols<Val> = view_mut(&mut t.values[i * NUM_COLS..(i + 1) * NUM_COLS]);
+        let mc = fp32::fill_mul(&mut row.scaled, mx, claim.c_mul.unwrap_or(air.scale)).unwrap();
+        let e = fma::fill(&mut row.exponent, score, claim.c_fma.unwrap_or(air.scale), claim.addend.unwrap_or(mc ^ 1 << 31)).unwrap();
+        let p = ex2::fill(&mut row.ex2, claim.x.unwrap_or(e)).unwrap();
+        epilogue::fill(&mut row.cast, p);
+        let honest = l_prev.map_or([0, 0, 0], |l| [l, if air.keys[i].fused { r } else { ONE }, p]);
+        let [a, b, c] = claim.sum.unwrap_or(honest);
+        let sum = fma::fill(&mut row.sum, a, b, c).unwrap();
+        let l = if l_prev.is_some() { sum } else { p };
+        (row.l_lo[0], row.l_hi[0]) = (Val::from_u32(l & 0xFFFF), Val::from_u32(l >> 16));
+        p
+    }
+
+    fn honest() -> RowMajorMatrix<Val> {
+        let t = air().trace(&inputs()).unwrap().0;
+        assert!(breaks(&air(), &t).nothing());
+        t
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        let air = air();
+        let b = f32::to_bits;
+        let mut hit = BTreeSet::new();
+        // the honest claim is the honest row
+        for i in 0..3 {
+            let mut t = honest();
+            fill(&mut t, i, Claim::default());
+            assert_eq!(t, honest());
+        }
+        let mut cheat = |i: usize, claim: Claim| {
+            let mut t = honest();
+            let p = fill(&mut t, i, claim);
+            assert_ne!(t, honest());
+            hit.insert(breaks(&air, &t).one_constraint(i));
+            p
+        };
+        // the maximum times another constant than c; the score times another constant; an addend
+        // that is not the negated product (one unit off, and the product itself); the EX2 of
+        // another exponent
+        cheat(1, Claim { c_mul: Some(b(0.25)), ..Claim::default() });
+        cheat(1, Claim { c_fma: Some(b(0.25)), ..Claim::default() });
+        let mc = (2f32 * f32::from_bits(air.scale)).to_bits();
+        cheat(1, Claim { addend: Some((mc ^ 1 << 31) + 1), ..Claim::default() });
+        cheat(1, Claim { addend: Some(mc), ..Claim::default() });
+        cheat(1, Claim { x: Some(b(-0.25)), ..Claim::default() });
+        // the lane sum: another factor than 1 where the add is not fused; another addend than p
+        let p = fill(&mut honest(), 1, Claim::default());
+        cheat(1, Claim { sum: Some([b(0.75), b(2.0), p]), ..Claim::default() });
+        cheat(1, Claim { sum: Some([b(0.75), ONE, p + 1]), ..Claim::default() });
+        // a lane's first key: the idle gadget on other operands than zeros (its result is not
+        // read: harmless by themselves)
+        cheat(0, Claim { sum: Some([b(1.0), 0, 0]), ..Claim::default() });
+        cheat(0, Claim { sum: Some([0, ONE, 0]), ..Claim::default() });
+        let p = fill(&mut honest(), 0, Claim::default());
+        cheat(0, Claim { sum: Some([0, 0, p]), ..Claim::default() });
+        // the sum written: another one, on a chained key and on a lane's first
+        for i in [1, 0] {
+            let mut t = honest();
+            let row: &mut SoftCols<Val> = view_mut(&mut t.values[i * NUM_COLS..(i + 1) * NUM_COLS]);
+            row.l_hi[0] += Val::ONE;
+            hit.insert(breaks(&air, &t).one_constraint(i));
+        }
+        // its halves: 2^16 more in the low one with one less in the high one; a low half one
+        // off with the high half the field element that fits
+        let mut t = honest();
+        let row: &mut SoftCols<Val> = view_mut(&mut t.values[NUM_COLS..2 * NUM_COLS]);
+        let (lo, hi) = (row.l_lo[0], row.l_hi[0]);
+        (row.l_lo[0], row.l_hi[0]) = (lo + Val::from_u32(1 << 16), hi - Val::ONE);
+        breaks(&air, &t).one_range_check(1, 1);
+        let mut t = honest();
+        let row: &mut SoftCols<Val> = view_mut(&mut t.values[NUM_COLS..2 * NUM_COLS]);
+        (row.l_lo[0], row.l_hi[0]) = (lo + Val::ONE, hi - Val::from_u32(1 << 16).inverse());
+        breaks(&air, &t).one_range_check(1, 1);
+
+        // 8 constraints, each broken alone by a witness above, and 2 range checks
+        assert_eq!(hit.len(), 8, "{hit:?}");
+    }
+}

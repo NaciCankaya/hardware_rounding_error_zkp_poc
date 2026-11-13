@@ -256,3 +256,105 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::faults::breaks;
+    use crate::stark::Val;
+
+    const DIM: usize = 2;
+
+    /// Of a token with 386 keys: block 24 (the first processed: 2 keys, nothing before it), block
+    /// 20 (a tile's first: after block 24, rescaled) and block 21 (after block 20). Rows 0..2,
+    /// 2..4 and 4..6; row 6 is the first padding row.
+    fn air() -> ValueAir {
+        let with_rows = |b: usize| {
+            let block = block(b, 386);
+            Block { rows: (0..block.keys).map(|i| (STREAM_R1, 1000 * b + 16 * i)).collect(), ..block }
+        };
+        let blocks: Vec<Block> = [24, 20, 21].map(with_rows).to_vec();
+        assert_eq!(blocks.iter().map(|b| (b.keys, b.prev, b.rescale)).collect::<Vec<_>>(), vec![(2, None, false), (16, Some(24), true), (16, Some(20), false)]);
+        ValueAir { blocks, dim: DIM }
+    }
+
+    /// BF16 patterns of small dyadic numbers.
+    fn bf16(i: usize) -> u16 {
+        [0x3F00, 0x3F80, 0x3E80, 0xBFC0, 0x4000, 0xBE00, 0x3FC0][i % 7]
+    }
+
+    fn inputs() -> Vec<Inputs> {
+        let b = f32::to_bits;
+        let block = |keys: usize, acc: Option<[f32; DIM]>, r: Option<f32>| Inputs {
+            acc: acc.map(|a| a.map(b).to_vec()),
+            r: r.map(b),
+            p: (0..keys).map(|i| bf16(i) & 0x7FFF).collect(),
+            v: (0..keys).map(|i| (0..DIM).map(|d| bf16(3 * i + d + 1)).collect()).collect(),
+        };
+        vec![block(2, None, None), block(16, Some([1.5, -0.25]), Some(0.75)), block(16, Some([2.5, 0.5]), None)]
+    }
+
+    fn honest() -> RowMajorMatrix<Val> {
+        let t = air().trace(&inputs()).unwrap().0;
+        assert!(breaks(&air(), &t).nothing());
+        t
+    }
+
+    /// Fills row `r` from what a prover gives its gadgets: the accumulator read and the factor,
+    /// the block FMA's accumulator (none: the product) and its operands.
+    fn fill(t: &mut RowMajorMatrix<Val>, r: usize, acc: u32, factor: u32, start: Option<u32>, a: [u16; NFMA], b: [u16; NFMA]) {
+        let row: &mut ValueCols<Val> = view_mut(&mut t.values[r * NUM_COLS..(r + 1) * NUM_COLS]);
+        let o = fp32::fill_mul(&mut row.scaled, acc, factor).unwrap();
+        let out = witness::fill_row(&mut row.fma, &BlockFmaInput { acc: start.unwrap_or(o), a, b }).unwrap();
+        epilogue::fill(&mut row.out, out);
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        let (air, x, b) = (air(), inputs(), f32::to_bits);
+        let mut hit = BTreeSet::new();
+        // the honest operands of row r: (accumulator, factor, a, b)
+        let own = |r: usize| {
+            let (x, d) = (&x[r / DIM], r % DIM);
+            let (a, b) = operands(x, d);
+            (x.acc.as_ref().map_or(0, |acc| acc[d]), x.r.unwrap_or(ONE), a, b)
+        };
+        for r in 0..3 * DIM {
+            let mut t = honest();
+            let (acc, factor, a, b) = own(r);
+            fill(&mut t, r, acc, factor, None, a, b);
+            assert_eq!(t, honest());
+        }
+        let mut cheat = |r: usize, f: &dyn Fn(&mut RowMajorMatrix<Val>)| {
+            let mut t = honest();
+            f(&mut t);
+            assert_ne!(t, honest());
+            hit.insert(breaks(&air, &t).one_constraint(r));
+        };
+        // the first block from an accumulator that is not +0
+        let (_, factor, pa, pb) = own(0);
+        cheat(0, &|t| fill(t, 0, b(1.0), factor, None, pa, pb));
+        // a factor other than 1 where the block does not rescale; and on a padding row, other
+        // than 0 (harmless by itself: the row sends nothing)
+        let (acc, _, pa, pb) = own(4);
+        cheat(4, &|t| fill(t, 4, acc, b(2.0), None, pa, pb));
+        cheat(6, &|t| fill(t, 6, 0, ONE, None, [0; NFMA], [0; NFMA]));
+        // the block FMA from another accumulator than the rescaled one
+        let (acc, factor, pa, pb) = own(2);
+        cheat(2, &|t| fill(t, 2, acc, factor, Some(b(4.0)), pa, pb));
+        // a probability, and a value, for a key the block does not have (alone they add
+        // nothing: the other operand is zero)
+        let (acc, factor, pa, pb) = own(0);
+        let (mut qa, mut qb) = (pa, pb);
+        (qa[5], qb[5]) = (0x3F00, 0x3F80);
+        cheat(0, &|t| fill(t, 0, acc, factor, None, qa, pb));
+        cheat(0, &|t| fill(t, 0, acc, factor, None, pa, qb));
+
+        // 5 constraints, each broken alone by a witness above
+        assert_eq!(hit.len(), 5, "{hit:?}");
+    }
+}
