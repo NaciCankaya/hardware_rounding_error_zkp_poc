@@ -10,6 +10,8 @@ No GPU, no model checkpoint, no emulator.
   - cheat_gemm_bitflip: the flipped gate output gets no accepted proof, the other elements do
   - tamper: no tampered opening of a covered element gets an accepted proof
   - the verifier rejects a wrong root, a regrouped batch, a proof replayed for other elements, a plaintext proof
+  - batches share proofs in bundles: fewer proofs than batches, and a proof is rejected for other bundles, for a
+    bundle without one of its batches, and in place of another bundle's
   - protocol.verify on a run directory of zero-knowledge proofs (no placeholder element in it: the emulator is
     stubbed, and so is the RoPE table check, which needs torch)
 
@@ -34,6 +36,7 @@ from poc import config, placeholder, protocol, zk  # noqa: E402
 from poc import slices as S  # noqa: E402
 
 PKG = config.VECTORS
+ALONE = {"rows": 0, "parts": 1}        # zk_bundle: one proof per batch
 FULL = bool(os.environ.get("POC_ZK_FULL"))
 needs_zk = pytest.mark.skipif(not os.path.exists(config.ZK), reason="needs the poc-zk binary (zk/)")
 needs_vectors = pytest.mark.skipif(not (PKG and os.path.isdir(os.path.join(PKG, "vectors")) and os.path.exists(config.ZK)),
@@ -79,7 +82,8 @@ class Set:
         r2 = json.load(open(os.path.join(pub, "round2.json")))["tokens"]
         w = json.load(open(os.path.join(PKG, "weights", "root.json")))
         r1 = json.load(open(os.path.join(pub, "round1.json")))
-        self.roots = {int(t): {"W": w["root"], "Wkey": w["key_commitment"], "R1": r1["root"], "R1key": r1["key_commitment"],
+        r0 = {"R0": r1["r0_root"], "R0key": r1["r0_key_commitment"]} if "r0_root" in r1 else {}
+        self.roots = {int(t): {"W": w["root"], "Wkey": w["key_commitment"], "R1": r1["root"], "R1key": r1["key_commitment"], **r0,
                                "R2": r2[t]["root"], "R2key": r2[t]["key_commitment"]} for t in r2}
         self.toks, self.tokens = {}, collections.defaultdict(list)
         d = os.path.join(PKG, "vectors", name)
@@ -127,16 +131,32 @@ def test_layouts(r1_kv, tmp_path):
     another index: its formulas are the PoC's."""
     d = S.Dims()
     zero = np.zeros(d.head_dim, np.uint16)
-    roots = {k: "00" * 32 for k in ("W", "Wkey", "R2", "R2key")}
+    roots = {k: "00" * 32 for k in ("W", "Wkey", "R2", "R2key", "R1", "R1key")}
     for t in (0, 77, 499):
         tok = S.Token(d, 500, t, zero, zero, r1_kv)
         specs = [("rms", l, 2) for l in (0, 35)] + [("gemm", l, p, 5) for l in (0, 35) for p in ("gate", "up", "down")]
         specs += [(k, l, 9) for l in (0, 35) for k in ("silu", "mul")] + [("res", l, 2, 9) for l in (0, 34)]
+        specs += [("rms", l, 1) for l in (0, 35)] + [("gemm", l, p, 5) for l in (0, 35) for p in ("q", "k", "o")]
+        specs += [("qk_norm", l, w, 7) for l in (0, 35) for w in ("q", "k")] + [("res", l, 1, 9) for l in (0, 1, 35)]
+        specs += [("gemm", l, "v", n) for l in (0, 35) for n in (5, 1023)] + [("fa2_score", l, h, n) for l in (0, 35) for h in (0, 31) for n in sorted({0, t})]
+        specs += [("rope", l, w, j) for l in (0, 35) for w, j in (("q", 3), ("q", 67), ("q", 4095), ("k", 5), ("k", 1023))]
+        specs += [("fa2_state", l, h, j) for l in (0, 35) for h in (0, 31) for j in sorted({0, t // 64})]
+        specs += [("fa2_soft", l, h, n) for l in (0, 35) for h in (0, 31) for n in sorted({0, t})]
+        specs += [("fa2_norm", l, h) for l in (0, 35) for h in (0, 31)]
+        specs += [("fa2_value", l, h, b) for l in (0, 35) for h in (0, 31) for b in sorted({0, t // 16})]
         batches = [{**zk._batch(tok, op, layer, ss, roots, "none.bin"), "witness": "none.json"} for op, layer, ss in zk.groups(tok, specs)]
         bad = json.loads(json.dumps(batches))
         for b in bad:
             g = next(iter(b["layout"]["index"]["R2"]))
             b["layout"]["index"]["R2"][g] += 1
+        # R1's leaves two bytes further, and R1 of another length
+        flat = [b for b in json.loads(json.dumps(batches)) if b["layout"]["flat"]]
+        assert bool(flat) == r1_kv
+        for b in flat[::2]:
+            b["layout"]["flat"]["R1"]["leaves"][-1][2] += 2
+        for b in flat[1::2]:
+            b["layout"]["flat"]["R1"]["bytes"] += 1024
+        bad += flat
         res = zk._run("check", tok, batches + bad, str(tmp_path))
         kinds = [r["error"]["kind"] for r in res]
         assert kinds == ["opening"] * len(batches) + ["statement"] * len(bad), [r["error"] for r in res]
@@ -194,18 +214,23 @@ def test_honest(honest, out_of_scope, tmp_path):
             s = tuple(st["element"])
             want = rec["expected"] == "accept" and (t, s) not in out_of_scope
             assert res[s][0] == want, (s, res[s])
+        # one proof per bundle: its time and size are with its first proven batch
+        bundles = collections.defaultdict(list)
         for b in summary["batches"]:
             if b["proven"]:
-                rows.append((b["op"], b["proven"], b["seconds"], b["proof_bytes"], dt / len(summary["batches"])))
-        shutil.rmtree(os.path.join(run, "proofs", f"zk_{t}"))     # about 11 MB per batch
-    print(f"\n{'op':<6} {'batches':>7} {'elements':>9} {'prove s/batch (median, range)':>30} {'verify s/batch':>15} {'proof MB':>9}")
-    for op in zk.CAPS:
-        r = [x for x in rows if x[0] == op]
-        if r:
-            secs = [x[2] for x in r]
-            print(f"{op:<6} {len(r):>7} {sum(x[1] for x in r):>9} "
-                  f"{f'{np.median(secs):.1f} ({min(secs):.1f}-{max(secs):.1f})':>30} "
-                  f"{np.mean([x[4] for x in r]):>15.2f} {np.mean([x[3] for x in r]) / 1e6:>9.1f}")
+                bundles[b["bundle"]].append(b)
+        assert summary["proofs"] == len(bundles) == len(os.listdir(os.path.join(run, "proofs", f"zk_{t}")))
+        for bs in bundles.values():
+            rows.append((t, len(bs), sum(b["proven"] for b in bs), sum(b["seconds"] for b in bs), sum(b["proof_bytes"] for b in bs),
+                         dt / len(bundles)))
+        shutil.rmtree(os.path.join(run, "proofs", f"zk_{t}"))     # 11 MB and more per bundle
+    print(f"\n{'token':<6} {'proofs':>7} {'batches':>8} {'elements':>9} {'prove s/proof (median, range)':>30} {'verify s/proof':>15} {'proof MB':>9}")
+    for t in sorted({x[0] for x in rows}):
+        r = [x for x in rows if x[0] == t]
+        secs = [x[3] for x in r]
+        print(f"{t:<6} {len(r):>7} {sum(x[1] for x in r):>8} {sum(x[2] for x in r):>9} "
+              f"{f'{np.median(secs):.1f} ({min(secs):.1f}-{max(secs):.1f})':>30} "
+              f"{np.mean([x[5] for x in r]):>15.2f} {np.mean([x[4] for x in r]) / 1e6:>9.1f}")
 
 
 @needs_vectors
@@ -215,7 +240,7 @@ def test_relative_run_path(honest, tmp_path, monkeypatch):
     t = sorted(honest.tokens)[0]
     items = [it for it in honest.tokens[t] if it[0]["element"][0] == "silu"][:2]
     proofs, summary = honest.prove("run", t, items)
-    assert summary["proven"] == len(items) and os.path.exists(os.path.join("run", "proofs", f"zk_{t}", "0.bin"))
+    assert summary["proven"] == len(items) and summary["proofs"] == len(os.listdir(os.path.join("run", "proofs", f"zk_{t}"))) >= 1
     assert all(ok for ok, _ in honest.verify("run", t, proofs).values())
 
 
@@ -237,6 +262,22 @@ def test_cheat_gemm_bitflip(tmp_path):
 
 
 @needs_vectors
+@pytest.mark.parametrize("name", ["hidden_prefix_layer0", "hidden_prefix_kv_shared", "cached_context_r0"])
+def test_other_sets(name, tmp_path):
+    """Every covered element of the package's other sets: accepted exactly where the package says so."""
+    s, run, n = Set(name), str(tmp_path), collections.Counter()
+    for t, items in s.tokens.items():
+        proofs, _ = s.prove(run, t, items)
+        res = s.verify(run, t, proofs)
+        for st, _, rec in items:
+            spec = tuple(st["element"])
+            assert res[spec][0] == (rec["expected"] == "accept"), (spec, res[spec], rec.get("reason"))
+            n[zk.operation(s.tok(t), spec)[0], rec["expected"]] += 1
+    print(f"\n{name}: {dict(n)}")
+    assert n
+
+
+@needs_vectors
 def test_tamper(tmp_path):
     s, run = Set("tamper"), str(tmp_path)
     kinds = collections.Counter()
@@ -251,26 +292,27 @@ def test_tamper(tmp_path):
 
 @needs_vectors
 def test_verifier_rejects(honest, tmp_path):
-    """Proofs of honest elements, checked against statements they are not for."""
+    """Proofs of honest elements, checked against statements they are not for; one proof per batch."""
     run = str(tmp_path)
+    alone = {**honest.cfg, "zk_bundle": ALONE}
     t, other = sorted(honest.tokens)
     items = [it for it in honest.tokens[t] if zk.operation(honest.tok(t), tuple(it[0]["element"]))[0] in ("silu", "res")]
     g = zk.groups(honest.tok(t), [it[0]["element"] for it in items])
     first = [ss for op, _, ss in g if op == "silu"][:2] + [ss for op, _, ss in g if op == "res"][:1]
     items = [it for it in items if any(tuple(it[0]["element"]) in ss for ss in first)]
-    proofs, _ = honest.prove(run, t, items)
+    proofs, _ = honest.prove(run, t, items, cfg=alone)
     specs = [tuple(st["element"]) for st, _ in proofs]
-    assert all(ok for ok, _ in honest.verify(run, t, proofs).values())
+    assert all(ok for ok, _ in honest.verify(run, t, proofs, cfg=alone).values())
 
     # the other token's R2 root
-    assert not any(ok for ok, _ in honest.verify(run, t, proofs, roots=honest.roots[other]).values())
+    assert not any(ok for ok, _ in honest.verify(run, t, proofs, cfg=alone, roots=honest.roots[other]).values())
 
     # the verifier's batches are not the prover's: one layer's gate elements, proven in batches of 4
     layers = collections.Counter(st["element"][1] for st, _, _ in honest.tokens[t] if st["element"][2] == "gate")
     gate = [it for it in honest.tokens[t] if it[0]["element"][:3] == ["gemm", layers.most_common(1)[0][0], "gate"]]
     small = {"gate": 4}
-    proofs2, _ = honest.prove(os.path.join(run, "small"), t, gate, cfg={**honest.cfg, "zk_caps": small})
-    res = honest.verify(os.path.join(run, "small"), t, proofs2)
+    proofs2, _ = honest.prove(os.path.join(run, "small"), t, gate, cfg={**alone, "zk_caps": small})
+    res = honest.verify(os.path.join(run, "small"), t, proofs2, cfg=alone)
     gspecs = [tuple(st["element"]) for st, _ in proofs2]
     prover, verifier = zk.groups(honest.tok(t), gspecs, small), zk.groups(honest.tok(t), gspecs)
     pi = {s: i for i, (_, _, ss) in enumerate(prover) for s in ss}
@@ -279,22 +321,74 @@ def test_verifier_rejects(honest, tmp_path):
     same = {s for s in gspecs if pi[s] == vi[s] and prover[pi[s]][2] == [x for x in verifier[vi[s]][2] if pi[x] == vi[x]]}
     assert len(prover) > len(verifier) and any(not ok for ok, _ in res.values())
     assert all(res[s][0] == (s in same) for s in gspecs), res
+    # with bundles, the prover's batches of 4 share proofs, and the verifier's one batch is none of them
+    proofs3, summary = honest.prove(os.path.join(run, "small_bundles"), t, gate, cfg={**honest.cfg, "zk_caps": small})
+    assert summary["proofs"] < len(prover)
+    assert not any(ok for ok, _ in honest.verify(os.path.join(run, "small_bundles"), t, proofs3).values())
 
     # a proof replayed for the elements of another batch of the same operation
     batches = zk.groups(honest.tok(t), specs)
     a, b = [i for i, (op, _, _) in enumerate(batches) if op == "silu"][:2]
     d = os.path.join(run, "proofs", f"zk_{t}")
     shutil.copy(os.path.join(d, f"{a}.bin"), os.path.join(d, f"{b}.bin"))
-    res = honest.verify(run, t, proofs)
+    res = honest.verify(run, t, proofs, cfg=alone)
     assert not any(res[s][0] for s in batches[b][2]) and all(res[s][0] for s in batches[a][2])
 
     # the placeholder's plaintext proof for a covered element, and a proof that names another batch
     plain = [(st, p if tuple(st["element"]) != batches[a][2][0] else items[specs.index(batches[a][2][0])][1]) for st, p in proofs]
-    res = honest.verify(run, t, plain)
+    res = honest.verify(run, t, plain, cfg=alone)
     assert "not one" in res[batches[a][2][0]][1] and not any(res[s][0] for s in batches[a][2])
     moved = [(st, {**p, "batch": b} if tuple(st["element"]) == batches[a][2][0] else p) for st, p in proofs]
-    res = honest.verify(run, t, moved)
+    res = honest.verify(run, t, moved, cfg=alone)
     assert "names batch" in res[batches[a][2][0]][1]
+
+
+@needs_vectors
+def test_bundles(honest, out_of_scope, tmp_path):
+    """Batches share proofs: fewer proofs than batches, accepted as formed from the challenge, and rejected for
+    other bundles, without one of a bundle's batches, and in place of another bundle's."""
+    run = str(tmp_path)
+    t = sorted(honest.tokens)[0]
+    tok = honest.tok(t)
+    # a few layers' covered elements: every operation the token has there, several bundles
+    layers = sorted({st["element"][1] for st, _, _ in honest.tokens[t]})[:3]
+    items = [it for it in honest.tokens[t] if it[0]["element"][1] in layers and zk.operation(tok, tuple(it[0]["element"]))
+             and (t, tuple(it[0]["element"])) not in out_of_scope]
+    caps = {**honest.cfg, "zk_bundle": {"rows": 1024, "parts": 6}}
+    proofs, summary = honest.prove(run, t, items, cfg=caps)
+    batches = zk.groups(tok, [st["element"] for st, _ in proofs])
+    d = os.path.join(run, "proofs", f"zk_{t}")
+    files = sorted(os.listdir(d), key=lambda f: int(f.split(".")[0]))
+    firsts = sorted({b["bundle"] for b in summary["batches"]})
+    assert files == [f"{i}.bin" for i in firsts] and 1 < len(files) < len(batches), (files, len(batches))
+    print(f"\ntoken {t}, layers {layers}: {len(items)} elements in {len(batches)} batches, {len(files)} proofs, "
+          f"{sum(os.path.getsize(os.path.join(d, f)) for f in files) / 1e6:.0f} MB")
+    assert all(ok for ok, _ in honest.verify(run, t, proofs, cfg=caps).values())
+
+    # other bundles than the prover's.  One proof per batch: a proof is accepted only for a bundle of one batch,
+    # which is the same bundle.  The default caps: larger bundles
+    member = collections.defaultdict(list)
+    for i, b in enumerate(summary["batches"]):
+        member[b["bundle"]].append(i)
+    single = {s for k in firsts if len(member[k]) == 1 for s in batches[k][2]}
+    res = honest.verify(run, t, proofs, cfg={**honest.cfg, "zk_bundle": ALONE})
+    assert all(res[s][0] == (s in single) for s in res) and len(single) < len(res)
+    assert not all(ok for ok, _ in honest.verify(run, t, proofs).values())
+
+    # a prover that says it could not prove a batch which is in the proof: the bundle is not the verifier's
+    first = next(k for k in firsts if len(member[k]) > 1)
+    dropped = set(batches[member[first][-1]][2])
+    hidden = [(st, {**p, "error": "relation: withheld"} if tuple(st["element"]) in dropped else p) for st, p in proofs]
+    res = honest.verify(run, t, hidden, cfg=caps)
+    inside = {s for i in member[first] for s in batches[i][2]}
+    assert not any(res[s][0] for s in inside) and all(res[s][0] for s in res if s not in inside)
+
+    # a bundle's proof in place of another's
+    a, b = (os.path.join(d, f"{k}.bin") for k in firsts[:2])
+    shutil.copy(a, b)
+    res = honest.verify(run, t, proofs, cfg=caps)
+    second = {s for i in member[firsts[1]] for s in batches[i][2]}
+    assert not any(res[s][0] for s in second) and all(res[s][0] for s in res if s not in second)
 
 
 @needs_vectors

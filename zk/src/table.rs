@@ -9,6 +9,8 @@
 //! | `Pow2` | `POW2` | (d, 2^d, 0) for d in 0..32, (d, 0, 1) for d in 32..512 | 2^9 |
 //! | `Bf16` | `BF16` | (pattern, sign, exp + 127, sig) of `extract_parts` for every BF16 pattern | 2^16 |
 //! | `Silu` | `SILU` | (pattern, silu(pattern)) for every BF16 pattern | 2^16 |
+//! | `Ex2Rom` | `EX2_ROM` | (segment, C0, C1, C2) of MUFU.EX2's interpolator | 2^6, padded to 2^8 |
+//! | `RcpRom` | `RCP_ROM` | (segment, C0, C1, C2) of MUFU.RCP's interpolator | 2^7, padded to 2^8 |
 //!
 //! `WithTables` puts the tables next to the AIRs of a statement; `table_traces` counts how
 //! often each entry is looked up, from the lookups the AIRs declare.
@@ -31,6 +33,12 @@ pub const RANGE: LookupBus<'static> = LookupBus::new("range 0..2^16");
 pub const POW2: LookupBus<'static> = LookupBus::new("2^d for d in 0..512");
 pub const BF16: LookupBus<'static> = LookupBus::new("extract_parts");
 pub const SILU: LookupBus<'static> = LookupBus::new("silu");
+pub const EX2_ROM: LookupBus<'static> = LookupBus::new("MUFU.EX2 ROM");
+pub const RCP_ROM: LookupBus<'static> = LookupBus::new("MUFU.RCP ROM");
+
+/// The fewest rows of a table: the hiding PCS masks every trace with about 250 random rows
+/// (`hidden::MIN_HEIGHT`).
+const MIN_LOG_HEIGHT: usize = 8;
 
 /// The distances d of the `Pow2` table: 0..2^9 (`max_exponent.rs`: d <= 508).
 pub const POW2_BITS: usize = 9;
@@ -52,10 +60,14 @@ pub enum Table {
     Bf16,
     /// `silu` on every pattern (`silu.rs`).
     Silu,
+    /// (segment, C0, C1, C2) of MUFU.EX2's interpolator (`ex2.rs`).
+    Ex2Rom,
+    /// (segment, C0, C1, C2) of MUFU.RCP's interpolator (`rcp.rs`).
+    RcpRom,
 }
 
 /// Every table, in the order of a batch.
-pub const TABLES: [Table; 4] = [Table::Range, Table::Pow2, Table::Bf16, Table::Silu];
+pub const TABLES: [Table; 6] = [Table::Range, Table::Pow2, Table::Bf16, Table::Silu, Table::Ex2Rom, Table::RcpRom];
 
 impl Table {
     pub fn bus(self) -> LookupBus<'static> {
@@ -64,6 +76,8 @@ impl Table {
             Self::Pow2 => POW2,
             Self::Bf16 => BF16,
             Self::Silu => SILU,
+            Self::Ex2Rom => EX2_ROM,
+            Self::RcpRom => RCP_ROM,
         }
     }
 
@@ -74,6 +88,7 @@ impl Table {
             Self::Pow2 => 3,
             Self::Bf16 => 4,
             Self::Silu => 2,
+            Self::Ex2Rom | Self::RcpRom => 4,
         }
     }
 
@@ -87,11 +102,13 @@ impl Table {
                 .collect(),
             Self::Bf16 => (0..=u16::MAX).flat_map(parts_entry).collect(),
             Self::Silu => (0..=u16::MAX).flat_map(|p| [u64::from(p), u64::from(silu(p))]).collect(),
+            Self::Ex2Rom => crate::ex2::ROM.iter().enumerate().flat_map(|(s, &(c0, c1, c2))| [s as u64, c0, c1, c2]).collect(),
+            Self::RcpRom => crate::rcp::ROM.iter().enumerate().flat_map(|(s, &(c0, c1, c2))| [s as u64, c0, c1, c2]).collect(),
         })
     }
 
     pub fn log_height(self) -> usize {
-        (self.entries().len() / self.width()).next_power_of_two().trailing_zeros() as usize
+        ((self.entries().len() / self.width()).next_power_of_two().trailing_zeros() as usize).max(MIN_LOG_HEIGHT)
     }
 }
 
@@ -341,6 +358,42 @@ where
             },
         )
         .reduce(|| zero_counts(tables), add)
+}
+
+/// The lookups of `air` on `trace` that are no entry of their table: the table and the row,
+/// once per such lookup. With `stark::check_batch`, which only tells whether every bus
+/// balances, the tests of the gadgets see which range check or ROM lookup a witness breaks.
+pub fn misses<F, EF, A>(air: &A, trace: &RowMajorMatrix<F>, public: &[F]) -> Vec<(Table, usize)>
+where
+    F: PrimeField64,
+    EF: ExtensionField<F>,
+    A: Air<InteractionSymbolicBuilder<F, EF>> + for<'a> Air<DebugConstraintBuilder<'a, F>> + Sync,
+{
+    let tables = tables_of::<F, EF, A>(core::slice::from_ref(air));
+    let indices: Vec<Index> = tables.iter().map(|&t| Index::new(t)).collect();
+    let lookups = Lookups::<F>::from_air::<EF, _>(air);
+    let preprocessed = air.preprocessed_trace();
+    let height = trace.height();
+    let mut out = vec![];
+    for r in 0..height {
+        let window = |m: &RowMajorMatrix<F>| (m.row_slice(r).unwrap().to_vec(), m.row_slice((r + 1) % height).unwrap().to_vec());
+        let (main_cur, main_next) = window(trace);
+        let (pre_cur, pre_next) = preprocessed.as_ref().map_or((vec![], vec![]), window);
+        let main = VerticalPair::new(RowMajorMatrixView::new_row(&main_cur), RowMajorMatrixView::new_row(&main_next));
+        let pre = VerticalPair::new(RowMajorMatrixView::new(&pre_cur, pre_cur.len()), RowMajorMatrixView::new(&pre_next, pre_next.len()));
+        let builder = DebugConstraintBuilder::<F>::new(r, main, pre, public, F::from_bool(r == 0), F::from_bool(r + 1 == height), F::from_bool(r + 1 < height), &[]);
+        for l in lookups.iter() {
+            let Kind::Global(name) = &l.kind else { continue };
+            let Some(k) = tables.iter().position(|t| t.bus().name() == name) else { continue };
+            for (key, m) in l.elements.iter().zip(&l.multiplicities) {
+                let key: Vec<u64> = key.iter().map(|e| e.resolve(&builder).as_canonical_u64()).collect();
+                if m.resolve(&builder).as_canonical_u64() != 0 && indices[k].find(&key).is_none() {
+                    out.push((tables[k], r));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The main traces of `tables` for AIRs with their traces and public values: an entry's

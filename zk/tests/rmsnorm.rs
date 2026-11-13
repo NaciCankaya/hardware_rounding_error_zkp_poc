@@ -17,7 +17,6 @@ use p3_air::{Air, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::InteractionBuilder;
 use p3_matrix::dense::RowMajorMatrix;
-use poc_zk::b3tree;
 use poc_zk::cols::{view, view_mut};
 use poc_zk::decode;
 use poc_zk::epilogue::{self, EpilogueCols};
@@ -131,17 +130,8 @@ fn intermediates(trace: &RowMajorMatrix<Val>, h: usize) -> (Vec<u32>, [u32; 4], 
 
 /// The RMSNorm statement of x and w with the committed output y, and its openings.
 fn statement(x: &[u16], w: &[u16], y: &[u16]) -> (Statement, Opened) {
-    let st = Statement {
-        dims: QWEN3_4B,
-        tokens: vectors().tokens,
-        layer: 0,
-        op: Op::Rms,
-        w_root: [0; 8],
-        w_key: b3tree::key_commitment(&key(W_KEY)),
-        r2_root: [0; 8],
-        r2_key: b3tree::key_commitment(&key(R2_KEY)),
-    };
-    let data = Data { r2: vec![x.to_vec(), y.to_vec()], rows: [(0, w.to_vec())].into() };
+    let st = blank(0, Op::Rms, vectors().tokens, 0, 0);
+    let data = Data { r2: vec![x.to_vec(), y.to_vec()], rows: [(0, w.to_vec())].into(), r1: vec![], r0: vec![] };
     let c = commit(&st, &data);
     let st = with_roots(&st, &c);
     let o = job::opened(&st, &parse(&openings(&st, &c))).unwrap();

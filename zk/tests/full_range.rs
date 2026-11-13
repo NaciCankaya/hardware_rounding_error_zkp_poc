@@ -18,7 +18,6 @@ use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_matrix::dense::RowMajorMatrix;
 use poc_zk::air::{BlockFmaCols, NFMA};
 use poc_zk::align::{self, SHIFT_ACC, SHIFT_PROD};
-use poc_zk::b3tree;
 use poc_zk::cols::{view, view_mut};
 use poc_zk::decode::{self, extract_parts};
 use poc_zk::epilogue::{self, fp32_to_bf16_rne};
@@ -32,7 +31,7 @@ use poc_zk::witness::{self, BlockFmaInput};
 use serde::Deserialize;
 
 /// A model whose gate projection has K = 64 and 64 rows.
-const DIMS: Dims = Dims { layers: 1, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, kv_rows: false };
+const DIMS: Dims = Dims { layers: 1, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, head_dim: 64, kv_rows: false };
 
 #[derive(Deserialize)]
 struct Vectors {
@@ -76,19 +75,10 @@ fn input(g: &Group, c: &Case, t: usize) -> BlockFmaInput {
 /// The statement of a group with these committed outputs, and its openings.
 fn statement(g: &Group, outputs: &[u16]) -> (Statement, Opened) {
     let elements: Vec<usize> = (0..g.cases.len()).collect();
-    let st = Statement {
-        dims: DIMS,
-        tokens: 500,
-        layer: 0,
-        op: Op::Gemm(Proj::Gate, elements),
-        w_root: [0; 8],
-        w_key: b3tree::key_commitment(&key(W_KEY)),
-        r2_root: [0; 8],
-        r2_key: b3tree::key_commitment(&key(R2_KEY)),
-    };
+    let st = Statement { dims: DIMS, ..blank(0, Op::Gemm(Proj::Gate, elements), 500, 0, 0) };
     let mut out = vec![0; DIMS.ffn];
     out[..outputs.len()].copy_from_slice(outputs);
-    let data = Data { r2: vec![g.a.clone(), out], rows: g.cases.iter().enumerate().map(|(n, c)| (n, c.b.clone())).collect() };
+    let data = Data { r2: vec![g.a.clone(), out], rows: g.cases.iter().enumerate().map(|(n, c)| (n, c.b.clone())).collect(), r1: vec![], r0: vec![] };
     let c = commit(&st, &data);
     let st = with_roots(&st, &c);
     let o = job::opened(&st, &parse(&openings(&st, &c))).unwrap();

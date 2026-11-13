@@ -1,5 +1,6 @@
 //! `poc-zk prove` and `poc-zk verify` on job files: proofs written and accepted, elements
-//! out of scope excluded, and statements the proofs are not for rejected.
+//! out of scope excluded, and statements the proofs are not for rejected; one proof per
+//! batch, and batches sharing proofs in bundles.
 
 mod common;
 
@@ -7,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::*;
-use poc_zk::b3tree::{self, cv_bytes};
-use poc_zk::poc::{Op, QWEN3_4B, Statement};
+use poc_zk::b3tree::cv_bytes;
+use poc_zk::poc::{Op, Statement};
 use serde_json::{Value, json};
 
 const LAYER: usize = 4;
 
 fn statement(op: Op) -> Statement {
-    Statement { dims: QWEN3_4B, tokens: 500, layer: LAYER, op, w_root: [0; 8], w_key: b3tree::key_commitment(&key(W_KEY)), r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) }
+    blank(LAYER, op, 500, 0, 0)
 }
 
 /// A batch of a job file for the statement, its witness written to `dir`.
@@ -34,26 +35,44 @@ fn batch(dir: &Path, name: &str, op: &str, elements: &[usize], st: &Statement, o
            "proof": format!("proofs/{name}.bin"), "witness": format!("{name}.witness.json")})
 }
 
-fn run(args: &[&str], jobs: &Path) -> (i32, Vec<Value>) {
+/// The exit code, the results per batch, and the bundles.
+fn run_all(args: &[&str], jobs: &Path) -> (i32, Vec<Value>, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_poc-zk")).args(&args[..1]).arg(jobs).args(&args[1..]).output().unwrap();
     let code = out.status.code().unwrap();
-    let results = if code == 0 { serde_json::from_slice::<Value>(&out.stdout).unwrap()["results"].as_array().unwrap().clone() } else { vec![] };
+    if code != 0 {
+        return (code, vec![], Value::Null);
+    }
+    let out = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    (code, out["results"].as_array().unwrap().clone(), out["bundles"].clone())
+}
+
+fn run(args: &[&str], jobs: &Path) -> (i32, Vec<Value>) {
+    let (code, results, _) = run_all(args, jobs);
     (code, results)
 }
 
-fn write_jobs(dir: &Path, name: &str, batches: Vec<Value>) -> PathBuf {
+/// One proof per batch.
+const ALONE: (usize, usize) = (0, 1);
+
+/// A job file with the caps (rows, parts) of its bundles; none: the default.
+fn write_bundled(dir: &Path, name: &str, batches: Vec<Value>, caps: Option<(usize, usize)>) -> PathBuf {
     let path = dir.join(name);
-    let dims = json!({"layers": 36, "hidden": 2560, "ffn": 9728, "heads": 32, "kv_heads": 8, "kv_rows": false});
-    std::fs::write(&path, json!({"dims": dims, "tokens": 500, "batches": batches}).to_string()).unwrap();
+    let dims = json!({"layers": 36, "hidden": 2560, "ffn": 9728, "heads": 32, "kv_heads": 8, "head_dim": 128, "kv_rows": false});
+    let mut jobs = json!({"dims": dims, "tokens": 500, "batches": batches});
+    if let Some((rows, parts)) = caps {
+        jobs["bundle"] = json!({"rows": rows, "parts": parts});
+    }
+    std::fs::write(&path, jobs.to_string()).unwrap();
     path
 }
 
-#[test]
-fn prove_and_verify_jobs() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn write_jobs(dir: &Path, name: &str, batches: Vec<Value>) -> PathBuf {
+    write_bundled(dir, name, batches, Some(ALONE))
+}
 
-    // silu on two elements; res on three, one of them out of scope; rms
+/// silu on two elements; res on three, one of them out of scope; rms: the batches with their
+/// witnesses in `dir`.
+fn three_batches(dir: &Path) -> Vec<Value> {
     let silu = statement(Op::Silu(vec![3, 700]));
     let res = statement(Op::Res(vec![3, 4, 700]));
     let rms = statement(Op::Rms);
@@ -65,8 +84,26 @@ fn prove_and_verify_jobs() {
         }
         let c = commit(st, &data);
         let st = with_roots(st, &c);
-        batches.push(batch(&dir, name, op, st.op.elements(), &st, &openings(&st, &c)));
+        batches.push(batch(dir, name, op, st.op.elements(), &st, &openings(&st, &c)));
     }
+    batches
+}
+
+/// The verifier's batch: public data only, on `elements`.
+fn public(b: &Value, elements: Value) -> Value {
+    let mut b = b.clone();
+    b.as_object_mut().unwrap().remove("witness");
+    b["challenge"] = b["elements"].clone();
+    b["elements"] = elements;
+    b
+}
+
+#[test]
+fn prove_and_verify_jobs() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let batches = three_batches(&dir);
     let jobs = write_jobs(&dir, "prove.json", batches.clone());
     let (code, results) = run(&["prove", "--workers", "2"], &jobs);
     assert_eq!(code, 0);
@@ -76,12 +113,6 @@ fn prove_and_verify_jobs() {
     assert_eq!(results[1]["excluded"][0]["kind"], json!("out_of_scope"));
 
     // the verifier's statements: public data only, res without the excluded element
-    let public = |b: &Value, elements: Value| {
-        let mut b = b.clone();
-        b.as_object_mut().unwrap().remove("witness");
-        b["elements"] = elements;
-        b
-    };
     let statements = vec![public(&batches[0], json!([3, 700])), public(&batches[1], json!([3, 700])), public(&batches[2], json!([]))];
     let (code, results) = run(&["verify"], &write_jobs(&dir, "verify.json", statements.clone()));
     assert_eq!(code, 0);
@@ -123,5 +154,83 @@ fn prove_and_verify_jobs() {
     // usage
     assert_eq!(run(&["lint"], &jobs).0, 2);
     assert_eq!(run(&["prove", "--workers", "0"], &jobs).0, 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Batches that share proofs: one proof for the three batches, which is a proof of exactly
+/// these batches on these elements, in this order.
+#[test]
+fn bundles() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli_bundles_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let batches = three_batches(&dir);
+    let jobs = write_bundled(&dir, "prove.json", batches.clone(), None);
+    let (code, results, bundles) = run_all(&["prove"], &jobs);
+    assert_eq!(code, 0);
+    assert_eq!(bundles, json!([[0, 1, 2]]));
+    let proven: Vec<(bool, Value, usize)> = results.iter().map(|r| (r["ok"].as_bool().unwrap(), r["elements"].clone(), r["excluded"].as_array().unwrap().len())).collect();
+    assert_eq!(proven, vec![(true, json!([3, 700]), 0), (true, json!([3, 700]), 1), (true, json!([]), 0)], "{results:?}");
+    // one proof file, the first batch's, and its size in the first result
+    let files: Vec<String> = std::fs::read_dir(dir.join("proofs")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(files, vec!["silu.bin"]);
+    let size = std::fs::metadata(dir.join("proofs/silu.bin")).unwrap().len();
+    assert_eq!(results.iter().map(|r| r["proof_bytes"].as_u64().unwrap()).collect::<Vec<_>>(), vec![size, 0, 0]);
+    let (code, checked, _) = run_all(&["check"], &jobs);
+    assert_eq!(code, 0);
+    assert_eq!(checked.iter().map(|r| r["elements"].clone()).collect::<Vec<_>>(), results.iter().map(|r| r["elements"].clone()).collect::<Vec<_>>());
+
+    let statements = vec![public(&batches[0], json!([3, 700])), public(&batches[1], json!([3, 700])), public(&batches[2], json!([]))];
+    let verdicts = |name: &str, batches: Vec<Value>, caps: Option<(usize, usize)>| -> Vec<(bool, String)> {
+        let (code, results) = run(&["verify"], &write_bundled(&dir, name, batches, caps));
+        assert_eq!(code, 0);
+        results.iter().map(|r| (r["ok"].as_bool().unwrap(), r["error"]["kind"].as_str().unwrap_or("").to_string())).collect()
+    };
+    let rejected = |v: &[(bool, String)]| v.iter().all(|(ok, kind)| !ok && kind == "proof");
+    assert!(verdicts("verify.json", statements.clone(), None).iter().all(|v| v.0));
+
+    // not a proof of: the excluded element too
+    let mut all = statements.clone();
+    all[1] = public(&batches[1], json!([3, 4, 700]));
+    assert!(rejected(&verdicts("all.json", all, None)));
+    // fewer batches than the prover proved
+    let mut fewer = statements.clone();
+    fewer[0]["absent"] = json!(true);
+    assert!(rejected(&verdicts("fewer.json", fewer, None)));
+    // the batches in another order
+    let mut order = vec![statements[2].clone(), statements[1].clone(), statements[0].clone()];
+    order[0]["proof"] = statements[0]["proof"].clone();
+    assert!(rejected(&verdicts("order.json", order, None)));
+    // other bundles: one proof per batch
+    assert!(rejected(&verdicts("alone.json", statements.clone(), Some(ALONE))));
+    // another root in one batch
+    let mut root = statements.clone();
+    root[2]["roots"]["R2"] = statements[2]["roots"]["R2key"].clone();
+    assert!(rejected(&verdicts("root.json", root, None)));
+    // a statement that cannot be built is a bundle of its own, and the others are not what was proven
+    let mut layout = statements.clone();
+    layout[1]["layout"]["index"]["R2"]["L4/res1"] = json!(0);
+    assert_eq!(verdicts("layout.json", layout, None).iter().map(|v| v.1.as_str()).collect::<Vec<_>>(), vec!["proof", "statement", "proof"]);
+
+    // caps of two statements: two bundles, two proofs, which the default caps do not accept
+    let two = write_bundled(&dir, "two.json", batches.clone(), Some((4096, 2)));
+    std::fs::remove_dir_all(dir.join("proofs")).unwrap();
+    let (code, results, bundles) = run_all(&["prove", "--workers", "2"], &two);
+    assert_eq!((code, bundles), (0, json!([[0, 1], [2]])));
+    assert!(results.iter().all(|r| r["ok"] == json!(true)));
+    assert_eq!(results.iter().map(|r| r["bundle"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 0, 2]);
+    assert!(verdicts("verify_two.json", statements.clone(), Some((4096, 2))).iter().all(|v| v.0));
+    assert!(rejected(&verdicts("verify_default.json", statements.clone(), None)));
+
+    // a batch the prover cannot prove leaves its bundle: the others are proven without it
+    let mut broken = batches.clone();
+    broken[1]["witness"] = json!("none.json");
+    std::fs::remove_dir_all(dir.join("proofs")).unwrap();
+    let (code, results, bundles) = run_all(&["prove"], &write_bundled(&dir, "broken.json", broken, None));
+    assert_eq!((code, bundles), (0, json!([[0, 1, 2]])));
+    assert_eq!(results.iter().map(|r| r["ok"].as_bool().unwrap()).collect::<Vec<_>>(), vec![true, false, true]);
+    let mut without = statements.clone();
+    without[1]["absent"] = json!(true);
+    assert_eq!(verdicts("without.json", without, None).iter().map(|v| v.0).collect::<Vec<_>>(), vec![true, false, true]);
+    assert!(rejected(&verdicts("with.json", statements, None)));
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -7,7 +7,7 @@ use std::time::Instant;
 use common::*;
 use poc_zk::b3tree::{self, cv_bytes, cv_of};
 use poc_zk::job;
-use poc_zk::poc::{self, Dims, Error, Kind, Op, Opened, PointAir, Proj, QWEN3_4B, R2, Statement, W};
+use poc_zk::poc::{self, Dims, Error, Kind, Op, Opened, PointAir, Proj, QWEN3_4B, Qk, R2, Statement, W};
 use poc_zk::stark::{self, HIDDEN_FRI, Val};
 use serde_json::{Value, json};
 
@@ -89,12 +89,19 @@ fn index_formulas() {
         let (r2, w) = layouts(&d);
         assert_eq!((r2.len(), w.len()), (d.r2_groups(), d.w_groups()));
         for l in 0..d.layers {
-            for g in [R2::Res1, R2::Rms2, R2::Gate, R2::Up, R2::Silu, R2::Mul, R2::Down, R2::Res2] {
+            use R2::*;
+            for g in [Prev, Rms1, QProj, KProj, QNorm, KNorm, QRope, Fa2Out, OProj, Res1, Rms2, Gate, Up, Silu, Mul, Down, Res2] {
                 if g != R2::Res2 || l + 1 < d.layers {
                     assert_eq!(r2[d.r2_index(l, g)], g.name(l));
                 }
             }
-            for t in [W::Gate, W::Up, W::Down, W::Rms2] {
+            assert_eq!(R2::Prev.name(l), if l == 0 { "embed".to_string() } else { format!("L{}/res2", l - 1) });
+            for h in [0, 7, d.heads - 1] {
+                for g in [R2::Score(h), R2::Soft(h), R2::State(h), R2::Acc(h)] {
+                    assert_eq!(r2[d.r2_index(l, g)], g.name(l));
+                }
+            }
+            for t in [W::Q, W::K, W::V, W::O, W::Gate, W::Up, W::Down, W::Rms1, W::Rms2, W::QNorm, W::KNorm] {
                 assert_eq!(w[d.w_index(l, t)], t.name(l));
             }
         }
@@ -113,18 +120,49 @@ fn rejected(st: &Statement, o: &Opened) -> bool {
     rows.iter().any(|r| !r.is_empty()) || !balanced
 }
 
+/// `ops`, or with POC_OPS=state,soft only those operations (`Op::name`): a quick run of the
+/// tests on one AIR.
+fn only(ops: Vec<Op>) -> Vec<Op> {
+    match std::env::var("POC_OPS") {
+        Ok(names) => ops.into_iter().filter(|op| names.split(',').any(|n| n == op.name())).collect(),
+        Err(_) => ops,
+    }
+}
+
 /// The operations of the tests: two elements in one block, two in one chunk, others apart.
 fn ops() -> Vec<Op> {
     let e = vec![3, 4, 40, 700, 2559];
-    vec![
+    only(vec![
         Op::Rms,
         Op::Gemm(Proj::Gate, vec![3, 700]),
         Op::Gemm(Proj::Up, vec![9727]),
         Op::Gemm(Proj::Down, vec![5, 6]),
         Op::Silu(e.clone()),
         Op::Mul(e.clone()),
-        Op::Res(e),
-    ]
+        Op::Res(e.clone()),
+        Op::Rms1,
+        Op::Gemm(Proj::Q, vec![3, 4095]),
+        Op::Gemm(Proj::K, vec![1023]),
+        Op::Gemm(Proj::O, vec![5, 6]),
+        Op::Res1(e),
+        Op::QkNorm(Qk::Q, vec![5]),
+        Op::QkNorm(Qk::K, vec![7]),
+        Op::GemmV(vec![5, 133, 1023]),
+        Op::Score(7, vec![0, 3, 200, 385]),
+        // 3 and 67 are rotated with each other: each value is read twice
+        Op::Rope(Qk::Q, vec![3, 67, 200, 4095]),
+        Op::Rope(Qk::K, vec![5, 69, 1023]),
+        // of token 385's 7 tiles: the last (2 keys, none before it), the one that reads its state, the first
+        Op::State(7, vec![6, 5, 0]),
+        // of token 385's keys: a lane's first key overall (384, in the last tile) and its second (385),
+        // the first key of that lane in the tile before (320, fused), one that continues another
+        // of the statement (17 after 16), and one in the first tile
+        Op::Soft(7, vec![384, 385, 320, 16, 17, 5]),
+        Op::Norm(vec![7, 0, 31]),
+        // of token 385's 25 blocks: the first processed (24: two keys, nothing before it), the
+        // one after it (20: a tile's first, rescaled), the next (21), and the first tile's first
+        Op::Value(7, vec![24, 20, 21, 0]),
+    ])
 }
 
 /// The openings of `data`, committed with its own roots.
@@ -141,17 +179,30 @@ fn constraints_and_tampering() {
         assert!(poc::witness(&st, &o).is_ok(), "{op:?}");
 
         // another value of an input or of the output on an element
-        let j = op.elements().last().copied().unwrap_or(17);
-        for t in 0..data.r2.len() {
+        let j = match &op {
+            Op::QkNorm(_, e) => st.dims.head_dim * e[0] + 17,
+            Op::Score(_, e) => 2 * e[e.len() - 1], // the low half of the last score
+            Op::State(_, e) => 4 * e[e.len() - 1], // the low half of the last tile's maximum
+            Op::Soft(_, e) => 3 * e[e.len() - 1],  // the last key's probability
+            Op::Norm(e) => st.dims.head_dim * e[e.len() - 1] + 17,
+            Op::Value(_, e) => 2 * st.dims.head_dim * e[e.len() - 1] + 34, // a half of the last block's accumulators
+            _ => op.elements().last().copied().unwrap_or(17),
+        };
+        // (tensor, value): for the scores also a value of the opened query row, and the high half
+        let mut spots: Vec<(usize, usize)> = (0..data.r2.len()).map(|t| (t, j % data.r2[t].len())).collect();
+        if let Op::Score(h, _) = &op {
+            spots.extend([(0, st.dims.head_dim * h + 5), (1, j + 1)]);
+        }
+        for (t, j) in spots {
             let mut bad = data.clone();
-            let j = j % bad.r2[t].len();
             bad.r2[t][j] ^= 1;
             let (own, o_bad) = open(&st, &bad);
             // under the statement's roots
             assert!(poc::witness(&st, &o_bad).is_err(), "{op:?}: tensor {t}");
             assert!(rejected(&st, &o_bad), "{op:?}: tensor {t}");
-            // committed as such: the output no longer is the relation's
-            if t + 1 == data.r2.len() {
+            // committed as such: the output no longer is the relation's (the outputs of the value
+            // projection and of the keys' RoPE are in R1: below)
+            if t + 1 == data.r2.len() && !matches!(op, Op::GemmV(_) | Op::Rope(Qk::K, _)) {
                 assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))), "{op:?}");
                 assert!(rejected(&own, &o_bad), "{op:?}: output committed as such");
             }
@@ -169,14 +220,54 @@ fn constraints_and_tampering() {
             assert!(poc::witness(&st, &o_bad).is_err(), "{op:?}: weight row");
             assert!(rejected(&st, &o_bad), "{op:?}: weight row");
         }
-        // the statement of another layer, root or operation
+        // a value of R1 that is not the committed one: under the statement's root, and committed as such
+        if let Some((cached, at)) = flat_spot(&st) {
+            let mut bad = data.clone();
+            if cached { bad.r0[at] ^= 1 } else { bad.r1[at] ^= 1 };
+            let (own, o_bad) = open(&st, &bad);
+            assert!(poc::witness(&st, &o_bad).is_err() && rejected(&st, &o_bad), "{op:?}: R1 value");
+            assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))) && rejected(&own, &o_bad), "{op:?}: R1 value committed as such");
+            let mut bad = o.clone();
+            bad.r1.as_mut().unwrap().key[0] ^= 1;
+            assert!(matches!(poc::witness(&st, &bad), Err(Error::Opening(_))) && rejected(&st, &bad), "{op:?}: R1 key");
+        }
+        // the statement of another layer, root, token or operation
         let mut other = vec![Statement { layer: 21, ..st.clone() }, Statement { r2_root: st.r2_key, ..st.clone() }];
         if o.w.is_some() {
             other.push(Statement { w_root: st.w_key, ..st.clone() });
         }
+        if let Op::Rope(_, e) = &op {
+            // an element's cosine or sine with the other sign, or both (the output's sign then):
+            // a statement the openings do not satisfy wherever that changes the reference's output
+            let i = e[0] % st.dims.head_dim;
+            let flip = |table: &[u16]| table.iter().enumerate().map(|(k, &v)| if k == i { v ^ 0x8000 } else { v }).collect::<Vec<u16>>();
+            let variants = [
+                Statement { cos: flip(&st.cos), ..st.clone() },
+                Statement { sin: flip(&st.sin), ..st.clone() },
+                Statement { cos: flip(&st.cos), sin: flip(&st.sin), ..st.clone() },
+            ];
+            let changed: Vec<Statement> = variants.into_iter().filter(|v| common::data(v).r2 != data.r2 || common::data(v).r1 != data.r1).collect();
+            assert!(changed.len() >= 2, "{op:?}: the constants' signs change the output");
+            other.extend(changed);
+        }
+        if o.r1.is_some() {
+            other.push(Statement { r1_root: st.r1_key, ..st.clone() });
+            other.push(Statement { token: st.token + 1, ..st.clone() });
+            other.push(Statement { tokens: st.tokens + 1, ..st.clone() });
+        }
         other.push(Statement {
             op: match &op {
                 Op::Rms => Op::Rms,
+                Op::Rms1 => Op::Rms1,
+                Op::GemmV(e) => Op::GemmV(e.iter().map(|n| n ^ 1).collect()),
+                Op::Score(h, e) => Op::Score(*h, e.iter().map(|n| n ^ 1).collect()),
+                Op::Rope(qk, e) => Op::Rope(*qk, e.iter().map(|n| n ^ 1).collect()),
+                Op::State(h, e) => Op::State(*h, e.iter().map(|n| n ^ 1).collect()),
+                Op::Soft(h, e) => Op::Soft(*h, e.iter().map(|n| n ^ 2).collect()),
+                Op::Norm(e) => Op::Norm(e.iter().map(|n| n ^ 1).collect()),
+                Op::Value(h, e) => Op::Value(*h, e.iter().map(|n| n ^ 1).collect()),
+                Op::Res1(e) => Op::Res1(e.iter().map(|n| n ^ 1).collect()),
+                Op::QkNorm(qk, e) => Op::QkNorm(*qk, e.iter().map(|n| n ^ 1).collect()),
                 Op::Gemm(Proj::Gate, e) => Op::Gemm(Proj::Up, e.clone()),
                 Op::Gemm(p, e) => Op::Gemm(*p, e.iter().map(|n| n ^ 1).collect()),
                 Op::Silu(e) => Op::Silu(e.iter().map(|n| n ^ 1).collect()),
@@ -189,6 +280,171 @@ fn constraints_and_tampering() {
             assert!(*other == st || rejected(other, &o), "{op:?}: statement {i}");
         }
     }
+}
+
+/// A prover that commits another score and sends the halves of that one, with the columns that
+/// split the result's pattern made to fit: the bus balances, and only the split of the pattern
+/// of the K-walk's result fails, on that chain's last row. Disabling that constraint
+/// (`epilogue::eval_split`) makes this test fail.
+#[test]
+fn score_cheat_rejected() {
+    use p3_field::PrimeCharacteristicRing;
+    use poc_zk::cols::view_mut;
+    use poc_zk::hidden::HiddenKWalkCols;
+    use poc_zk::range;
+    let (st, data, o) = setup(20, Op::Score(7, vec![3, 200]));
+    let [honest, _] = poc::traces(&st, &o).unwrap();
+    for (half, column) in [(0usize, "lo"), (1, "hi")] {
+        let mut bad = data.clone();
+        bad.r2[1][2 * 200 + half] ^= 2; // the committed score of key 200, chain 1
+        let (own, o_bad) = open(&st, &bad);
+        let airs = own.airs().unwrap().0;
+        // the honest trace sends the halves of the true result: the bus does not balance
+        let [_, opened] = poc::traces(&own, &o_bad).unwrap();
+        let (rows, balanced) = stark::check_batch(&airs, vec![honest.clone(), opened.clone()], &[vec![], vec![]]);
+        assert!(rows.iter().all(Vec::is_empty) && !balanced, "{column}: honest trace");
+        // the cheating trace sends the committed halves
+        let mut op = honest.clone();
+        let (row, width) = (2 * st.dims.head_dim / 16 - 1, op.width);
+        let cols: &mut HiddenKWalkCols<Val> = view_mut(&mut op.values[row * width..(row + 1) * width]);
+        let (lo, hi) = (u32::from(bad.r2[1][400]), u32::from(bad.r2[1][401]));
+        let sum = lo + 0x7FFF + (hi & 1);
+        range::fill(&mut cols.epilogue.h, i64::from(hi >> 1));
+        cols.epilogue.lsb = Val::from_u32(hi & 1);
+        range::fill(&mut cols.epilogue.lo, i64::from(lo));
+        cols.epilogue.carry = Val::from_u32(sum >> 16);
+        range::fill(&mut cols.epilogue.rest, i64::from(sum & 0xFFFF));
+        let (rows, balanced) = stark::check_batch(&airs, vec![op, opened], &[vec![], vec![]]);
+        assert!(balanced, "{column}: the halves sent are the committed ones");
+        assert_eq!(rows, vec![vec![row], vec![]], "{column}: only the split of the result's pattern fails");
+    }
+}
+
+/// RoPE against a prover that ignores its checks. The witness of the true tables does not satisfy
+/// the statement of another cosine or sine: the bus balances (the values are the committed ones),
+/// and the element's row fails, where its multiplier is not the public one. And a NaN in the head
+/// row, filled as the gadgets fill it, fails on the row that pins the operand not to be one.
+/// Disabling those constraints (`rope.rs`: the operands of the products, `nan_a`) makes this fail.
+#[test]
+fn rope_cheats_rejected() {
+    use poc_zk::rope::{RopeAir, RopeRow};
+    let (st, _, o) = setup(20, Op::Rope(Qk::Q, vec![3, 200]));
+    let traces = poc::traces(&st, &o).unwrap();
+    let flip = |table: &[u16]| table.iter().enumerate().map(|(k, &v)| if k == 3 { v ^ 0x8000 } else { v }).collect::<Vec<u16>>();
+    for other in [Statement { cos: flip(&st.cos), ..st.clone() }, Statement { sin: flip(&st.sin), ..st.clone() }] {
+        let (rows, balanced) = stark::check_batch(&other.airs().unwrap().0, traces.to_vec(), &[vec![], vec![]]);
+        assert!(balanced);
+        assert_eq!(rows, vec![vec![0], vec![]]);
+    }
+    let one = 0x3F80;
+    let air = RopeAir { rows: vec![RopeRow { cos: one, sin: one, x: 0, y: 1 }] };
+    for (x, y) in [(0x7FC1, one), (one, 0xFFC1), (0x7F81, one)] {
+        assert!(air.trace::<Val>(&[(x, y)]).is_err());
+        let (trace, _) = air.trace_any::<Val>(&[(x, y)]).unwrap();
+        let (rows, _) = stark::check_batch(&[poc::PocAir::Rope(air.clone())], vec![trace], &[vec![]]);
+        assert_eq!(rows, vec![vec![0]], "NaN {x:#06x}, {y:#06x}");
+    }
+    // without a NaN the same check passes
+    let (x, y) = (0x4012, 0xBF93);
+    let rows_of = |trace| stark::check_batch(&[poc::PocAir::Rope(air.clone())], vec![trace], &[vec![]]).0;
+    let (honest, _) = air.trace_any::<Val>(&[(x, y)]).unwrap();
+    assert_eq!(rows_of(honest.clone()), vec![Vec::<usize>::new()]);
+    // the values a row sends are the operands of its products; the sum is of its products
+    for (sx, sy) in [(x ^ 1, y), (x, y ^ 1)] {
+        let mut trace = honest.clone();
+        poc_zk::rope::set_sent(&mut trace, 0, sx, sy);
+        assert_eq!(rows_of(trace), vec![vec![0]], "sent {sx:#06x}, {sy:#06x}");
+    }
+    let (p, q) = (mul(x, one), mul(y, one));
+    for (sp, sq) in [(p ^ 1, q), (p, q ^ 1)] {
+        let mut trace = honest.clone();
+        poc_zk::rope::set_sum(&mut trace, 0, sp, sq);
+        assert_eq!(rows_of(trace), vec![vec![0]], "sum of {sp:#06x}, {sq:#06x}");
+    }
+}
+
+/// Small statements of the attention block's operations, for `column_splices`.
+fn small_ops() -> Vec<Op> {
+    only(vec![
+        Op::Rope(Qk::Q, vec![3, 200]),
+        Op::Rope(Qk::K, vec![5, 69]),
+        Op::State(7, vec![6, 5]),
+        Op::Soft(7, vec![384, 385, 320, 17]),
+        Op::Norm(vec![7]),
+        Op::Value(7, vec![24, 20]),
+        Op::Score(7, vec![3, 385]),
+    ])
+}
+
+/// Traces spliced by columns from two honest ones of the same statement on other data: the
+/// columns before a cut from one, those from the cut on from the other, on every row. The
+/// columns are in the order they are derived, so a splice holds every constraint within either
+/// part; it is a consistent trace only if no constraint links the parts. Every splice must break
+/// a row constraint of the operation's AIR (but for the cuts inside the first operand's table
+/// entry, which its lookup rejects). A splice is usually rejected by several constraints at once,
+/// so this does not show that each of them is needed: that is what the `tests` module of every
+/// AIR is for (`faults.rs`).
+#[test]
+fn column_splices() {
+    use p3_matrix::dense::RowMajorMatrix;
+    for op in small_ops() {
+        let st = blank(20, op.clone(), 500, 385, 0);
+        let traces: Vec<RowMajorMatrix<Val>> = (0..2)
+            .map(|salt| {
+                let (own, o) = open(&st, &data_with(&st, salt));
+                let [t, _] = poc::traces(&own, &o).unwrap();
+                t
+            })
+            .collect();
+        let air = st.airs().unwrap().0[0].clone();
+        let (w, a, b) = (traces[0].width, &traces[0].values, &traces[1].values);
+        let mut holds = vec![];
+        let mut tried = 0;
+        for cut in 1..w {
+            let mut values = a.clone();
+            for (row, other) in values.chunks_mut(w).zip(b.chunks(w)) {
+                row[cut..].copy_from_slice(&other[cut..]);
+            }
+            if values == *a || values == *b {
+                continue;
+            }
+            tried += 1;
+            if stark::check_batch(&[air.clone()], vec![RowMajorMatrix::new(values, w)], &[vec![]]).0[0].is_empty() {
+                holds.push(cut);
+            }
+        }
+        println!("{op:?}: {tried} of {} cuts differ from both traces; every row constraint holds at {holds:?}", w - 1);
+        // the cuts inside the first operand's table entry (pattern, sign, exponent, significand):
+        // the lookup of that entry rejects them, not a row constraint
+        assert!(tried > 100 && holds.iter().all(|&cut| cut <= 3), "{op:?}: {holds:?}");
+    }
+}
+
+/// Scores against a cached context: the keys before it are opened from R0, the others from R1.
+#[test]
+fn cached_context() {
+    let op = Op::Score(7, vec![0, 3, 200, 385]);
+    let (st, data, o) = setup_at(20, op.clone(), 200, 385, 256);
+    assert!(o.r0.is_some() && o.r1.is_some());
+    assert_eq!(check(&st, &o), (vec![vec![], vec![]], true));
+    assert!(poc::witness(&st, &o).is_ok());
+    // a cached key row that is not the committed one, another R0 root or key, another context
+    let mut bad = data.clone();
+    bad.r0[flat_spot(&st).unwrap().1] ^= 1;
+    let (own, o_bad) = open(&st, &bad);
+    assert!(poc::witness(&st, &o_bad).is_err() && rejected(&st, &o_bad));
+    assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))) && rejected(&own, &o_bad));
+    let mut bad = o.clone();
+    bad.r0.as_mut().unwrap().key[0] ^= 1;
+    assert!(matches!(poc::witness(&st, &bad), Err(Error::Opening(_))) && rejected(&st, &bad));
+    for other in [Statement { r0_root: st.r0_key, ..st.clone() }, Statement { r1_root: st.r0_root, ..st.clone() }, Statement { ctx: 240, tokens: 216, ..st.clone() }] {
+        assert!(rejected(&other, &o), "{other:?}");
+    }
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let proof = poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap();
+    poc::verify(HIDDEN_FRI, &config, &st, &proof).unwrap();
+    assert!(poc::verify(HIDDEN_FRI, &config, &Statement { r0_root: st.r1_root, ..st.clone() }, &proof).is_err());
+    assert!(poc::verify(HIDDEN_FRI, &config, &Statement { ctx: 0, tokens: 456, ..st.clone() }, &proof).is_err());
 }
 
 /// Each element's openings (`common::openings`), and a change to them.
@@ -251,7 +507,7 @@ fn malformed_openings() {
 /// Elements that cannot be proven are found each on its own.
 #[test]
 fn exclusions() {
-    let st = Statement { dims: QWEN3_4B, tokens: 500, layer: 3, op: Op::Res(vec![3, 4, 700]), w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) };
+    let st = blank(3, Op::Res(vec![3, 4, 700]), 500, 0, 0);
     let mut data = data(&st);
     (data.r2[0][4], data.r2[1][4]) = (0x7FC1, 0xFFC2); // two NaNs: out of scope
     data.r2[2][700] ^= 1; // not the sum
@@ -261,6 +517,14 @@ fn exclusions() {
     assert!(matches!(poc::witness(&st, &o), Err(Error::OutOfScope(_))));
     let rest = Statement { op: Op::Res(vec![3]), ..st.clone() };
     assert!(poc::witness(&rest, &o).is_ok());
+    // elements with tensors of their own (a head's accumulators and sums): each is checked on its
+    // own tensors, and a false output is found in its head only
+    let (st, mut data, o) = setup(3, Op::Norm(vec![5, 16, 31]));
+    assert_eq!(st.exclusions(&o), Ok(vec![]));
+    let out = data.r2.len() - 1;
+    data.r2[out][st.dims.head_dim * 16 + 3] ^= 1;
+    let (st, o) = open(&st, &data);
+    assert_eq!(st.exclusions(&o).unwrap().iter().map(|(e, err)| (*e, err.kind())).collect::<Vec<_>>(), vec![(16, "relation")]);
     // RMSNorm over fewer than 16 tokens takes another tree
     let (st, _, o) = setup(3, Op::Rms);
     assert!(matches!(Statement { tokens: 15, ..st }.exclusions(&o), Err(Error::OutOfScope(_))));
@@ -311,8 +575,24 @@ fn security() {
         Op::Mul(spread(64, d.ffn)),
         Op::Res(spread(64, d.hidden)),
         Op::Res(spread(1, d.hidden)),
+        Op::Rms1,
+        Op::Gemm(Proj::Q, spread(32, d.q_dim())),
+        Op::Gemm(Proj::K, spread(32, d.kv_dim())),
+        Op::Gemm(Proj::O, spread(16, d.hidden)),
+        Op::Res1(spread(64, d.hidden)),
+        Op::QkNorm(Qk::Q, vec![31]),
+        Op::QkNorm(Qk::K, vec![0]),
+        Op::GemmV(spread(32, d.kv_dim())),
+        Op::Score(31, spread(64, 500)),
+        Op::Score(0, vec![499]),
+        Op::Rope(Qk::Q, spread(64, d.q_dim())),
+        Op::Rope(Qk::K, spread(64, d.kv_dim())),
+        Op::State(31, (0..8).collect()),
+        Op::Soft(31, spread(48, 500)),
+        Op::Norm(spread(16, d.heads)),
+        Op::Value(31, (0..8).collect()),
     ] {
-        let st = Statement { dims: d, tokens: 500, layer: 0, op, w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: [0; 8] };
+        let st = blank(0, op, 500, 499, 0);
         let (airs, heights) = st.airs().unwrap();
         let (proven, conjectured) = stark::security_hidden_batch(HIDDEN_FRI, &airs, &heights).unwrap();
         println!("{:?} ({} elements), heights {heights:?}: proven {} bits, conjectured {}", poc_name(&st.op), st.op.elements().len(), proven.security_bits(), conjectured.security_bits);
@@ -329,6 +609,21 @@ fn poc_name(op: &Op) -> &'static str {
         Op::Silu(_) => "silu",
         Op::Mul(_) => "mul",
         Op::Res(_) => "res",
+        Op::Rms1 => "rms1",
+        Op::Gemm(Proj::Q, _) => "q",
+        Op::Gemm(Proj::K, _) => "k",
+        Op::Gemm(Proj::O, _) => "o",
+        Op::Res1(_) => "res1",
+        Op::QkNorm(Qk::Q, _) => "qnorm",
+        Op::QkNorm(Qk::K, _) => "knorm",
+        Op::GemmV(_) => "v",
+        Op::Score(..) => "score",
+        Op::Rope(Qk::Q, _) => "qrope",
+        Op::Rope(Qk::K, _) => "krope",
+        Op::State(..) => "state",
+        Op::Soft(..) => "soft",
+        Op::Norm(_) => "norm",
+        Op::Value(..) => "value",
     }
 }
 
@@ -347,6 +642,21 @@ fn bench() {
         "silu" => Op::Silu(spread(d.ffn)),
         "mul" => Op::Mul(spread(d.ffn)),
         "res" => Op::Res(spread(d.hidden)),
+        "rms1" => Op::Rms1,
+        "q" => Op::Gemm(Proj::Q, spread(d.q_dim())),
+        "k" => Op::Gemm(Proj::K, spread(d.kv_dim())),
+        "o" => Op::Gemm(Proj::O, spread(d.hidden)),
+        "res1" => Op::Res1(spread(d.hidden)),
+        "v" => Op::GemmV(spread(d.kv_dim())),
+        "score" => Op::Score(5, spread(386)),
+        "state" => Op::State(5, (0..n.min(7)).collect()),
+        "soft" => Op::Soft(5, spread(386)),
+        "norm" => Op::Norm(spread(d.heads)),
+        "value" => Op::Value(5, (0..n.min(24)).collect()),
+        "qrope" => Op::Rope(Qk::Q, spread(d.q_dim())),
+        "krope" => Op::Rope(Qk::K, spread(d.kv_dim())),
+        "qnorm" => Op::QkNorm(Qk::Q, vec![n % d.heads]),
+        "knorm" => Op::QkNorm(Qk::K, vec![n % d.kv_heads]),
         other => panic!("POC_OP={other}"),
     };
     run(op);

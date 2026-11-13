@@ -127,6 +127,10 @@ pub const NUM_HIDDEN_KWALK_COLS: usize = size_of::<HiddenKWalkCols<u8>>();
 #[derive(Clone, Debug)]
 pub struct HiddenKWalkAir {
     pub shape: Shape,
+    /// The results leave as FP32 patterns, not rounded to BF16: result c of row r as values 2c
+    /// (the low half of the pattern) and 2c + 1 (the high half) of the results of row r, which
+    /// is how a commitment holds a little-endian FP32 value (FlashAttention's scores).
+    pub fp32: bool,
 }
 
 impl HiddenKWalkAir {
@@ -211,11 +215,17 @@ where
                 BUS.send(builder, fields, Count::bounded(s.active.into(), 1));
             }
         }
-        // fp32_to_bf16_rne of the result of chain (r, c) is value c of the outputs of row r
-        let out = epilogue::eval::<AB>(builder, &row.epilogue, io.acc_out);
+        // fp32_to_bf16_rne of the result of chain (r, c) is value c of the outputs of row r; or
+        // the result itself, as its two halves
+        let (out, hi, lo) = epilogue::eval_split::<AB>(builder, &row.epilogue, io.acc_out);
         let stream_c = s.a_stream.into() + AB::Expr::from_usize(self.shape.stream_c(0));
-        let fields = [stream_c, s.c_index.into(), out];
-        BUS.send(builder, fields, Count::bounded(s.end.into(), 1));
+        if self.fp32 {
+            let index = AB::Expr::from(s.c_index) * AB::Expr::TWO;
+            BUS.send(builder, [stream_c.clone(), index.clone(), lo], Count::bounded(s.end.into(), 1));
+            BUS.send(builder, [stream_c, index + AB::Expr::ONE, hi], Count::bounded(s.end.into(), 1));
+        } else {
+            BUS.send(builder, [stream_c, s.c_index.into(), out], Count::bounded(s.end.into(), 1));
+        }
     }
 }
 

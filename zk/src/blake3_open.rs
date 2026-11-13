@@ -74,8 +74,10 @@ pub struct Step {
     pub recv: [usize; BLOCK_WORDS],
     pub stream: usize,
     pub base: usize,
-    /// Per BF16 value of the block: it is received once, as value `index` of `stream`.
+    /// Per BF16 value of the block: it is received as value `index` of `stream`, `value_copies`
+    /// times (several elements may read one value).
     pub values: [Option<(usize, usize)>; HALVES],
+    pub value_copies: [usize; HALVES],
     /// The row's chaining value is this public root or key commitment.
     pub public: Option<Cv>,
 }
@@ -101,7 +103,7 @@ pub struct ScheduleCols<T> {
     pub recv: [T; BLOCK_WORDS],
     pub stream: T,
     pub base: T,
-    /// Per BF16 value: 1 iff it is received, and as which value of which stream.
+    /// Per BF16 value: how often it is received, and as which value of which stream.
     pub sel: [T; HALVES],
     pub value_stream: [T; HALVES],
     pub value_index: [T; HALVES],
@@ -119,15 +121,30 @@ pub struct Chunk {
     pub copies: usize,
     pub stream: usize,
     pub base: usize,
-    /// BF16 values received once: (index of the value in the chunk, stream, index).
+    /// BF16 values received: (index of the value in the chunk, stream, index), once per entry;
+    /// the entries of one value name the same stream and index.
     pub values: Vec<(usize, usize, usize)>,
     /// Digests in the chunk: (byte offset in the chunk, the row with that chaining value).
     pub links: Vec<(usize, usize)>,
+    /// Whole blocks of the chunk received as words of a stream: several rows of a tensor in one
+    /// chunk, each a K-walk operand of its own. Not together with `copies`.
+    pub ranges: Vec<WordRange>,
+}
+
+/// Words [first, first + len) of a chunk, whole blocks, each received `copies` times: word
+/// first + i as word `base` + i of `stream`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordRange {
+    pub first: usize,
+    pub len: usize,
+    pub stream: usize,
+    pub base: usize,
+    pub copies: usize,
 }
 
 impl Chunk {
     pub fn free(index: usize) -> Self {
-        Self { index, copies: 0, stream: 0, base: 0, values: vec![], links: vec![] }
+        Self { index, copies: 0, stream: 0, base: 0, values: vec![], links: vec![], ranges: vec![] }
     }
 }
 
@@ -191,9 +208,17 @@ impl Builder {
                         step.recv[w] = chunk.copies;
                     }
                 }
+                let first = BLOCK_WORDS * j;
+                if let Some(r) = chunk.ranges.iter().find(|r| r.first <= first && first < r.first + r.len) {
+                    assert!(chunk.copies == 0 && r.first % BLOCK_WORDS == 0 && r.len % BLOCK_WORDS == 0, "a word range is whole blocks, without `copies`");
+                    assert!(4 * (first + BLOCK_WORDS) <= bytes.len(), "a word range lies inside the message");
+                    (step.stream, step.base) = (r.stream, r.base + first - r.first);
+                    step.recv = [r.copies; BLOCK_WORDS];
+                }
                 for &(v, stream, index) in chunk.values.iter().filter(|v| v.0 / HALVES == j) {
-                    assert!(step.values[v % HALVES].is_none() && chunk.copies == 0, "value {v} is received twice");
+                    assert!(step.values[v % HALVES].is_none_or(|s| s == (stream, index)) && step.recv == [0; BLOCK_WORDS], "value {v} is received as two values");
                     step.values[v % HALVES] = Some((stream, index));
+                    step.value_copies[v % HALVES] += 1;
                 }
                 for &(offset, child) in chunk.links.iter().filter(|l| l.0 / BLOCK_BYTES == j) {
                     let half = match offset % BLOCK_BYTES {
@@ -291,6 +316,10 @@ impl OpenAir {
         self.steps.iter().any(|s| s.values.iter().any(Option::is_some))
     }
 
+    fn max_value_copies(&self) -> u32 {
+        self.steps.iter().flat_map(|s| s.value_copies).max().unwrap_or(0).max(1) as u32
+    }
+
     /// The trace for the compressions of the builder, padded with compressions of zeros.
     pub fn trace<F: PrimeField64>(&self, mut rows: Vec<Compression>) -> RowMajorMatrix<F> {
         assert_eq!(rows.len(), self.steps.len());
@@ -336,7 +365,7 @@ impl<F: Field> BaseAir<F> for OpenAir {
             s.base = F::from_usize(step.base);
             for (half, value) in step.values.iter().enumerate() {
                 if let Some((stream, index)) = *value {
-                    s.sel[half] = F::ONE;
+                    s.sel[half] = F::from_usize(step.value_copies[half]);
                     s.value_stream[half] = F::from_usize(stream);
                     s.value_index[half] = F::from_usize(index);
                 }
@@ -417,7 +446,7 @@ where
             if values {
                 for h in 0..2 {
                     let i = 2 * w + h;
-                    BUS.receive(builder, [s.value_stream[i].into(), s.value_index[i].into(), half(h)], Count::bounded(s.sel[i].into(), 1));
+                    BUS.receive(builder, [s.value_stream[i].into(), s.value_index[i].into(), half(h)], Count::bounded(s.sel[i].into(), self.max_value_copies()));
                 }
             }
         }

@@ -20,7 +20,6 @@ use p3_lookup::InteractionBuilder;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
 use poc_zk::bf16_add::{self, Bf16AddCols, NUM_ADD_COLS};
-use poc_zk::b3tree;
 use poc_zk::cols::{view, view_mut};
 use poc_zk::decode::OutOfScope;
 use poc_zk::epilogue::{self, EpilogueCols, fp32_to_bf16_rne};
@@ -32,7 +31,7 @@ use poc_zk::stark::{self, HIDDEN_FRI, Val};
 use serde::Deserialize;
 
 /// A model whose up, silu, mul, res1, down and res2 tensors have 64 values.
-const DIMS: Dims = Dims { layers: 2, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, kv_rows: false };
+const DIMS: Dims = Dims { layers: 2, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, head_dim: 64, kv_rows: false };
 
 // ---------------------------------------------------------------- the operations
 
@@ -490,12 +489,12 @@ fn constraints_hold() {
 fn statement(mul: bool, inputs: &[(u16, u16)], outputs: &[u16]) -> (Statement, Opened) {
     let elements: Vec<usize> = (0..inputs.len()).collect();
     let op = if mul { Op::Mul(elements) } else { Op::Res(elements) };
-    let st = Statement { dims: DIMS, tokens: 500, layer: 0, op, w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) };
+    let st = Statement { dims: DIMS, ..blank(0, op, 500, 0, 0) };
     let mut r2 = vec![vec![0u16; 64]; 3];
     for (c, (&(a, b), &y)) in inputs.iter().zip(outputs).enumerate() {
         (r2[0][c], r2[1][c], r2[2][c]) = (a, b, y);
     }
-    let data = Data { r2, rows: Default::default() };
+    let data = Data { r2, rows: Default::default(), r1: vec![], r0: vec![] };
     let c = commit(&st, &data);
     let st = with_roots(&st, &c);
     let o = job::opened(&st, &parse(&openings(&st, &c))).unwrap();

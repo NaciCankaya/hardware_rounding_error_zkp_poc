@@ -372,10 +372,11 @@ where
 
 // ---------------------------------------------------------------- witness
 
-/// The witness of an RMSNorm row: the trace and y.
+/// The witness of an RMSNorm row: the trace, y, and the sum of squares of x.
 pub struct RmsNormWitness<F> {
     pub trace: RowMajorMatrix<F>,
     pub y: Vec<u16>,
+    pub sumsq: u32,
 }
 
 fn is_nan(bits: u16) -> bool {
@@ -384,6 +385,14 @@ fn is_nan(bits: u16) -> bool {
 
 /// The witness for x and w; NaN in either is out of scope.
 pub fn trace<F: Field>(x: &[u16], w: &[u16]) -> Result<RmsNormWitness<F>, OutOfScope> {
+    trace_from(x, w, None)
+}
+
+/// `trace` with the sum of squares the tail row takes: its own, or `foreign`, as a prover
+/// would try who feeds the row from the wires of another RMSNorm in the same proof (the
+/// tests of `bundle.rs`). Every row constraint holds either way; with a foreign sum the
+/// wires do not balance.
+pub fn trace_from<F: Field>(x: &[u16], w: &[u16], foreign: Option<u32>) -> Result<RmsNormWitness<F>, OutOfScope> {
     check_shape(x.len(), w.len())?;
     let h = x.len();
     if let Some(j) = (0..h).find(|&j| is_nan(x[j]) || is_nan(w[j])) {
@@ -409,7 +418,8 @@ pub fn trace<F: Field>(x: &[u16], w: &[u16]) -> Result<RmsNormWitness<F>, OutOfS
 
     // the tail: var, v, r and its ROM entry
     let tail = roles.len() - 1;
-    let sumsq = wires[roles[tail].wire_lhs];
+    let own = wires[roles[tail].wire_lhs];
+    let sumsq = foreign.unwrap_or(own);
     let var = fp32::fill_mul(&mut rows[tail].scale, sumsq, mean_factor(h))?;
     let v = fp32::fill_add(&mut rows[tail].add, var, EPS)?;
     let (r, segment) = mufu::fill(&mut rows[tail].rsq, v)?;
@@ -440,5 +450,5 @@ pub fn trace<F: Field>(x: &[u16], w: &[u16]) -> Result<RmsNormWitness<F>, OutOfS
             y[j] = out;
         }
     }
-    Ok(RmsNormWitness { trace: RowMajorMatrix::new(values, NUM_COLS), y })
+    Ok(RmsNormWitness { trace: RowMajorMatrix::new(values, NUM_COLS), y, sumsq: own })
 }

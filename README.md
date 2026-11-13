@@ -225,9 +225,10 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
   and MUFU.RSQ, SiLU (its table computed from the formula at build time and checked against the
   H100's, `data/h100_tables.sha256`), the product and the residual add. Keys, values and paths stay
   private.
-- **Batches:** one proof covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
+- **Batches:** one statement covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
   `res`, or one RMSNorm row, of one layer and token, in challenge order (`zk_caps` in the run
   config changes the caps). The verifier forms the batches itself from the challenge.
+- **Bundles:** the batches of a token share proofs (below): one proof covers a bundle of batches.
 - **Scope:** every operation takes every BF16 input as its reference computes it: the GEMMs as
   the emulator does (subnormals, ±inf, whose products count as zero, and NaN as its
   `extract_parts` decodes them, the maximum exponent's floor of -200, block results that
@@ -257,13 +258,15 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
   needs `POC_TABLES`). `prove` reports an element outside (or one whose relation does not
   hold) and gives it no proof, so it fails verification; the rest of its batch is proven. Of
   the 1,506 covered elements of the test vectors' honest run, none is outside.
-- **Files:** `prove` writes one proof per batch, `proofs/zk_<t>/<i>.bin`, and puts `{"system":
-  "zk", "batch": i}` in place of a covered element's placeholder proof; `verify` checks them with
-  `poc-zk verify` from public data only and counts the elements per proof system (`by_system`).
+- **Files:** `prove` writes one proof per bundle, `proofs/zk_<t>/<i>.bin` (i the bundle's first
+  batch), and puts `{"system": "zk", "batch": i}` in place of a covered element's placeholder
+  proof; `verify` checks them with `poc-zk verify` from public data only and counts the elements
+  per proof system (`by_system`).
 - **A known hang:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
   (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
   rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
-  each batch in a child process and starts it again after 120 s (`--timeout`), up to 3 times.
+  each bundle in a child process and starts it again after 300 s per 4,096 BLAKE3 compressions
+  (`--timeout`), up to 3 times.
 
 ```
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
@@ -274,9 +277,9 @@ cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit s
 POC_VECTORS=PACKAGE python -m pytest -s tests/test_zk_mlp.py    # on the test-vector package (POC_ZK_FULL=1: every batch)
 ```
 
-Measured on the test vectors' honest run: all 1,506 covered elements of tokens 385 and 434 in 348
-batches, proven from the package's witnesses and verified, one batch at a time on 4 cores (AMD
-Ryzen AI MAX+ 395, 11 GB):
+Measured on the test vectors' honest run, one proof per batch (before bundles): all 1,506 covered
+elements of tokens 385 and 434 in 348 batches, proven from the package's witnesses and verified,
+one batch at a time on 4 cores (AMD Ryzen AI MAX+ 395, 11 GB):
 
 | | Batches | Elements | Prove / batch (median, range) | Verify / batch | Proof |
 |---|---|---|---|---|---|
@@ -295,6 +298,170 @@ elements 6.1 s at 4.5 GB peak memory, 8 `down` 6.1 s at 4.5 GB, 64 `silu` 1.8 s 
 0.17–0.23 s. A proof is about 11 MB whatever its batch: opening the BLAKE3 rows (9,168 columns)
 at 114 FRI queries dominates it. FRI has blowup 4, 114 queries and 16 bits of grinding: 128 bits
 proven security for every operation at its cap.
+
+### Attention block
+
+The same statement, batching and proof system cover every element of the attention block:
+
+| Element | Operation | Cap per batch |
+|---|---|---|
+| `("rms", l, 1)` | RMSNorm on the layer's input (`res2` of the layer before, the embedding row for layer 0) | one row |
+| `("gemm", l, "q" \| "k" \| "o", n)` | K-walk and BF16 epilogue | 32, 32, 16 |
+| `("gemm", l, "v", n)` | the same; the output is a value of the token's rows in R1 | 32 |
+| `("qk_norm", l, "q" \| "k", h)` | RMSNorm over one head row of 128 values | one row |
+| `("rope", l, "q" \| "k", j)` | two BF16 products with the public cosine and sine, and their sum; the keys' output is a value of the token's rows in R1 | 64 |
+| `("fa2_score", l, h, n)` | K-walk of 8 block FMAs, FP32 result | 64 keys of one head |
+| `("fa2_state", l, h, tile)` | the running maximum over the tile's scores and the tile before; the rescale factor MUFU.EX2((prev − max) · c) | 32 tiles of one head |
+| `("fa2_soft", l, h, n)` | the probability MUFU.EX2(fma(score, c, −max · c)), its BF16 rounding, and the lane's running sum (an add, or fused with the rescale) | 48 keys of one head |
+| `("fa2_value", l, h, block)` | per output value: the rescale of the accumulator and one block FMA over the block's 16 probabilities and value-row entries | 8 blocks of one head |
+| `("fa2_norm", l, h)` | the softmax sum (three FP32 adds), MUFU.RCP, and 128 products rounded to BF16 | 16 heads |
+| `("res", l, 1, j)` | residual add | 64 |
+
+- **R1 and R0 inside the proof:** `v`, the keys' `rope`, `fa2_score` and `fa2_value` open the round-one commitment, and the earlier
+  request's for cached positions: chunks of the one message with their paths to the public root, in
+  the same opening circuit. Their statement also names the roots and key commitments of R1 and R0,
+  the token's position, the request's tokens and the context length, which fix where the rows are.
+  In the protocol variant without key and value rows in round one (`r1_kv: false`) the four keep
+  the placeholder.
+- **FP32 values:** a score reaches the opening circuit as the two 16-bit halves of its pattern.
+- **RoPE's constants:** the statement carries the public cosine and sine of the token's position;
+  the sign of the rotated value is moved into the sine, which is exact for every value but NaN.
+- **Rejected,** besides the MLP's list: QK-norm over fewer than 16 head rows (tokens × heads), and
+  a NaN in a head row that RoPE reads.
+- **MUFU.EX2 and MUFU.RCP** are a small ROM with one quadratic interpolation each (`zk/src/ex2.rs`,
+  `zk/src/rcp.rs`), as MUFU.RSQ is. `research/ex2_datapath.py` and `research/rcp_datapath.py` check
+  the closed forms against the measured tables on every input (0 of 4,278,190,082 non-NaN inputs
+  differ for EX2, 0 of 2,113,929,217 positive normal inputs with a normal result for RCP).
+- **The fused multiply-add** (`zk/src/fma.rs`) rounds once, as the H100's instruction does: its
+  function and `fma32` of `poc/bf16.py` equal the hardware's results on operand triples that tell
+  one rounding from two (`tests/fma32_h100_vectors.json`; a product and sum through float64,
+  rounded to float32 afterwards, differs on a quarter of them). Its operands and results must be
+  ±0 or normal numbers.
+- **The running maximum** compares FP32 values as integers; a candidate that is infinite or NaN is
+  rejected. If a tile's maximum is a zero and zeros of both signs attain it, the first is kept.
+- **The output accumulation** rejects an accumulator that is subnormal or NaN after its rescale
+  (the block FMA takes ±0, normal numbers and ±inf), and **the final division** a softmax sum
+  that is not a positive normal number (for a zero sum the PoC divides by 1).
+- **Still on the placeholder,** outside the attention block: the last layer's `res2`,
+  `final_norm`, `lm_head`, `embed` and the layer-0 checks.
+
+Measured on the test vectors' honest run, the first batch of each operation per token, one proof per
+batch, one at a time on 12 cores (Intel Xeon Platinum 8480CL):
+
+| | Elements | Prove / batch | Verify / batch | Proof |
+|---|---|---|---|---|
+| `rms1` | 2 | 2.7 s | 0.25 s | 11.0 MB |
+| `q` | 7 | 3.0 s | 0.25 s | 11.2 MB |
+| `k` | 3 | 2.2 s | 0.25 s | 11.2 MB |
+| `v` | 3 | 2.3 s | 0.25 s | 11.2 MB |
+| `o` | 13 | 4.0 s | 0.25 s | 11.2 MB |
+| `qnorm`, `knorm` | 2 each | 2.0–2.1 s | 0.25 s | 11.0 MB |
+| `res1` | 2 | 2.0 s | 0.25 s | 10.6 MB |
+| `score` | 2 | 2.1 s | 0.25 s | 11.2 MB |
+
+End to end through `prove` and `verify`, with every element of the MLP and of the attention block
+proven in zero knowledge (three proofs at a time, four threads each, on the 12 cores above, with
+other work on the node; the bundles are described below):
+
+| Run | Elements: proven, placeholder | Batches | Proofs | Proof bytes | Prove | Verify | Verdict |
+|---|---|---|---|---|---|---|---|
+| honest (`runs/b3_smoke500`), one proof per batch | 2,370, 200 | 918 | 918 | 9.5 GB | 61 min | 4.1 min | accepted |
+| honest, bundles | 2,370, 200 | 918 | 138 | 2.0 GB | 34 min | 54 s | accepted |
+| bit-flip (`runs/b3_smoke500_cheat`), bundles | 1,771, 190 | 463 | 124 | 1.6 GB | 26 min | 29 s | rejected: the flipped element |
+| hidden prefix (`runs/kv_prefix_shared`), bundles | 3,511, 185 | 1,780 | 217 | 3.5 GB | 46 min | 51 s | rejected: token 20's embedding lookup |
+
+The bit-flip run fails on exactly the flipped element ("value 1234 of L5/gate is committed as
+0xbf65, the operation gives 0xbf6d"), which gets no proof; the other elements of its batch are
+proven without it. The hidden-prefix run fails on the one element that is false in it, which the
+placeholder still checks. A proof of a bundle takes 35 s (median; at most 56 s) and at most 5.2 GB.
+The prover's hang (above) hit 4 of the 479 bundle proofs and 15 of the 918 single ones; each was
+proven on a later attempt.
+
+### Bundles: batches that share a proof
+
+A proof is about 11 MB whatever it proves, because opening the BLAKE3 rows dominates it, and every
+proof pads its opening circuit to a power of two. So the batches of a token share proofs
+(`zk/src/bundle.rs`): a *bundle* is a list of batches, of any operations and layers, proven by one
+circuit per batch and one opening circuit for all of them.
+
+- **Statement:** every batch's statement holds. The operation circuits are the ones above,
+  unchanged. Each gets its own range of names on the two buses where a circuit chooses names
+  (the values it reads and writes, and RMSNorm's wires), and its openings receive under the same
+  names, so each bus equation splits into the batches' own, as in separate proofs. Without this
+  a prover could feed one operation with another's values; `zk/tests/bundle.rs` has such
+  witnesses, which are rejected.
+- **Who forms them:** `poc-zk`, from the challenge alone: the batches in the order of their
+  layers, each with the BLAKE3 compressions of its openings on all its challenged elements,
+  filled into bundles of up to 4,096 compressions and 32 batches (`zk_bundle` in the run config
+  changes the caps; `{"rows": 0, "parts": 1}` is one proof per batch). An element the prover
+  cannot prove only leaves its bundle, so the verifier forms the same bundles; a proof is
+  rejected for any other list of batches, elements or order.
+- **Not shared yet:** a tensor that two batches of a bundle read is opened twice. Sharing the
+  openings would save 8 to 12% of the compressions on the honest run (`poc-zk plan` counts
+  both); it needs one bus name per tensor value, whichever operation reads it.
+
+Measured on three layers of one token of the honest run (111 elements in 38 batches, 23,500
+compressions), one proof at a time on four threads, with other work on the node:
+
+| Caps (compressions, batches) | Proofs | Proof bytes | Largest proof | Prove | Verify | Peak memory |
+|---|---|---|---|---|---|---|
+| one proof per batch | 38 | 421 MB | 11.4 MB | 494 s | 39.9 s | 4.5 GB |
+| 4,096, 32 (the default) | 7 | 101 MB | 18.1 MB | 327 s | 4.6 s | 5.0 GB |
+| 16,384, 64 | 2 | 49 MB | 30.9 MB | 589 s | 4.9 s | 14.4 GB |
+
+Every further batch in a proof adds about 0.7 MB (its circuit's columns at the 114 queries).
+Larger bundles save bytes but not time: a proof of 16,314 compressions took 469 s. On the whole
+honest run (2,370 covered elements, 918 batches, 473,864 compressions) one proof per batch pads
+the opening circuits to 744,448 rows; the default caps give 138 proofs and 550,912 rows.
+128 bits proven security hold for bundles of up to 128 batches and 65,536 rows
+(`security` in `zk/tests/bundle.rs`).
+
+
+
+### How the attention circuits' constraints are tested
+
+Three kinds of tests, each for another question:
+
+- **Is the function right?** The witness generators reproduce `poc/slices.py` on every element of
+  the test-vector package (`tests/test_zk_mlp.py`). MUFU.EX2 and MUFU.RCP: the closed forms
+  against the measured tables on every input in scope (`research/`), and the circuits' tables
+  against the closed forms over all 2^23 fractions (`zk/tests/mufu.rs`). The fused multiply-add:
+  4.3 million triples against `f32::mul_add` (`zk/tests/fma.rs`).
+- **Is every constraint needed, and does a test notice when it is gone?** For each constraint
+  there is a witness that a cheating prover could give: one false value, every other column
+  fitted to it. The test checks that it breaks this constraint and nothing else, so without the
+  constraint it would pass (`zk/src/faults.rs`; the `tests` module of `state.rs`, `soft.rs`,
+  `value.rs`, `norm.rs`, `rope.rs` and `fma.rs`; `zk/tests/mufu.rs` for EX2 and RCP). Some of
+  these are real attacks: a sign "bit" of 1/2 hides a score from the running maximum, a flag of
+  1/2 makes any sum cancel to zero, an exponent of -5 with the sign bit passes 2^124 off as tiny.
+  Mutation testing confirms it: with each constraint removed in turn, a test fails.
+
+  | Circuit | Constraints removed in turn | A test fails | Implied by the others |
+  |---|---|---|---|
+  | `state.rs` | 20 | 20 | |
+  | `soft.rs` | 10 | 10 | |
+  | `norm.rs` | 9 | 9 | |
+  | `value.rs` | 5 | 5 | |
+  | `rope.rs` | 8 | 8 | |
+  | `ex2.rs` | 37 | 35 | 2: the middle case is a bit; the 7 bits of n |
+  | `rcp.rs` | 9 | 8 | 1: the 8 bits of the exponent |
+  | `fma.rs` | 50 | 45 | 5: the three modes are bits; a cap only in its mode (two) |
+  | name separation of bundles | 5 | 5 | |
+
+  A constraint in the last column follows from the others, so no witness breaks it alone; each
+  has its argument in the circuit's test, and for the multiply-add's alignment a solver checks
+  it (`research/fma_alignment_check.py`: over every exponent distance the constraints fix the
+  mode, the caps and the shift, and 11 of the 17 are needed for that).
+- **Do the pieces fit?** Tampered openings, statements the proof is not for, and the package's
+  cheat and tamper sets through the real prover and verifier (`zk/tests/poc.rs`,
+  `zk/tests/bundle.rs`, `tests/test_zk_mlp.py`).
+
+What this does not show: that the constraints are sufficient. The tests above show that each is
+needed and that the honest witness satisfies them; that nothing is missing rests on the
+reference comparisons, on the solver for the one subsystem it covers, and on review. The
+circuits taken over from the MLP (K-walk, RMSNorm, the pointwise operations, the openings) have
+their own tests; they were not mutation-tested here.
+
 
 ## Results (H100, measured)
 
