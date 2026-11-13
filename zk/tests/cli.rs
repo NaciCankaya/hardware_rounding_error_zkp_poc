@@ -61,7 +61,7 @@ fn prove_and_verify_jobs() {
     for (name, op, st) in [("silu", "silu", &silu), ("res", "res", &res), ("rms", "rms", &rms)] {
         let mut data = data(st);
         if name == "res" {
-            data.r2[1][4] = 0x0080; // exponent -126: out of scope
+            (data.r2[0][4], data.r2[1][4]) = (0x7FC1, 0xFFC2); // two NaNs: out of scope
         }
         let c = commit(st, &data);
         let st = with_roots(st, &c);

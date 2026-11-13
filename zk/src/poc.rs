@@ -630,7 +630,7 @@ struct SiluCols<T> {
 struct ProductCols<T> {
     s: T,
     u: T,
-    /// fp32_mul(s << 16, u << 16), exact.
+    /// fp32_mul(s << 16, u << 16): exact, unless it underflows or overflows.
     mul: MulCols<T>,
     cast: EpilogueCols<T>,
 }

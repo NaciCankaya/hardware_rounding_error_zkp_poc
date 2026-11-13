@@ -233,11 +233,19 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
   exponent's floor of -200, and block results that underflow to +0 or overflow to ±inf
   (`fixed_to_fp32_trunc`); edge-case vectors from the emulator check it
   (`zk/tests/full_range_vectors.json`, written by `zk/tests/gen_full_range_vectors.py`). The
-  residual add and RMSNorm take BF16 inputs that are ±0 or have exponents in [-40, 40], the
-  product ±0 or normal inputs, all with normal FP32 intermediates, and RMSNorm at least 16
-  tokens; SiLU takes every input. `prove` reports an element outside (or one whose relation does
-  not hold) and gives it no proof, so it fails verification; the rest of its batch is proven. Of
-  the 1,506 covered elements of the test vectors' honest run, none is outside.
+  product and the residual add take every BF16 input, as numpy computes them on x86-64:
+  subnormals, FP32 results that underflow (rounded at 2^-149, or to ±0) or overflow to ±inf,
+  BF16 results that round to inf, exact cancellation to +0, signed zeros, ±inf, and NaN (an
+  invalid operation gives 0xFFC0, a NaN operand itself with its quiet bit set), except two NaN
+  operands: numpy returns the second for scalars, as `poc/slices.py` calls them, and the first
+  for arrays of length 1, so that pair is out of scope. Edge-case vectors from numpy check them
+  (`zk/tests/pointwise_vectors.json`, written by `zk/tests/gen_pointwise_vectors.py`), and so
+  does every pair of BF16 patterns against the machine's FP32 (`exhaustive_bf16` in
+  `zk/tests/pointwise.rs`, ignored by default: 7 minutes). RMSNorm takes BF16 inputs that are
+  ±0 or have exponents in [-40, 40], and at least 16 tokens; SiLU takes every input. `prove`
+  reports an element outside (or one whose relation does not hold) and gives it no proof, so it
+  fails verification; the rest of its batch is proven. Of the 1,506 covered elements of the
+  test vectors' honest run, none is outside.
 - **Files:** `prove` writes one proof per batch, `proofs/zk_<t>/<i>.bin`, and puts `{"system":
   "zk", "batch": i}` in place of a covered element's placeholder proof; `verify` checks them with
   `poc-zk verify` from public data only and counts the elements per proof system (`by_system`).
@@ -250,7 +258,8 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
                                           # build.rs runs python3 (or POC_PYTHON), standard library only
 cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
-                                          # the GEMM's edge cases (tests/full_range.rs)
+                                          # the GEMM's edge cases (tests/full_range.rs), the product's and
+                                          # the residual add's (tests/pointwise.rs)
 POC_VECTORS=PACKAGE python -m pytest -s tests/test_zk_mlp.py    # on the test-vector package (POC_ZK_FULL=1: every batch)
 ```
 

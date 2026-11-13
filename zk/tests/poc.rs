@@ -22,8 +22,8 @@ fn tree_matches_blake3() {
     }
 }
 
-/// The add gadget's result is the machine's, on every pair of exponents and signs in
-/// scope with a few significands each, and on zeros.
+/// The add gadget's result is the machine's, on every pair of exponents in [-40, 40] and
+/// signs with a few significands each, and on zeros (every pattern: `tests/pointwise.rs`).
 #[test]
 fn add_matches_fp32() {
     let air = PointAir { kind: Kind::Add, n: 1 };
@@ -253,7 +253,7 @@ fn malformed_openings() {
 fn exclusions() {
     let st = Statement { dims: QWEN3_4B, tokens: 500, layer: 3, op: Op::Res(vec![3, 4, 700]), w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) };
     let mut data = data(&st);
-    data.r2[0][4] = 0x7E00; // exponent 125: out of scope
+    (data.r2[0][4], data.r2[1][4]) = (0x7FC1, 0xFFC2); // two NaNs: out of scope
     data.r2[2][700] ^= 1; // not the sum
     let (st, o) = open(&st, &data);
     let excluded = st.exclusions(&o).unwrap();

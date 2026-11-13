@@ -8,7 +8,7 @@
 //! | `Range` | `RANGE` | x for x in 0..2^16 | 2^16 |
 //! | `Pow2` | `POW2` | (d, 2^d, 0) for d in 0..32, (d, 0, 1) for d in 32..512 | 2^9 |
 //! | `Bf16` | `BF16` | (pattern, sign, exp + 127, sig) of `extract_parts` for every BF16 pattern | 2^16 |
-//! | `Bf16InScope` | `BF16_IN_SCOPE` | (pattern, sign, exp + 127, sig) for the 20,738 in-scope BF16 patterns | 2^15 |
+//! | `Bf16InScope` | `BF16_IN_SCOPE` | (pattern, sign, exp + 127, sig) for the 20,738 in-scope BF16 patterns (RMSNorm) | 2^15 |
 //! | `Silu` | `SILU` | (pattern, silu(pattern)) for every BF16 pattern | 2^16 |
 //!
 //! `WithTables` puts the tables next to the AIRs of a statement; `table_traces` counts how
@@ -49,10 +49,10 @@ pub enum Table {
     /// d -> (2^d, 0) below 32, (0, 1) from 32 on, for alignment (`align.rs`) and the
     /// leading bit (`normalise.rs`).
     Pow2,
-    /// The emulator's `extract_parts` on every pattern, for the GEMM (`decode.rs`).
+    /// The emulator's `extract_parts` on every pattern, for the GEMM, the residual add and
+    /// the FP32 operands of the product and RMSNorm (`decode.rs`).
     Bf16,
-    /// Python `decode_bf16` on its in-scope patterns, for the residual add and RMSNorm
-    /// (`decode.rs`).
+    /// Python `decode_bf16` on its in-scope patterns, for RMSNorm's inputs (`decode.rs`).
     Bf16InScope,
     /// `silu` on every pattern (`silu.rs`).
     Silu,

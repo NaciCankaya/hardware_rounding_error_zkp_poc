@@ -42,7 +42,7 @@ use p3_lookup::{Count, InteractionBuilder, PermutationCheckBus};
 use p3_matrix::dense::RowMajorMatrix;
 
 use crate::cols::{view, view_mut};
-use crate::decode::{self, Bf16Cols, OutOfScope, fp32_pattern};
+use crate::decode::{self, Bf16Cols, OutOfScope, operand_pattern};
 use crate::epilogue::{self, EpilogueCols};
 use crate::fp32::{self, AddCols, MulCols};
 use crate::gadgets::not;
@@ -230,7 +230,7 @@ where
     let out: AB::Expr = row.add.out.into();
     builder.when(pre.chain).assert_eq(b.clone(), square);
     builder.when(pre.start).assert_zero(a.clone());
-    builder.when_transition().when(pre.link).assert_eq(fp32_pattern::<AB>(&next.add.a), out.clone());
+    builder.when_transition().when(pre.link).assert_eq(operand_pattern::<AB>(&next.add.a), out.clone());
     // ((a0 + a1) + a2) + a3, p[t] + p[t + offset]: operands from the wires
     BUS.receive(builder, [pre.wire_lhs.into(), a.clone()], Count::bounded(pre.combine.into(), 1));
     BUS.receive(builder, [pre.wire_rhs.into(), b.clone()], Count::bounded(pre.combine.into(), 1));
