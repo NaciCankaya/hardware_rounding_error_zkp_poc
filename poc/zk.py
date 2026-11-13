@@ -1,0 +1,193 @@
+"""Zero-knowledge proofs of the MLP elements (zk/, the `poc-zk` binary), in place of the placeholder.
+
+Covered: ("rms", l, 2), ("gemm", l, "gate" | "up" | "down", n), ("silu", l, j), ("mul", l, j) and
+("res", l, 2, j) except in the last layer (its output is R1's `hidden`).  Every other element keeps
+the placeholder (poc/placeholder.py).
+
+One proof covers a *batch*: covered elements of one operation in one layer of one token, in challenge
+order, at most CAPS[operation] of them (an RMSNorm row is one batch).  The verifier forms the batches
+itself from the challenge (`groups`); the prover has no say.  A proof opens every input and output
+inside the circuit, from the W and R2 roots and key commitments, and reveals nothing else.
+
+  prove_token    writes the covered elements' witnesses (their placeholder openings) as job files, runs
+                 `poc-zk prove`, and replaces each covered element's proof by {"system": "zk", "batch":
+                 i}; the proof itself is <run>/proofs/zk_<t>/<i>.bin.  An element that cannot be proven
+                 (outside the circuits' scope, such as a NaN input of RMSNorm or two NaN operands of the
+                 product or the residual add, or a relation that does not hold) gets {"system": "zk", "batch": i, "error": reason} and fails
+                 verification; the other elements of its batch are proven without it.
+  verify_token   builds the statements from public data only (the challenge, the roots) and runs
+                 `poc-zk verify`.
+
+The run config may set "zk_caps" ({operation: cap}) to change CAPS; prover and verifier read it there.
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+
+from . import config
+
+CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64}
+
+
+def operation(tok, spec):
+    """(operation, layer) of a covered element, else None."""
+    k = spec[0]
+    if k == "rms" and spec[2] == 2:
+        return "rms", spec[1]
+    if k == "gemm" and spec[2] in ("gate", "up", "down"):
+        return spec[2], spec[1]
+    if k in ("silu", "mul"):
+        return k, spec[1]
+    if k == "res" and spec[2] == 2 and spec[1] < tok.d.layers - 1:
+        return "res", spec[1]
+    return None
+
+
+def groups(tok, specs, caps=None):
+    """The batches of the covered elements among `specs`: [(operation, layer, [spec, ...])], each in
+    challenge order and at most caps[operation] long, in the order of their first elements."""
+    caps = {**CAPS, **(caps or {})}
+    out, last = [], {}
+    for s in map(tuple, specs):
+        key = operation(tok, s)
+        if key is None:
+            continue
+        if key not in last or len(out[last[key]][2]) >= caps[key[0]]:
+            last[key] = len(out)
+            out.append((key[0], key[1], []))
+        out[last[key]][2].append(s)
+    return out
+
+
+def _index(spec):
+    """The element's index within its operation (none for RMSNorm)."""
+    return None if spec[0] == "rms" else spec[-1]
+
+
+def _dims(tok):
+    d = tok.d
+    return {"layers": d.layers, "hidden": d.hidden, "ffn": d.ffn, "heads": d.heads, "kv_heads": d.kv_heads,
+            "kv_rows": not tok.r1_kv}
+
+
+def _batch(tok, op, layer, specs, roots, proof):
+    """The public statement of a batch: its elements, the roots, and the PoC's layout of every tensor it reads
+    (poc-zk checks it against its own)."""
+    index = {"R2": {}, "W": {}}
+    for s in specs:
+        for tree, group, *_ in tok.inputs(s) + [tok.output(s)]:
+            index[tree][group] = tok.layouts[tree].index[group]
+    return {"layer": layer, "op": op, "elements": [e for e in map(_index, specs) if e is not None],
+            "roots": {k: roots[k] for k in ("W", "Wkey", "R2", "R2key")},
+            "layout": {"r2_groups": len(tok.layouts["R2"].names), "w_groups": len(tok.layouts["W"].names), "index": index},
+            "proof": proof}
+
+
+def _chunk(c):
+    index, data, path = c
+    return {"index": int(index), "bytes": data.hex(), "path": [None if p is None else p.astype("<u4").tobytes().hex() for p in path]}
+
+
+def _opening(o):
+    """A placeholder opening (b3commit.open_hier) as JSON."""
+    return {"tree": o["tree"], "group": o["group"], "start": int(o["start"]), "count": int(o["count"]), "key": o["key"].hex(),
+            "chunks": [_chunk(c) for c in o["chunks"]], "rows": None if o.get("rows") is None else [r.hex() for r in o["rows"]],
+            "top": _chunk(o["top"]) if o.get("top") is not None else None}
+
+
+def _run(cmd, tok, batches, where):
+    """`poc-zk cmd` on the batches of one token, its job file in `where`; returns its results."""
+    if not os.path.exists(config.ZK):
+        raise FileNotFoundError(f"{config.ZK} not found: build it with `cargo build --release` in zk/, or set POC_ZK")
+    path = os.path.join(where, f"{cmd}.json")
+    with open(path, "w") as f:
+        json.dump({"dims": _dims(tok), "tokens": tok.M, "batches": batches}, f)
+    p = subprocess.run([config.ZK, cmd, path, "--workers", str(config.ZK_WORKERS)], stdout=subprocess.PIPE, text=True)
+    if p.returncode:
+        raise RuntimeError(f"poc-zk {cmd} exited with {p.returncode}")
+    return json.loads(p.stdout)["results"]
+
+
+def prove_token(run, cfg, tok, proofs, cmd="prove"):
+    """Proves the covered elements of one challenged token.  proofs: the token's [(statement, placeholder
+    proof)] as Prover.prove makes them.  Returns the list with every covered element's proof replaced (no
+    witness of it is left), and a summary.  cmd="check" runs every check of the prover but writes no
+    proofs."""
+    by_spec = {tuple(st["element"]): (st, p) for st, p in proofs}
+    batches = groups(tok, by_spec, cfg.get("zk_caps"))
+    where = {s: i for i, (_, _, specs) in enumerate(batches) for s in specs}
+    out_dir = os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}"))    # poc-zk reads a relative path from the job file's folder
+    t0, results = time.time(), []
+    if batches:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        os.makedirs(out_dir)
+        os.makedirs(os.path.join(run, "private"), exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix=f"zk_{tok.t}_", dir=os.path.join(run, "private"))   # the witnesses hold keys
+        try:
+            jobs = []
+            for i, (op, layer, specs) in enumerate(batches):
+                elements = []
+                for s in specs:
+                    w = by_spec[s][1]["witness"]
+                    elements.append({"element": _index(s), "openings": [_opening(o) for o in w["inputs"] + [w["output"]]]})
+                with open(os.path.join(tmp, f"{i}.json"), "w") as f:
+                    json.dump({"elements": elements}, f)
+                jobs.append({**_batch(tok, op, layer, specs, by_spec[specs[0]][0]["roots"], os.path.join(out_dir, f"{i}.bin")),
+                             "witness": f"{i}.json"})
+            results = _run(cmd, tok, jobs, tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    out, failed = [], []
+    for st, p in proofs:
+        s = tuple(st["element"])
+        if s not in where:
+            out.append((st, p))
+            continue
+        i, r = where[s], results[where[s]]
+        why = next((e for e in r["excluded"] if e["element"] == _index(s)), None) or (None if r["ok"] else r["error"])
+        if why is None:
+            out.append((st, {"system": "zk", "batch": i}))
+        else:
+            failed.append({"element": list(s), "kind": why["kind"], "reason": why["reason"]})
+            out.append((st, {"system": "zk", "batch": i, "error": f"{why['kind']}: {why['reason']}"}))
+    unproven = {tuple(f["element"]) for f in failed}
+    done = [{"op": op, "layer": layer, "elements": len(specs), "proven": sum(s not in unproven for s in specs),
+             "seconds": r["seconds"], "proof_bytes": r.get("proof_bytes", 0)} for (op, layer, specs), r in zip(batches, results)]
+    return out, {"elements": len(where), "proven": len(where) - len(failed), "failed": failed, "batches": done,
+                 "seconds": time.time() - t0}
+
+
+def verify_token(run, cfg, tok, specs, roots, proofs):
+    """Checks the proofs of the covered elements among `specs` (the challenge of one token) against
+    statements built from public data: the challenge and `roots` (the verifier's).  proofs: the token's
+    [(statement, proof)].  Returns {spec: (ok, reason)} for every covered element."""
+    given = {tuple(st["element"]): p for st, p in proofs}
+    out, jobs, members = {}, [], []
+    for i, (op, layer, batch) in enumerate(groups(tok, specs, cfg.get("zk_caps"))):
+        proven = []
+        for s in batch:
+            p = given.get(s) or {}
+            if p.get("system") != "zk":
+                out[s] = (False, "covered by the zero-knowledge proof, but its proof is not one")
+            elif p.get("batch") != i:
+                out[s] = (False, f"its proof names batch {p.get('batch')}, the challenge puts it in batch {i}")
+            elif "error" in p:
+                out[s] = (False, f"not proven: {p['error']}")
+            else:
+                proven.append(s)
+        if proven:
+            jobs.append(_batch(tok, op, layer, proven, roots, os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}", f"{i}.bin"))))
+            members.append(proven)
+    if jobs:
+        tmp = tempfile.mkdtemp(prefix="zk_verify_")
+        try:
+            results = _run("verify", tok, jobs, tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        for r, batch in zip(results, members):
+            for s in batch:
+                out[s] = (True, "") if r["ok"] else (False, f"zero-knowledge proof rejected: {r['error']['kind']}: {r['error']['reason']}")
+    return out

@@ -211,6 +211,91 @@ falsified positions; a short hidden prompt is a small fraction. Not demonstrated
 The placeholder hands over the witness in plaintext and the verifier recomputes the relation with
 the emulator. Nothing else depends on how these two functions work.
 
+## Zero-knowledge proofs of the MLP elements
+
+The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, called from
+`poc/zk.py`): `("rms", l, 2)`, `("gemm", l, "gate" | "up" | "down", n)`, `("silu", l, j)`,
+`("mul", l, j)` and `("res", l, 2, j)`, except the last layer's `res2`, whose output is R1's
+`hidden`. Every other element kind still uses the placeholder.
+
+- **What a proof shows:** with the same statement and witness as the placeholder's, the openings
+  hash to the W and R2 roots under keys that hash to the key commitments (keyed BLAKE3 inside the
+  circuit), and the committed outputs are the relation on the committed inputs, bit for bit as on
+  the H100: the K-walk of block FMAs and the BF16 epilogue, RMSNorm with PyTorch's reduction tree
+  and MUFU.RSQ, SiLU (its table computed from the formula at build time and checked against the
+  H100's, `data/h100_tables.sha256`), the product and the residual add. Keys, values and paths stay
+  private.
+- **Batches:** one proof covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
+  `res`, or one RMSNorm row, of one layer and token, in challenge order (`zk_caps` in the run
+  config changes the caps). The verifier forms the batches itself from the challenge.
+- **Scope:** every operation takes every BF16 input as its reference computes it: the GEMMs as
+  the emulator does (subnormals, ±inf, whose products count as zero, and NaN as its
+  `extract_parts` decodes them, the maximum exponent's floor of -200, block results that
+  underflow to +0 or overflow to ±inf: `fixed_to_fp32_trunc`); the product, the residual add
+  and RMSNorm's FP32 steps as numpy does on x86-64 (subnormals, results that underflow, rounded
+  at 2^-149 or to ±0, or overflow to ±inf, BF16 results that round to inf, exact cancellation
+  to +0, signed zeros, ±inf, and NaN: an invalid operation gives 0xFFC0, a NaN operand itself
+  with its quiet bit set); RMSNorm's sum and MUFU.RSQ over every exponent, a sum that
+  overflows to +inf included (MUFU.RSQ(+inf) is +0 in the emulator); SiLU by its table.
+  Rejected, and nothing else:
+  1. two NaN operands of the product or the residual add: numpy returns the second for
+     scalars, as `poc/slices.py` calls them, and the first for arrays of length 1;
+  2. a NaN in RMSNorm's input or weight (it would reach the sum and MUFU.RSQ, or meet the NaN
+     that an infinite input makes in the last multiply);
+  3. RMSNorm over fewer than 16 tokens (PyTorch then reduces with another tree);
+  4. shapes the model does not have: a hidden size that is not a multiple of 128, a GEMM's K
+     that is not a multiple of 64.
+
+  Edge-case vectors check it: from the emulator for the GEMMs
+  (`zk/tests/full_range_vectors.json`, written by `zk/tests/gen_full_range_vectors.py`); from
+  numpy for the product and the residual add (`zk/tests/pointwise_vectors.json`,
+  `gen_pointwise_vectors.py`), and every pair of BF16 patterns against the machine's FP32
+  (`exhaustive_bf16` in `zk/tests/pointwise.rs`, ignored by default: 7 minutes); from
+  `poc/slices.py`'s `rmsnorm` with the emulator's tree and MUFU.RSQ for RMSNorm
+  (`zk/tests/rmsnorm_vectors.json`, `gen_rmsnorm_vectors.py`), and every mantissa of MUFU.RSQ
+  against the H100's tables (`exhaustive_rsq` in `zk/tests/rmsnorm.rs`, ignored by default,
+  needs `POC_TABLES`). `prove` reports an element outside (or one whose relation does not
+  hold) and gives it no proof, so it fails verification; the rest of its batch is proven. Of
+  the 1,506 covered elements of the test vectors' honest run, none is outside.
+- **Files:** `prove` writes one proof per batch, `proofs/zk_<t>/<i>.bin`, and puts `{"system":
+  "zk", "batch": i}` in place of a covered element's placeholder proof; `verify` checks them with
+  `poc-zk verify` from public data only and counts the elements per proof system (`by_system`).
+- **A known hang:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
+  (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
+  rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
+  each batch in a child process and starts it again after 120 s (`--timeout`), up to 3 times.
+
+```
+cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
+                                          # build.rs runs python3 (or POC_PYTHON), standard library only
+cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
+                                          # the GEMM's edge cases (tests/full_range.rs), the product's and
+                                          # the residual add's (tests/pointwise.rs), RMSNorm's (tests/rmsnorm.rs)
+POC_VECTORS=PACKAGE python -m pytest -s tests/test_zk_mlp.py    # on the test-vector package (POC_ZK_FULL=1: every batch)
+```
+
+Measured on the test vectors' honest run: all 1,506 covered elements of tokens 385 and 434 in 348
+batches, proven from the package's witnesses and verified, one batch at a time on 4 cores (AMD
+Ryzen AI MAX+ 395, 11 GB):
+
+| | Batches | Elements | Prove / batch (median, range) | Verify / batch | Proof |
+|---|---|---|---|---|---|
+| `rms` | 20 | 20 | 2.5 s (2.4–2.6) | 0.19 s | 11.0 MB |
+| `gate` | 72 | 476 | 2.8 s (1.9–4.4) | 0.19 s | 11.2 MB |
+| `up` | 72 | 449 | 2.8 s (2.1–3.7) | 0.19 s | 11.2 MB |
+| `down` | 85 | 432 | 5.5 s (2.6–6.4) | 0.19 s | 11.2 MB |
+| `silu` | 38 | 50 | 1.2 s (1.2–1.3) | 0.19 s | 10.3 MB |
+| `mul` | 35 | 50 | 1.9 s (1.9–2.0) | 0.19 s | 10.6 MB |
+| `res` | 26 | 29 | 1.9 s (1.9–2.0) | 0.19 s | 10.6 MB |
+
+Proving all of them took 18 minutes, at 4.5 GB peak memory. At the caps (synthetic data, one run each
+of `cargo test --release --test poc bench -- --ignored` with `POC_OP` and `POC_N`): 32 `gate`
+elements 6.1 s at 4.5 GB peak memory, 8 `down` 6.1 s at 4.5 GB, 64 `silu` 1.8 s at 1.5 GB, 64
+`mul` 2.4 s at 1.9 GB, 64 `res` 2.1 s at 1.6 GB, an RMSNorm row 2.5 s at 1.8 GB; each verifies in
+0.17–0.23 s. A proof is about 11 MB whatever its batch: opening the BLAKE3 rows (9,168 columns)
+at 114 FRI queries dominates it. FRI has blowup 4, 114 queries and 16 bits of grinding: 128 bits
+proven security for every operation at its cap.
+
 ## Results (H100, measured)
 
 Runs `runs/b3_smoke500`, `runs/b3_smoke500_cheat` and `runs/b3_smoke8000`. Serving-path times are
