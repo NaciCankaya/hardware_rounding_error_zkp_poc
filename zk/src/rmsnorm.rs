@@ -1,8 +1,30 @@
-//! RMSNorm of one row: `rms_norm(x, w)` of the reference.
+//! RMSNorm of one row: `rmsnorm` of `poc/slices.py`.
 //!
 //! Python: sumsq = the sum of the squares x_j^2 in the order of PyTorch's reduce_kernel
 //! (`sum_of_squares`); var = sumsq · fp32(1/H); v = var + eps; r = MUFU.RSQ(v); and
 //! y_j = BF16(BF16(x_j · r) · w_j). Every add and multiply is FP32, round to nearest even.
+//!
+//! Scope: every x_j and w_j that is not NaN; NaN is rejected in both (a NaN x_j would reach
+//! the sum, whose adds `fp32::eval_add` does not take with NaN, and MUFU.RSQ, whose emulator
+//! adds its correction to a NaN's bits; with x_j = ±inf, nb_j is NaN, and a NaN w_j would
+//! give the last multiply two NaN operands, whose result numpy takes from either one by its
+//! code path). Every stage then stays within its gadget, as numpy and the emulator compute it:
+//!   * x_j^2 (`fp32::eval_mul`): +0 (also an underflow), subnormal (rounded at 2^-149),
+//!     normal, or +inf (an overflow, or x_j = ±inf); never negative or NaN, so the adds
+//!     (`fp32::eval_add`, non-negative operands but NaN) take the squares and their sums, which
+//!     are of the same classes; +inf (2^128 there) absorbs every later add.
+//!   * var = sumsq · fp32(1/H): non-negative, not NaN, and +inf iff sumsq is.
+//!   * v = var + eps: eps is a positive normal number, so v is one too, or +inf iff var is;
+//!     never 0, subnormal or NaN. `mufu::eval` takes both; MUFU.RSQ(+inf) = +0.
+//!   * r: a positive normal number, or +0. An infinite x_j makes its square, its chain,
+//!     sumsq, var and v +inf, so r = +0: x_j · r is never ±inf · r with r > 0, but the
+//!     default NaN 0xFFC00000 (inf · 0); with r = +0 every other x_j · r is ±0. Else
+//!     x_j · r is any product of `fp32::eval_mul` (subnormal, underflow to ±0, ...).
+//!   * nb_j = BF16(x_j · r): x_j · r is at most the pattern 0xFFC00000 (its only NaN is the
+//!     default one), so the epilogue's `& 0xFFFF` is a no-op; nb_j is NaN only as 0xFFC0.
+//!   * nb_j · w_j: never two NaN operands (w_j is not NaN); a NaN nb_j propagates as
+//!     0xFFC00000, ±0 · ±inf is the default NaN, and the rest is `fp32::eval_mul`'s, again
+//!     at most 0xFFC00000 for the last epilogue.
 //!
 //! The AIR (`HiddenRmsNormAir`) proves one row of H BF16 values, H a positive multiple
 //! of 128, with x, w and y private: a chain row sends x_j, w_j and y_j on the commitment
@@ -32,6 +54,11 @@
 //! tail row's MUFU.RSQ. The ROM is a table in preprocessed columns of the first 128 rows,
 //! with a count column (`mufu::eval_rom`). Every row has a MUFU.RSQ instance; outside the
 //! tail row it is unread and does not look up the ROM.
+//!
+//! x_j and w_j are entries of the `Bf16` table (every pattern) and not NaN: the square's
+//! first operand and the weight's second are not (their `nan_a` and `nan_b`, which
+//! `fp32::eval_mul` pins to the class of the pattern, are 0). x_j widened is
+//! x_j · 2^16 < 2^32 and equals the operand's pattern, so its low half is 0.
 //!
 //! The degree stays 3: the preprocessed flags select between operands by gated equalities,
 //! never by gating a gadget's own constraints.
@@ -109,17 +136,17 @@ pub struct RmsNormCols<T> {
     pub add: AddCols<T>,
     /// r = MUFU.RSQ(v), on every row. **Reference value** (Python `r`).
     pub r: T,
-    /// x_j, decoded (in scope).
+    /// x_j, an entry of `Bf16`, not NaN.
     pub x: Bf16Cols<T>,
-    /// w_j, decoded (in scope).
+    /// w_j, an entry of `Bf16`, not NaN.
     pub w: Bf16Cols<T>,
-    /// x_j^2 = fp32_mul(x_j << 16, x_j << 16), exact.
+    /// x_j^2 = fp32_mul(x_j << 16, x_j << 16).
     pub square: MulCols<T>,
     /// n_j = fp32_mul(x_j << 16, r), or var = fp32_mul(sumsq, fp32(1/H)) on the tail row.
     pub scale: MulCols<T>,
     /// nb_j = BF16(n_j).
     pub cast: EpilogueCols<T>,
-    /// nb_j · w_j, exact in FP32.
+    /// nb_j · w_j, exact in FP32 unless it underflows or overflows.
     pub weight: MulCols<T>,
     /// y_j = BF16(nb_j · w_j).
     pub cast_out: EpilogueCols<T>,
@@ -216,14 +243,15 @@ where
     let next: &RmsNormCols<AB::Var> = view(main.next_slice());
     let widen = |bf16: AB::Expr| bf16 * AB::Expr::from_u32(1 << 16);
 
-    // x_j and w_j (decode_bf16: in scope)
-    let (x, _) = decode::eval_bf16::<AB>(builder, &row.x);
-    let (w, _) = decode::eval_bf16::<AB>(builder, &row.w);
+    // x_j and w_j, every pattern; NaN is rejected below
+    let (x, _) = decode::eval_parts::<AB>(builder, &row.x);
+    let (w, _) = decode::eval_parts::<AB>(builder, &row.w);
 
-    // square(x_j) = fp32_mul(x_j << 16, x_j << 16)
+    // square(x_j) = fp32_mul(x_j << 16, x_j << 16), x_j not NaN
     let (sa, sb, square) = fp32::eval_mul::<AB>(builder, &row.square);
     builder.assert_eq(sa, widen(x.clone()));
     builder.assert_eq(sb, widen(x.clone()));
+    builder.assert_zero(row.square.nan_a);
 
     // acc = fp32_add(acc, square): from +0 at the start of a chain, else from the row before
     let (a, b) = fp32::eval_add::<AB>(builder, &row.add);
@@ -242,22 +270,23 @@ where
     builder.when(not::<AB>(pre.tail)).assert_eq(mb.clone(), row.r);
     BUS.receive(builder, [pre.wire_lhs.into(), ma], Count::bounded(pre.tail.into(), 1));
     builder.when(pre.tail).assert_eq(mb, AB::Expr::from_u32(mean_factor(h)));
-    // v = fp32_add(var, eps)
+    // v = fp32_add(var, eps): a positive normal number or +inf
     builder.when(pre.tail).assert_eq(a, scaled.clone());
     builder.when(pre.tail).assert_eq(b, AB::Expr::from_u32(EPS));
 
-    // r = mufu_rsq(v), the same on every row
+    // r = mufu_rsq(v), the same on every row: +0 for v = +inf
     let (v, rsq) = mufu::eval::<AB>(builder, &row.rsq, pre.tail.into());
     builder.when(pre.tail).assert_eq(v, out);
     builder.when(pre.tail).assert_eq(row.r, rsq);
     builder.when_transition().assert_eq(next.r, row.r);
     mufu::eval_rom::<AB>(builder, pre.rom, pre.rom_entry, row.rom_count);
 
-    // nb_j = BF16(n_j); y_j = BF16(nb_j * w_j)
+    // nb_j = BF16(n_j); y_j = BF16(nb_j * w_j), w_j not NaN
     let nb = epilogue::eval::<AB>(builder, &row.cast, scaled);
     let (wa, wb, weighted) = fp32::eval_mul::<AB>(builder, &row.weight);
     builder.assert_eq(wa, widen(nb));
     builder.assert_eq(wb, widen(w.clone()));
+    builder.assert_zero(row.weight.nan_b);
     let y = epilogue::eval::<AB>(builder, &row.cast_out, weighted);
     [x, w, y]
 }
@@ -349,10 +378,17 @@ pub struct RmsNormWitness<F> {
     pub y: Vec<u16>,
 }
 
-/// The witness for x and w.
+fn is_nan(bits: u16) -> bool {
+    bits & 0x7F80 == 0x7F80 && bits & 0x7F != 0
+}
+
+/// The witness for x and w; NaN in either is out of scope.
 pub fn trace<F: Field>(x: &[u16], w: &[u16]) -> Result<RmsNormWitness<F>, OutOfScope> {
     check_shape(x.len(), w.len())?;
     let h = x.len();
+    if let Some(j) = (0..h).find(|&j| is_nan(x[j]) || is_nan(w[j])) {
+        return Err(OutOfScope(format!("NaN input of RMSNorm: x[{j}] = {:#06x}, w[{j}] = {:#06x}", x[j], w[j])));
+    }
     let roles = roles(h);
     let mut values = vec![F::ZERO; height(h) * NUM_COLS];
     let mut rows: Vec<&mut RmsNormCols<F>> = values.chunks_mut(NUM_COLS).map(view_mut).collect();
@@ -385,8 +421,8 @@ pub fn trace<F: Field>(x: &[u16], w: &[u16]) -> Result<RmsNormWitness<F>, OutOfS
         let role = roles.get(t).copied().unwrap_or_default();
         let (xj, wj) = role.element.map_or((0, 0), |j| (x[j], w[j]));
         row.r = F::from_u32(r);
-        decode::fill_bf16(&mut row.x, xj)?;
-        decode::fill_bf16(&mut row.w, wj)?;
+        decode::fill_parts(&mut row.x, xj);
+        decode::fill_parts(&mut row.w, wj);
         if role.element.is_none() {
             fp32::fill_mul(&mut row.square, 0, 0)?;
             if !role.combine && !role.tail {

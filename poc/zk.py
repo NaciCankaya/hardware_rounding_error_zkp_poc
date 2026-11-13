@@ -12,8 +12,8 @@ inside the circuit, from the W and R2 roots and key commitments, and reveals not
   prove_token    writes the covered elements' witnesses (their placeholder openings) as job files, runs
                  `poc-zk prove`, and replaces each covered element's proof by {"system": "zk", "batch":
                  i}; the proof itself is <run>/proofs/zk_<t>/<i>.bin.  An element that cannot be proven
-                 (outside the circuits' scope, such as a BF16 exponent outside [-40, 40], or a relation
-                 that does not hold) gets {"system": "zk", "batch": i, "error": reason} and fails
+                 (outside the circuits' scope, such as a NaN input of RMSNorm or two NaN operands of the
+                 product or the residual add, or a relation that does not hold) gets {"system": "zk", "batch": i, "error": reason} and fails
                  verification; the other elements of its batch are proven without it.
   verify_token   builds the statements from public data only (the challenge, the roots) and runs
                  `poc-zk verify`.

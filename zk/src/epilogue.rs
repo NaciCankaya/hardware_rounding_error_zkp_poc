@@ -15,8 +15,9 @@
 //! ±inf (0x7F80 / 0xFF80). The largest normal numbers round up to it, as in Python:
 //! 0x7F7FFFFF has lsb = 1 and lo = 0xFFFF, so the carry makes hi + carry = 0x7F80. The
 //! other operations (`bf16_add.rs`, `rmsnorm.rs`, the product) convert zeros, subnormal and
-//! normal numbers and ±inf, and the product NaN: the default 0xFFC00000 or a widened BF16
-//! NaN with its quiet bit set, both with lo = 0, so there is no carry either. (Only
+//! normal numbers and ±inf, and the product and RMSNorm NaN: the default 0xFFC00000 or (the
+//! product) a widened BF16 NaN with its quiet bit set, both with lo = 0, so there is no carry
+//! either. (Only
 //! patterns from 0xFFFF8000 on, NaNs with every fraction bit of the high half set and
 //! lo >= 0x8000, would carry past 0xFFFF; none is converted.)
 

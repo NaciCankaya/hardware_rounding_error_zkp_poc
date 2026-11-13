@@ -8,7 +8,6 @@
 //! | `Range` | `RANGE` | x for x in 0..2^16 | 2^16 |
 //! | `Pow2` | `POW2` | (d, 2^d, 0) for d in 0..32, (d, 0, 1) for d in 32..512 | 2^9 |
 //! | `Bf16` | `BF16` | (pattern, sign, exp + 127, sig) of `extract_parts` for every BF16 pattern | 2^16 |
-//! | `Bf16InScope` | `BF16_IN_SCOPE` | (pattern, sign, exp + 127, sig) for the 20,738 in-scope BF16 patterns (RMSNorm) | 2^15 |
 //! | `Silu` | `SILU` | (pattern, silu(pattern)) for every BF16 pattern | 2^16 |
 //!
 //! `WithTables` puts the tables next to the AIRs of a statement; `table_traces` counts how
@@ -24,14 +23,13 @@ use p3_matrix::stack::VerticalPair;
 use p3_maybe_rayon::prelude::*;
 use std::sync::OnceLock;
 
-use crate::decode::{bf16_entry, parts_entry};
+use crate::decode::parts_entry;
 use crate::range::LIMB_BITS;
 use crate::silu::silu;
 
 pub const RANGE: LookupBus<'static> = LookupBus::new("range 0..2^16");
 pub const POW2: LookupBus<'static> = LookupBus::new("2^d for d in 0..512");
 pub const BF16: LookupBus<'static> = LookupBus::new("extract_parts");
-pub const BF16_IN_SCOPE: LookupBus<'static> = LookupBus::new("decode_bf16");
 pub const SILU: LookupBus<'static> = LookupBus::new("silu");
 
 /// The distances d of the `Pow2` table: 0..2^9 (`max_exponent.rs`: d <= 508).
@@ -49,17 +47,15 @@ pub enum Table {
     /// d -> (2^d, 0) below 32, (0, 1) from 32 on, for alignment (`align.rs`) and the
     /// leading bit (`normalise.rs`).
     Pow2,
-    /// The emulator's `extract_parts` on every pattern, for the GEMM, the residual add and
-    /// the FP32 operands of the product and RMSNorm (`decode.rs`).
+    /// The emulator's `extract_parts` on every pattern, for the GEMM, the residual add,
+    /// RMSNorm's inputs and the FP32 operands of the product and RMSNorm (`decode.rs`).
     Bf16,
-    /// Python `decode_bf16` on its in-scope patterns, for RMSNorm's inputs (`decode.rs`).
-    Bf16InScope,
     /// `silu` on every pattern (`silu.rs`).
     Silu,
 }
 
 /// Every table, in the order of a batch.
-pub const TABLES: [Table; 5] = [Table::Range, Table::Pow2, Table::Bf16, Table::Bf16InScope, Table::Silu];
+pub const TABLES: [Table; 4] = [Table::Range, Table::Pow2, Table::Bf16, Table::Silu];
 
 impl Table {
     pub fn bus(self) -> LookupBus<'static> {
@@ -67,7 +63,6 @@ impl Table {
             Self::Range => RANGE,
             Self::Pow2 => POW2,
             Self::Bf16 => BF16,
-            Self::Bf16InScope => BF16_IN_SCOPE,
             Self::Silu => SILU,
         }
     }
@@ -77,7 +72,7 @@ impl Table {
         match self {
             Self::Range => 1,
             Self::Pow2 => 3,
-            Self::Bf16 | Self::Bf16InScope => 4,
+            Self::Bf16 => 4,
             Self::Silu => 2,
         }
     }
@@ -91,7 +86,6 @@ impl Table {
                 .flat_map(|d| if d < DROPPED_FROM { [d, 1 << d, 0] } else { [d, 0, 1] })
                 .collect(),
             Self::Bf16 => (0..=u16::MAX).flat_map(parts_entry).collect(),
-            Self::Bf16InScope => (0..=u16::MAX).filter_map(|p| bf16_entry(p).ok()).flatten().collect(),
             Self::Silu => (0..=u16::MAX).flat_map(|p| [u64::from(p), u64::from(silu(p))]).collect(),
         })
     }

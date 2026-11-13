@@ -9,26 +9,44 @@
 //!   * Y = ⌊(C0·2^14 − |C1|·xl + C2·(sq >> 17) − 1) / 2^16⌋, the significand of the result
 //!     in [1/2, 1) (2^-24 units), except Y = 2^24 for x0 = 1.
 //!
+//! This is the emulator's `MUFUEmulator.rsq` (`emulator/mufu_emulator.py`) on the H100's
+//! tables: the correctly rounded 1/sqrt(v) (float64, then float32) plus a correction indexed
+//! by the mantissa, from `corr_even` for an odd biased exponent and `corr_odd` for an even
+//! one. Both depend on the exponent only through 2^-k: scaling v by 4 scales the float64
+//! square root and reciprocal by 1/2 exactly, and the result, in (2^-64, 2^63], is a normal
+//! float32 for every positive normal v. So every exponent, kk in [1, 127], is covered
+//! (`tests/rmsnorm.rs`: `rsq_vectors` on every exponent, `exhaustive_rsq` on every mantissa).
+//!
+//! RMSNorm's v is a positive normal number or +inf (`rmsnorm.rs`). For v = +inf the emulator
+//! returns +0: 1/sqrt(inf) = 0, and biased 255 is odd, so the correction is `corr_even[0]`,
+//! which is 0 (the tables of `data/h100_tables.sha256`). Here v = +inf is kk = 128 with
+//! odd = 0 and a zero mantissa (`inf`), and the result is +0.
+//!
 //! Constraints (`eval`):
 //!   * v's pattern is (2·kk − 1 + odd)·2^23 + hi·2^17 + Σ x_i·2^i, with kk = k + 64 in
-//!     [1, 127] (two one-limb checks), odd a bit, hi < 2^6 (a limb), and the x_i bits. That
-//!     is every positive normal pattern, each in one way.
+//!     [1, 127 + inf] (two one-limb checks), odd a bit, hi < 2^6 (a limb), and the x_i bits;
+//!     inf = 1 forces kk = 128, odd = 0 and a zero mantissa. That is every positive normal
+//!     pattern (inf = 0) and +inf (inf = 1, the pattern 255·2^23), each in one way: the two
+//!     sets are disjoint, so the prover cannot choose inf.
 //!   * (64·odd + hi, C0, |C1|, C2) is looked up on the bus `ROM_BUS`. Its table is the
 //!     ROM, which the RMSNorm AIR holds in preprocessed columns (`eval_rom`).
 //!   * Y and the remainder: C0·2^14 − |C1|·xl + C2·q − 1 = Y·2^16 + rem, with
 //!     q = (sq >> 17) a degree-2 sum of bit products, Y − 2^23 < 2^24 (two limbs) and
 //!     rem < 2^16 (a limb). This is the floor.
 //!   * z = 1 iff x0 = 1 (`is_nonzero` of the mantissa and odd). The result pattern is
-//!     (189 − kk)·2^23 + Y + z: for Y + z = 2^24 it carries into the exponent.
+//!     (1 − inf)·((189 − kk)·2^23 + Y + z): for Y + z = 2^24 it carries into the exponent;
+//!     +0 for +inf. (+inf looks up segment 0 and computes its Y, unused.)
 //!
-//! No wrap-around: the sum lies in (−2^34, 2^41), Y·2^16 + rem in [0, 2^41).
+//! No wrap-around: the sum lies in (−2^34, 2^41), Y·2^16 + rem in [0, 2^41); v and the
+//! result are below 2^31.
 
+use p3_air::AirBuilder;
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_lookup::{Count, InteractionBuilder, LookupBus};
 
 use crate::decode::OutOfScope;
 use crate::gadgets::fill::nonzero;
-use crate::gadgets::{bits_value, is_nonzero};
+use crate::gadgets::{bits_value, is_nonzero, not};
 use crate::range::{self, checked_value, num_limbs, range_check};
 
 pub const ROM_BUS: LookupBus<'static> = LookupBus::new("MUFU.RSQ ROM");
@@ -96,11 +114,15 @@ pub fn square(xl: u64) -> u64 {
     sq >> 17
 }
 
-/// The parts of a positive normal pattern v: (kk = k + 64, odd, hi, xl) for v = x0 · 4^k.
+/// The pattern of +inf.
+pub const INF: u32 = 0x7F80_0000;
+
+/// The parts of a positive normal pattern v: (kk = k + 64, odd, hi, xl) for v = x0 · 4^k;
+/// (128, 0, 0, 0) for +inf.
 fn split(v: u32) -> Result<(i64, u64, u64, u64), OutOfScope> {
     let biased = (v >> 23) as i64;
-    if v >> 31 != 0 || !(1..=254).contains(&biased) {
-        return Err(OutOfScope(format!("rsqrt of {v:#010x}: not a positive normal value")));
+    if v != INF && (v >> 31 != 0 || !(1..=254).contains(&biased)) {
+        return Err(OutOfScope(format!("rsqrt of {v:#010x}: not a positive normal value or +inf")));
     }
     let odd = ((biased + 1) & 1) as u64; // the unbiased exponent biased - 127 is odd
     let kk = (biased + 1 - odd as i64) / 2; // 2·kk − 1 + odd = biased
@@ -114,9 +136,12 @@ fn significand(odd: u64, hi: u64, xl: u64) -> u64 {
     ((c0 << 14) + c2 * square(xl) - c1 * xl - 1) >> 16
 }
 
-/// Python `mufu_rsq(v_bits)` for a positive normal v.
+/// Python `mufu_rsq(v_bits)` for a positive normal v; +0 for v = +inf.
 pub fn rsq(v: u32) -> Result<u32, OutOfScope> {
     let (kk, odd, hi, xl) = split(v)?;
+    if v == INF {
+        return Ok(0);
+    }
     let z = (odd == 0 && hi == 0 && xl == 0) as u64;
     let y = significand(odd, hi, xl) + z;
     Ok((((189 - kk) as u64) << 23) as u32 + y as u32)
@@ -127,9 +152,12 @@ pub fn rsq(v: u32) -> Result<u32, OutOfScope> {
 pub struct RsqCols<T> {
     /// k + 64 for v = x0 · 4^k, x0 in [1, 4). **Reference value** (Python `k`).
     pub kk: T,
-    /// kk − 1 and 127 − kk, one limb each. **Proof helper**: 1 ≤ kk ≤ 127.
+    /// kk − 1 and 127 + inf − kk, one limb each. **Proof helper**: 1 ≤ kk ≤ 127, or 128
+    /// for +inf.
     pub kk_min: [T; 1],
     pub kk_max: [T; 1],
+    /// 1 iff v = +inf. **Proof helper** (the emulator's 1/sqrt(inf) = 0 and `corr_even[0]`).
+    pub inf: T,
     /// 1 iff x0 ≥ 2. **Reference value** (Python `odd`).
     pub odd: T,
     /// The top 6 mantissa bits, one limb. **Reference value** (Python `mant >> 17`).
@@ -151,22 +179,27 @@ pub struct RsqCols<T> {
     pub nz_inv: T,
 }
 
-/// Python `mufu_rsq(v_bits)`. Returns the patterns of v and of the result; the ROM lookup
-/// counts `count` (0 or 1).
+/// Python `mufu_rsq(v_bits)`, v a positive normal number or +inf. Returns the patterns of v
+/// and of the result; the ROM lookup counts `count` (0 or 1).
 pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &RsqCols<AB::Var>, count: AB::Expr) -> (AB::Expr, AB::Expr) {
-    // v = x0 · 4^k: biased exponent 2·kk − 1 + odd, mantissa hi·2^17 + xl
+    // v = x0 · 4^k: biased exponent 2·kk − 1 + odd, mantissa hi·2^17 + xl; +inf: kk = 128
     builder.assert_bool(c.odd);
+    builder.assert_bool(c.inf);
     for &b in &c.xl {
         builder.assert_bool(b);
     }
     let kk: AB::Expr = c.kk.into();
     range_check::<AB>(builder, kk.clone() - AB::Expr::ONE, &c.kk_min, 16);
-    range_check::<AB>(builder, AB::Expr::from_u64(127) - kk.clone(), &c.kk_max, 16);
+    range_check::<AB>(builder, AB::Expr::from_u64(127) + c.inf - kk.clone(), &c.kk_max, 16);
     let hi = checked_value::<AB>(builder, &c.hi, SEGMENT_BITS);
     let xl = bits_value::<AB>(&c.xl);
     let mant = hi.clone() * AB::Expr::from_u64(1 << XL_BITS) + xl.clone();
     let biased = kk.clone() * AB::Expr::TWO - AB::Expr::ONE + c.odd;
     let v = biased * AB::Expr::from_u64(1 << 23) + mant.clone();
+    // +inf: biased 255 (kk = 128, odd = 0) and mantissa 0, both below 2^24
+    let low = mant + AB::Expr::from_u64(1 << 23) * c.odd;
+    builder.when(c.inf).assert_eq(kk.clone(), AB::Expr::from_u64(128));
+    builder.when(c.inf).assert_zero(low.clone());
 
     // (C0, |C1|, C2) = RSQ_ROM[64·odd + hi]
     let segment = AB::Expr::from_u64(1 << SEGMENT_BITS) * c.odd + hi;
@@ -189,11 +222,11 @@ pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &RsqCols<AB::Var>, coun
     builder.assert_eq(sum, y.clone() * AB::Expr::from_u64(1 << 16) + rem);
 
     // x0 = 1: exactly 1
-    is_nonzero::<AB>(builder, mant + AB::Expr::from_u64(1 << 23) * c.odd, c.nz, c.nz_inv);
+    is_nonzero::<AB>(builder, low, c.nz, c.nz_inv);
     let z = AB::Expr::ONE - c.nz;
-    // y · 2^-24 · 2^-k: biased exponent 126 − k = 190 − kk
+    // y · 2^-24 · 2^-k: biased exponent 126 − k = 190 − kk; +0 for +inf
     let out = (AB::Expr::from_u64(189) - kk) * AB::Expr::from_u64(1 << 23) + y + z;
-    (v, out)
+    (v, not::<AB>(c.inf) * out)
 }
 
 /// The ROM as a table: on a row with `rom` = 1, the entry (s, C0, |C1|, C2) of preprocessed
@@ -218,8 +251,10 @@ pub fn fill<F: Field>(c: &mut RsqCols<F>, v: u32) -> Result<(u32, usize), OutOfS
     let (c0, c1, c2) = ROM[s];
     let sum = (c0 << 14) + c2 * square(xl) - c1 * xl - 1;
     c.kk = F::from_i64(kk);
+    let inf = i64::from(v == INF);
     range::fill(&mut c.kk_min, kk - 1);
-    range::fill(&mut c.kk_max, 127 - kk);
+    range::fill(&mut c.kk_max, 127 + inf - kk);
+    c.inf = F::from_i64(inf);
     c.odd = F::from_u64(odd);
     range::fill(&mut c.hi, hi as i64);
     for (i, b) in c.xl.iter_mut().enumerate() {

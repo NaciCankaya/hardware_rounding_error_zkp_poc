@@ -60,11 +60,10 @@ def _opening(d, ob):
     return o
 
 
-def _exponents(values):
-    """Unbiased exponents of the BF16 patterns that are not zero."""
+def _nans(values):
+    """The number of NaN patterns among BF16 values."""
     v = np.asarray(values, np.uint16)
-    v = v[(v & 0x7FFF) != 0]
-    return ((v >> 7) & 0xFF).astype(int) - 127
+    return int(np.count_nonzero(((v & 0x7F80) == 0x7F80) & ((v & 0x7F) != 0)))
 
 
 class Set:
@@ -167,10 +166,8 @@ def out_of_scope(honest, tmp_path_factory):
         rec = recs[t, s]
         where = []
         for i, v in zip(rec["inputs"], rec["input_values"]):
-            e = _exponents(v)
-            bad = e[(e < -40) | (e > 40)]
-            if bad.size:
-                where.append(f"{i['tree']}:{i['group']} {bad.size} of {v.size} values with exponents {sorted(set(bad.tolist()))}")
+            if _nans(v):
+                where.append(f"{i['tree']}:{i['group']} {_nans(v)} of {v.size} values NaN")
         print(f"  token {t} {list(s)}: {f['reason']}" + (f" [{'; '.join(where)}]" if where else ""))
     assert set(kinds) <= {"out_of_scope"}, f"honest elements failing the prover's checks: {kinds}"
     return found
