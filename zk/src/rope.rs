@@ -81,7 +81,7 @@ const NUM_SCHEDULE_COLS: usize = size_of::<ScheduleCols<u8>>();
 
 #[repr(C)]
 struct RopeCols<T> {
-    /// x and y, BF16 patterns. **Reference values** (Python `x_bits[j]` and the rotated value
+    /// x and y, BF16 patterns. **Reference values** (`x_bits[j]` of `rope` and the rotated value
     /// before its sign).
     x: T,
     y: T,

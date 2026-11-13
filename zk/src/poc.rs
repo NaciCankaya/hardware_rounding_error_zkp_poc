@@ -15,12 +15,12 @@
 //! Mul          mul[j]    = bf16(silu[j] · up[j])                       ("mul", l, j)
 //! Res          res2[j]   = bf16(res1[j] + down[j])                     ("res", l, 2, j)
 //!
-//! Rms1         rms1      = rms_norm(prev, rms1.w)                      ("rms", l, 1)
+//! Rms1         rms1      = rmsnorm(prev, rms1.w)                       ("rms", l, 1)
 //!                          prev = res2 of layer l - 1, the embedding row for l = 0
-//! QkNorm(q|k)  norm[h]   = rms_norm(proj[h], norm.w), one head row     ("qk_norm", l, q|k, h)
-//! GemmV        v[n]      = bf16(k_walk(rms1, v.w[n]))                  ("gemm", l, "v", n)
+//! QkNorm(q|k)  norm[h]   = rmsnorm(proj[h], norm.w), one head row      ("qk_norm", l, q|k, h)
+//! GemmV        v[n]      = bf16(dot(rms1, v.w[n]))                     ("gemm", l, "v", n)
 //!                          value n of the token's value rows in R1
-//! Score(h)     score[n]  = k_walk(q_rope[h], key row n), FP32          ("fa2_score", l, h, n)
+//! Score(h)     score[n]  = dot(q_rope[h], key row n), FP32             ("fa2_score", l, h, n)
 //!                          the key rows of positions n in R1, or in R0 if cached
 //! Res1         res1[j]   = bf16(prev[j] + o_proj[j])                   ("res", l, 1, j)
 //! Rope(q|k)    rope[j]   = bf16(bf16(x[j]·cos) + bf16(x[j']·sin))      ("rope", l, q|k, j)
