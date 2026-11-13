@@ -209,6 +209,17 @@ def test_honest(honest, out_of_scope, tmp_path):
 
 
 @needs_vectors
+def test_relative_run_path(honest, tmp_path, monkeypatch):
+    """A relative run path, as in `python -m poc.cli prove runs/x`: the verifier finds the proofs the prover wrote."""
+    monkeypatch.chdir(tmp_path)
+    t = sorted(honest.tokens)[0]
+    items = [it for it in honest.tokens[t] if it[0]["element"][0] == "silu"][:2]
+    proofs, summary = honest.prove("run", t, items)
+    assert summary["proven"] == len(items) and os.path.exists(os.path.join("run", "proofs", f"zk_{t}", "0.bin"))
+    assert all(ok for ok, _ in honest.verify("run", t, proofs).values())
+
+
+@needs_vectors
 def test_cheat_gemm_bitflip(tmp_path):
     s, run = Set("cheat_gemm_bitflip"), str(tmp_path)
     flipped = ("gemm", 5, "gate", 1234)

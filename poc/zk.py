@@ -119,7 +119,7 @@ def prove_token(run, cfg, tok, proofs, cmd="prove"):
     by_spec = {tuple(st["element"]): (st, p) for st, p in proofs}
     batches = groups(tok, by_spec, cfg.get("zk_caps"))
     where = {s: i for i, (_, _, specs) in enumerate(batches) for s in specs}
-    out_dir = os.path.join(run, "proofs", f"zk_{tok.t}")
+    out_dir = os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}"))    # poc-zk reads a relative path from the job file's folder
     t0, results = time.time(), []
     if batches:
         shutil.rmtree(out_dir, ignore_errors=True)
@@ -179,7 +179,7 @@ def verify_token(run, cfg, tok, specs, roots, proofs):
             else:
                 proven.append(s)
         if proven:
-            jobs.append(_batch(tok, op, layer, proven, roots, os.path.join(run, "proofs", f"zk_{tok.t}", f"{i}.bin")))
+            jobs.append(_batch(tok, op, layer, proven, roots, os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}", f"{i}.bin"))))
             members.append(proven)
     if jobs:
         tmp = tempfile.mkdtemp(prefix="zk_verify_")
