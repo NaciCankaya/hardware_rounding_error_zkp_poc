@@ -79,7 +79,8 @@ class Set:
         r2 = json.load(open(os.path.join(pub, "round2.json")))["tokens"]
         w = json.load(open(os.path.join(PKG, "weights", "root.json")))
         r1 = json.load(open(os.path.join(pub, "round1.json")))
-        self.roots = {int(t): {"W": w["root"], "Wkey": w["key_commitment"], "R1": r1["root"], "R1key": r1["key_commitment"],
+        r0 = {"R0": r1["r0_root"], "R0key": r1["r0_key_commitment"]} if "r0_root" in r1 else {}
+        self.roots = {int(t): {"W": w["root"], "Wkey": w["key_commitment"], "R1": r1["root"], "R1key": r1["key_commitment"], **r0,
                                "R2": r2[t]["root"], "R2key": r2[t]["key_commitment"]} for t in r2}
         self.toks, self.tokens = {}, collections.defaultdict(list)
         d = os.path.join(PKG, "vectors", name)
@@ -127,18 +128,27 @@ def test_layouts(r1_kv, tmp_path):
     another index: its formulas are the PoC's."""
     d = S.Dims()
     zero = np.zeros(d.head_dim, np.uint16)
-    roots = {k: "00" * 32 for k in ("W", "Wkey", "R2", "R2key")}
+    roots = {k: "00" * 32 for k in ("W", "Wkey", "R2", "R2key", "R1", "R1key")}
     for t in (0, 77, 499):
         tok = S.Token(d, 500, t, zero, zero, r1_kv)
         specs = [("rms", l, 2) for l in (0, 35)] + [("gemm", l, p, 5) for l in (0, 35) for p in ("gate", "up", "down")]
         specs += [(k, l, 9) for l in (0, 35) for k in ("silu", "mul")] + [("res", l, 2, 9) for l in (0, 34)]
         specs += [("rms", l, 1) for l in (0, 35)] + [("gemm", l, p, 5) for l in (0, 35) for p in ("q", "k", "o")]
         specs += [("qk_norm", l, w, 7) for l in (0, 35) for w in ("q", "k")] + [("res", l, 1, 9) for l in (0, 1, 35)]
+        specs += [("gemm", l, "v", n) for l in (0, 35) for n in (5, 1023)] + [("fa2_score", l, h, n) for l in (0, 35) for h in (0, 31) for n in sorted({0, t})]
         batches = [{**zk._batch(tok, op, layer, ss, roots, "none.bin"), "witness": "none.json"} for op, layer, ss in zk.groups(tok, specs)]
         bad = json.loads(json.dumps(batches))
         for b in bad:
             g = next(iter(b["layout"]["index"]["R2"]))
             b["layout"]["index"]["R2"][g] += 1
+        # R1's leaves two bytes further, and R1 of another length
+        flat = [b for b in json.loads(json.dumps(batches)) if b["layout"]["flat"]]
+        assert bool(flat) == r1_kv
+        for b in flat[::2]:
+            b["layout"]["flat"]["R1"]["leaves"][-1][2] += 2
+        for b in flat[1::2]:
+            b["layout"]["flat"]["R1"]["bytes"] += 1024
+        bad += flat
         res = zk._run("check", tok, batches + bad, str(tmp_path))
         kinds = [r["error"]["kind"] for r in res]
         assert kinds == ["opening"] * len(batches) + ["statement"] * len(bad), [r["error"] for r in res]
@@ -236,6 +246,22 @@ def test_cheat_gemm_bitflip(tmp_path):
             if spec == flipped:
                 print(f"\n{list(spec)}: {res[spec][1]}")
     assert seen
+
+
+@needs_vectors
+@pytest.mark.parametrize("name", ["hidden_prefix_layer0", "hidden_prefix_kv_shared", "cached_context_r0"])
+def test_other_sets(name, tmp_path):
+    """Every covered element of the package's other sets: accepted exactly where the package says so."""
+    s, run, n = Set(name), str(tmp_path), collections.Counter()
+    for t, items in s.tokens.items():
+        proofs, _ = s.prove(run, t, items)
+        res = s.verify(run, t, proofs)
+        for st, _, rec in items:
+            spec = tuple(st["element"])
+            assert res[spec][0] == (rec["expected"] == "accept"), (spec, res[spec], rec.get("reason"))
+            n[zk.operation(s.tok(t), spec)[0], rec["expected"]] += 1
+    print(f"\n{name}: {dict(n)}")
+    assert n
 
 
 @needs_vectors

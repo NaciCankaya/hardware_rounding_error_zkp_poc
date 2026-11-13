@@ -133,6 +133,8 @@ fn ops() -> Vec<Op> {
         Op::Res1(e),
         Op::QkNorm(Qk::Q, vec![5]),
         Op::QkNorm(Qk::K, vec![7]),
+        Op::GemmV(vec![5, 133, 1023]),
+        Op::Score(7, vec![0, 3, 200, 385]),
     ]
 }
 
@@ -152,18 +154,24 @@ fn constraints_and_tampering() {
         // another value of an input or of the output on an element
         let j = match &op {
             Op::QkNorm(_, e) => st.dims.head_dim * e[0] + 17,
+            Op::Score(_, e) => 2 * e[e.len() - 1], // the low half of the last score
             _ => op.elements().last().copied().unwrap_or(17),
         };
-        for t in 0..data.r2.len() {
+        // (tensor, value): for the scores also a value of the opened query row, and the high half
+        let mut spots: Vec<(usize, usize)> = (0..data.r2.len()).map(|t| (t, j % data.r2[t].len())).collect();
+        if let Op::Score(h, _) = &op {
+            spots.extend([(0, st.dims.head_dim * h + 5), (1, j + 1)]);
+        }
+        for (t, j) in spots {
             let mut bad = data.clone();
-            let j = j % bad.r2[t].len();
             bad.r2[t][j] ^= 1;
             let (own, o_bad) = open(&st, &bad);
             // under the statement's roots
             assert!(poc::witness(&st, &o_bad).is_err(), "{op:?}: tensor {t}");
             assert!(rejected(&st, &o_bad), "{op:?}: tensor {t}");
-            // committed as such: the output no longer is the relation's
-            if t + 1 == data.r2.len() {
+            // committed as such: the output no longer is the relation's (the value projection's
+            // outputs are in R1: below)
+            if t + 1 == data.r2.len() && !matches!(op, Op::GemmV(_)) {
                 assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))), "{op:?}");
                 assert!(rejected(&own, &o_bad), "{op:?}: output committed as such");
             }
@@ -181,15 +189,33 @@ fn constraints_and_tampering() {
             assert!(poc::witness(&st, &o_bad).is_err(), "{op:?}: weight row");
             assert!(rejected(&st, &o_bad), "{op:?}: weight row");
         }
-        // the statement of another layer, root or operation
+        // a value of R1 that is not the committed one: under the statement's root, and committed as such
+        if let Some((cached, at)) = flat_spot(&st) {
+            let mut bad = data.clone();
+            if cached { bad.r0[at] ^= 1 } else { bad.r1[at] ^= 1 };
+            let (own, o_bad) = open(&st, &bad);
+            assert!(poc::witness(&st, &o_bad).is_err() && rejected(&st, &o_bad), "{op:?}: R1 value");
+            assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))) && rejected(&own, &o_bad), "{op:?}: R1 value committed as such");
+            let mut bad = o.clone();
+            bad.r1.as_mut().unwrap().key[0] ^= 1;
+            assert!(matches!(poc::witness(&st, &bad), Err(Error::Opening(_))) && rejected(&st, &bad), "{op:?}: R1 key");
+        }
+        // the statement of another layer, root, token or operation
         let mut other = vec![Statement { layer: 21, ..st.clone() }, Statement { r2_root: st.r2_key, ..st.clone() }];
         if o.w.is_some() {
             other.push(Statement { w_root: st.w_key, ..st.clone() });
+        }
+        if o.r1.is_some() {
+            other.push(Statement { r1_root: st.r1_key, ..st.clone() });
+            other.push(Statement { token: st.token + 1, ..st.clone() });
+            other.push(Statement { tokens: st.tokens + 1, ..st.clone() });
         }
         other.push(Statement {
             op: match &op {
                 Op::Rms => Op::Rms,
                 Op::Rms1 => Op::Rms1,
+                Op::GemmV(e) => Op::GemmV(e.iter().map(|n| n ^ 1).collect()),
+                Op::Score(h, e) => Op::Score(*h, e.iter().map(|n| n ^ 1).collect()),
                 Op::Res1(e) => Op::Res1(e.iter().map(|n| n ^ 1).collect()),
                 Op::QkNorm(qk, e) => Op::QkNorm(*qk, e.iter().map(|n| n ^ 1).collect()),
                 Op::Gemm(Proj::Gate, e) => Op::Gemm(Proj::Up, e.clone()),
@@ -204,6 +230,71 @@ fn constraints_and_tampering() {
             assert!(*other == st || rejected(other, &o), "{op:?}: statement {i}");
         }
     }
+}
+
+/// A prover that commits another score and sends the halves of that one, with the columns that
+/// split the result's pattern made to fit: the bus balances, and only the split of the pattern
+/// of the K-walk's result fails, on that chain's last row. Disabling that constraint
+/// (`epilogue::eval_split`) makes this test fail.
+#[test]
+fn score_cheat_rejected() {
+    use p3_field::PrimeCharacteristicRing;
+    use poc_zk::cols::view_mut;
+    use poc_zk::hidden::HiddenKWalkCols;
+    use poc_zk::range;
+    let (st, data, o) = setup(20, Op::Score(7, vec![3, 200]));
+    let [honest, _] = poc::traces(&st, &o).unwrap();
+    for (half, column) in [(0usize, "lo"), (1, "hi")] {
+        let mut bad = data.clone();
+        bad.r2[1][2 * 200 + half] ^= 2; // the committed score of key 200, chain 1
+        let (own, o_bad) = open(&st, &bad);
+        let airs = own.airs().unwrap().0;
+        // the honest trace sends the halves of the true result: the bus does not balance
+        let [_, opened] = poc::traces(&own, &o_bad).unwrap();
+        let (rows, balanced) = stark::check_batch(&airs, vec![honest.clone(), opened.clone()], &[vec![], vec![]]);
+        assert!(rows.iter().all(Vec::is_empty) && !balanced, "{column}: honest trace");
+        // the cheating trace sends the committed halves
+        let mut op = honest.clone();
+        let (row, width) = (2 * st.dims.head_dim / 16 - 1, op.width);
+        let cols: &mut HiddenKWalkCols<Val> = view_mut(&mut op.values[row * width..(row + 1) * width]);
+        let (lo, hi) = (u32::from(bad.r2[1][400]), u32::from(bad.r2[1][401]));
+        let sum = lo + 0x7FFF + (hi & 1);
+        range::fill(&mut cols.epilogue.h, i64::from(hi >> 1));
+        cols.epilogue.lsb = Val::from_u32(hi & 1);
+        range::fill(&mut cols.epilogue.lo, i64::from(lo));
+        cols.epilogue.carry = Val::from_u32(sum >> 16);
+        range::fill(&mut cols.epilogue.rest, i64::from(sum & 0xFFFF));
+        let (rows, balanced) = stark::check_batch(&airs, vec![op, opened], &[vec![], vec![]]);
+        assert!(balanced, "{column}: the halves sent are the committed ones");
+        assert_eq!(rows, vec![vec![row], vec![]], "{column}: only the split of the result's pattern fails");
+    }
+}
+
+/// Scores against a cached context: the keys before it are opened from R0, the others from R1.
+#[test]
+fn cached_context() {
+    let op = Op::Score(7, vec![0, 3, 200, 385]);
+    let (st, data, o) = setup_at(20, op.clone(), 200, 385, 256);
+    assert!(o.r0.is_some() && o.r1.is_some());
+    assert_eq!(check(&st, &o), (vec![vec![], vec![]], true));
+    assert!(poc::witness(&st, &o).is_ok());
+    // a cached key row that is not the committed one, another R0 root or key, another context
+    let mut bad = data.clone();
+    bad.r0[flat_spot(&st).unwrap().1] ^= 1;
+    let (own, o_bad) = open(&st, &bad);
+    assert!(poc::witness(&st, &o_bad).is_err() && rejected(&st, &o_bad));
+    assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))) && rejected(&own, &o_bad));
+    let mut bad = o.clone();
+    bad.r0.as_mut().unwrap().key[0] ^= 1;
+    assert!(matches!(poc::witness(&st, &bad), Err(Error::Opening(_))) && rejected(&st, &bad));
+    for other in [Statement { r0_root: st.r0_key, ..st.clone() }, Statement { r1_root: st.r0_root, ..st.clone() }, Statement { ctx: 240, tokens: 216, ..st.clone() }] {
+        assert!(rejected(&other, &o), "{other:?}");
+    }
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let proof = poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap();
+    poc::verify(HIDDEN_FRI, &config, &st, &proof).unwrap();
+    assert!(poc::verify(HIDDEN_FRI, &config, &Statement { r0_root: st.r1_root, ..st.clone() }, &proof).is_err());
+    assert!(poc::verify(HIDDEN_FRI, &config, &Statement { ctx: 0, tokens: 456, ..st.clone() }, &proof).is_err());
 }
 
 /// Each element's openings (`common::openings`), and a change to them.
@@ -266,7 +357,7 @@ fn malformed_openings() {
 /// Elements that cannot be proven are found each on its own.
 #[test]
 fn exclusions() {
-    let st = Statement { dims: QWEN3_4B, tokens: 500, layer: 3, op: Op::Res(vec![3, 4, 700]), w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) };
+    let st = blank(3, Op::Res(vec![3, 4, 700]), 500, 0, 0);
     let mut data = data(&st);
     (data.r2[0][4], data.r2[1][4]) = (0x7FC1, 0xFFC2); // two NaNs: out of scope
     data.r2[2][700] ^= 1; // not the sum
@@ -333,8 +424,11 @@ fn security() {
         Op::Res1(spread(64, d.hidden)),
         Op::QkNorm(Qk::Q, vec![31]),
         Op::QkNorm(Qk::K, vec![0]),
+        Op::GemmV(spread(32, d.kv_dim())),
+        Op::Score(31, spread(64, 500)),
+        Op::Score(0, vec![499]),
     ] {
-        let st = Statement { dims: d, tokens: 500, layer: 0, op, w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: [0; 8] };
+        let st = blank(0, op, 500, 499, 0);
         let (airs, heights) = st.airs().unwrap();
         let (proven, conjectured) = stark::security_hidden_batch(HIDDEN_FRI, &airs, &heights).unwrap();
         println!("{:?} ({} elements), heights {heights:?}: proven {} bits, conjectured {}", poc_name(&st.op), st.op.elements().len(), proven.security_bits(), conjectured.security_bits);
@@ -358,6 +452,8 @@ fn poc_name(op: &Op) -> &'static str {
         Op::Res1(_) => "res1",
         Op::QkNorm(Qk::Q, _) => "qnorm",
         Op::QkNorm(Qk::K, _) => "knorm",
+        Op::GemmV(_) => "v",
+        Op::Score(..) => "score",
     }
 }
 
@@ -381,6 +477,8 @@ fn bench() {
         "k" => Op::Gemm(Proj::K, spread(d.kv_dim())),
         "o" => Op::Gemm(Proj::O, spread(d.hidden)),
         "res1" => Op::Res1(spread(d.hidden)),
+        "v" => Op::GemmV(spread(d.kv_dim())),
+        "score" => Op::Score(5, spread(386)),
         "qnorm" => Op::QkNorm(Qk::Q, vec![n % d.heads]),
         "knorm" => Op::QkNorm(Qk::K, vec![n % d.kv_heads]),
         other => panic!("POC_OP={other}"),

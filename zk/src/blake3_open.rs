@@ -123,11 +123,25 @@ pub struct Chunk {
     pub values: Vec<(usize, usize, usize)>,
     /// Digests in the chunk: (byte offset in the chunk, the row with that chaining value).
     pub links: Vec<(usize, usize)>,
+    /// Whole blocks of the chunk received as words of a stream: several rows of a tensor in one
+    /// chunk, each a K-walk operand of its own. Not together with `copies`.
+    pub ranges: Vec<WordRange>,
+}
+
+/// Words [first, first + len) of a chunk, whole blocks, each received `copies` times: word
+/// first + i as word `base` + i of `stream`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordRange {
+    pub first: usize,
+    pub len: usize,
+    pub stream: usize,
+    pub base: usize,
+    pub copies: usize,
 }
 
 impl Chunk {
     pub fn free(index: usize) -> Self {
-        Self { index, copies: 0, stream: 0, base: 0, values: vec![], links: vec![] }
+        Self { index, copies: 0, stream: 0, base: 0, values: vec![], links: vec![], ranges: vec![] }
     }
 }
 
@@ -191,8 +205,15 @@ impl Builder {
                         step.recv[w] = chunk.copies;
                     }
                 }
+                let first = BLOCK_WORDS * j;
+                if let Some(r) = chunk.ranges.iter().find(|r| r.first <= first && first < r.first + r.len) {
+                    assert!(chunk.copies == 0 && r.first % BLOCK_WORDS == 0 && r.len % BLOCK_WORDS == 0, "a word range is whole blocks, without `copies`");
+                    assert!(4 * (first + BLOCK_WORDS) <= bytes.len(), "a word range lies inside the message");
+                    (step.stream, step.base) = (r.stream, r.base + first - r.first);
+                    step.recv = [r.copies; BLOCK_WORDS];
+                }
                 for &(v, stream, index) in chunk.values.iter().filter(|v| v.0 / HALVES == j) {
-                    assert!(step.values[v % HALVES].is_none() && chunk.copies == 0, "value {v} is received twice");
+                    assert!(step.values[v % HALVES].is_none() && step.recv == [0; BLOCK_WORDS], "value {v} is received twice");
                     step.values[v % HALVES] = Some((stream, index));
                 }
                 for &(offset, child) in chunk.links.iter().filter(|l| l.0 / BLOCK_BYTES == j) {

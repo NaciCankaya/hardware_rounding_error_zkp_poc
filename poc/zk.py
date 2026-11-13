@@ -2,13 +2,17 @@
 
 Covered, of the MLP: ("rms", l, 2), ("gemm", l, "gate" | "up" | "down", n), ("silu", l, j), ("mul", l, j)
 and ("res", l, 2, j) except in the last layer (its output is R1's `hidden`).  Of the attention block:
-("rms", l, 1), ("gemm", l, "q" | "k" | "o", n), ("qk_norm", l, "q" | "k", head) and ("res", l, 1, j).
-Every other element keeps the placeholder (poc/placeholder.py).
+("rms", l, 1), ("gemm", l, "q" | "k" | "o", n), ("qk_norm", l, "q" | "k", head), ("res", l, 1, j), and,
+with the key and value rows in round one (`r1_kv`), ("gemm", l, "v", n) and ("fa2_score", l, head, key),
+which open R1 and, for cached positions, R0.  Every other element keeps the placeholder
+(poc/placeholder.py).
 
-One proof covers a *batch*: covered elements of one operation in one layer of one token, in challenge
-order, at most CAPS[operation] of them (an RMSNorm row or a QK-norm head row is one batch).  The verifier forms the batches
+One proof covers a *batch*: covered elements of one operation in one layer of one token (and, for the
+scores, one head), in challenge order, at most CAPS[operation] of them (an RMSNorm row or a QK-norm
+head row is one batch).  The verifier forms the batches
 itself from the challenge (`groups`); the prover has no say.  A proof opens every input and output
-inside the circuit, from the W and R2 roots and key commitments, and reveals nothing else.
+inside the circuit, from the roots and key commitments of W, R2 and, where read, R1 and R0, and reveals
+nothing else.
 
   prove_token    writes the covered elements' witnesses (their placeholder openings) as job files, runs
                  `poc-zk prove`, and replaces each covered element's proof by {"system": "zk", "batch":
@@ -31,12 +35,18 @@ import time
 from . import config
 
 CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64,
-        "rms1": 1, "q": 32, "k": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64}
+        "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64}
 
 
 def operation(tok, spec):
-    """(operation, layer) of a covered element, else None."""
+    """(operation, layer) of a covered element, or (operation, layer, head) if the operation is on one
+    head's tensors; else None.  Elements with the same one share batches."""
     k = spec[0]
+    if tok.r1_kv:                                             # key and value rows in round one
+        if k == "gemm" and spec[2] == "v":
+            return "v", spec[1]
+        if k == "fa2_score":
+            return "score", spec[1], spec[2]
     if k == "rms":
         return ("rms1" if spec[2] == 1 else "rms"), spec[1]
     if k == "gemm" and spec[2] in ("gate", "up", "down", "q", "k", "o"):
@@ -82,13 +92,21 @@ def _dims(tok):
 def _batch(tok, op, layer, specs, roots, proof):
     """The public statement of a batch: its elements, the roots, and the PoC's layout of every tensor it reads
     (poc-zk checks it against its own)."""
-    index = {"R2": {}, "W": {}}
+    index, flat = {"R2": {}, "W": {}}, {}
     for s in specs:
-        for tree, group, *_ in tok.inputs(s) + [tok.output(s)]:
-            index[tree][group] = tok.layouts[tree].index[group]
-    return {"layer": layer, "op": op, "elements": [e for e in map(_index, specs) if e is not None],
-            "roots": {k: roots[k] for k in ("W", "Wkey", "R2", "R2key")},
-            "layout": {"r2_groups": len(tok.layouts["R2"].names), "w_groups": len(tok.layouts["W"].names), "index": index},
+        out = tok.output(s)
+        for tree, group, start, count in tok.inputs(s) + [(out[0], out[1], out[2], 1)]:
+            if tree in index:
+                index[tree][group] = tok.layouts[tree].index[group]
+            else:                                             # R1, R0: one message; where its leaves are
+                f = flat.setdefault(tree, {"bytes": tok.layouts[tree].size, "leaves": []})
+                f["leaves"] += [[group, i, tok.layouts[tree].leaf(group, i)[0]] for i in range(start, start + count)]
+    used = ("W", "Wkey", "R2", "R2key") + tuple(k for t in flat for k in (t, t + "key"))
+    return {"layer": layer, "op": op, "head": specs[0][2] if op == "score" else None,
+            "elements": [e for e in map(_index, specs) if e is not None],
+            "roots": {k: roots[k] for k in used},
+            "layout": {"r2_groups": len(tok.layouts["R2"].names), "w_groups": len(tok.layouts["W"].names), "index": index,
+                       "flat": flat},
             "proof": proof}
 
 
@@ -110,7 +128,7 @@ def _run(cmd, tok, batches, where):
         raise FileNotFoundError(f"{config.ZK} not found: build it with `cargo build --release` in zk/, or set POC_ZK")
     path = os.path.join(where, f"{cmd}.json")
     with open(path, "w") as f:
-        json.dump({"dims": _dims(tok), "tokens": tok.M, "batches": batches}, f)
+        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "batches": batches}, f)
     p = subprocess.run([config.ZK, cmd, path, "--workers", str(config.ZK_WORKERS)], stdout=subprocess.PIPE, text=True)
     if p.returncode:
         raise RuntimeError(f"poc-zk {cmd} exited with {p.returncode}")

@@ -44,6 +44,13 @@ pub struct EpilogueCols<T> {
 ///
 /// No wrap-around: (2h + lsb)·2^16 + lo < 2^34 and lo + rounding_bias < 2^17.
 pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &EpilogueCols<AB::Var>, bits: AB::Expr) -> AB::Expr {
+    eval_split::<AB>(builder, c, bits).0
+}
+
+/// `eval`, and the halves of the pattern it splits: (the BF16 pattern, bits >> 16, bits & 0xFFFF).
+/// For `bits` < 2^32 the halves are the pattern's: lo is one 16-bit limb, so hi = (bits - lo) / 2^16
+/// is below 2^16 too. A commitment holds an FP32 value as these two, the low half first.
+pub fn eval_split<AB: InteractionBuilder>(builder: &mut AB, c: &EpilogueCols<AB::Var>, bits: AB::Expr) -> (AB::Expr, AB::Expr, AB::Expr) {
     // hi = bits >> 16 = 2h + lsb, lo = bits & 0xFFFF
     builder.assert_bool(c.lsb);
     let h = checked_value::<AB>(builder, &c.h, 16);
@@ -57,8 +64,8 @@ pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &EpilogueCols<AB::Var>,
     // (bits + rounding_bias) >> 16 = hi + carry
     builder.assert_bool(c.carry);
     let rest = checked_value::<AB>(builder, &c.rest, 16);
-    builder.assert_eq(lo + rounding_bias, AB::Expr::from_u32(1 << 16) * c.carry + rest);
-    hi + c.carry
+    builder.assert_eq(lo.clone() + rounding_bias, AB::Expr::from_u32(1 << 16) * c.carry + rest);
+    (hi.clone() + c.carry, hi, lo)
 }
 
 // ---------------------------------------------------------------- witness

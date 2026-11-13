@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::*;
-use poc_zk::b3tree::{self, cv_bytes};
-use poc_zk::poc::{Op, QWEN3_4B, Statement};
+use poc_zk::b3tree::cv_bytes;
+use poc_zk::poc::{Op, Statement};
 use serde_json::{Value, json};
 
 const LAYER: usize = 4;
 
 fn statement(op: Op) -> Statement {
-    Statement { dims: QWEN3_4B, tokens: 500, layer: LAYER, op, w_root: [0; 8], w_key: b3tree::key_commitment(&key(W_KEY)), r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) }
+    blank(LAYER, op, 500, 0, 0)
 }
 
 /// A batch of a job file for the statement, its witness written to `dir`.

@@ -154,18 +154,53 @@ impl Hier {
     }
 }
 
-/// The data of a statement: R2's tensors (`Statement::tensors`) and the weight rows.
+/// A flat commitment (R1 or R0): one message, its tree.
+pub struct FlatCommit {
+    pub tree: &'static str,
+    pub key: Cv,
+    pub msg: Tree,
+}
+
+impl FlatCommit {
+    /// `open_leaves`: the chunks holding bytes [lo, hi), a leaf of `group`.
+    pub fn open(&self, group: &str, leaf: usize, lo: usize, hi: usize) -> Value {
+        json!({"tree": self.tree, "group": group, "start": leaf, "count": 1, "key": hex(&cv_bytes(&self.key)), "chunks": self.msg.chunks(lo, hi)})
+    }
+}
+
+/// The data of a statement: R2's tensors (`Statement::tensors`, FP32 values as their halves), the
+/// weight rows, and the messages of R1 and R0 (empty if the statement does not read them).
 #[derive(Clone)]
 pub struct Data {
     pub r2: Vec<Vec<u16>>,
     pub rows: BTreeMap<usize, Vec<u16>>,
+    pub r1: Vec<u8>,
+    pub r0: Vec<u8>,
+}
+
+/// The BF16 values at bytes [offset, offset + 2 * n) of a message.
+fn bf16_at(msg: &[u8], offset: usize, n: usize) -> Vec<u16> {
+    msg[offset..offset + 2 * n].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+}
+
+/// The byte of R1 (or R0: true) that holds the first value the statement reads or writes there.
+pub fn flat_spot(st: &Statement) -> Option<(bool, usize)> {
+    let d = st.dims;
+    match &st.op {
+        Op::Score(h, e) => Some(st.kv_row(false, d.kv_group(*h), e[0])),
+        Op::GemmV(e) => Some((false, st.kv_row(true, e[0] / d.head_dim, st.token).1 + 2 * (e[0] % d.head_dim))),
+        _ => None,
+    }
 }
 
 /// Random tensors with the operation's outputs on its elements.
 pub fn data(st: &Statement) -> Data {
     let d = st.dims;
     let tensors = st.tensors();
-    let mut r2: Vec<Vec<u16>> = tensors.iter().enumerate().map(|(i, &g)| bf16(10 + i as u64, d.r2_values(g))).collect();
+    let mut r2: Vec<Vec<u16>> = tensors.iter().enumerate().map(|(i, &g)| bf16(10 + i as u64, st.bytes(g) / 2)).collect();
+    let (b1, b0) = st.flats();
+    let mut r1 = b1.map_or(vec![], |n| bf16_bytes(&bf16(21, n / 2)));
+    let r0 = b0.map_or(vec![], |n| bf16_bytes(&bf16(22, n / 2)));
     let rows: BTreeMap<usize, Vec<u16>> = st.weights().map_or(BTreeMap::new(), |(w, rows)| rows.iter().map(|&n| (n, bf16(100 + n as u64, d.w_shape(w).1))).collect());
     match &st.op {
         Op::Rms | Op::Rms1 => r2[1] = rmsnorm::trace::<Val>(&r2[0], &rows[&0]).unwrap().y,
@@ -187,8 +222,33 @@ pub fn data(st: &Statement) -> Data {
         Op::Silu(e) => e.iter().for_each(|&j| r2[1][j] = silu::silu(r2[0][j])),
         Op::Mul(e) => e.iter().for_each(|&j| r2[2][j] = mul(r2[0][j], r2[1][j])),
         Op::Res(e) | Op::Res1(e) => e.iter().for_each(|&j| r2[2][j] = add(r2[0][j], r2[1][j])),
+        Op::GemmV(e) => {
+            let a: Vec<&[u16]> = vec![r2[0].as_slice(); e.len()];
+            let b: Vec<&[u16]> = e.iter().map(|n| rows[n].as_slice()).collect();
+            let (_, results) = hidden::kwalk_trace::<Val>(&a, &b, 1).unwrap();
+            for (&n, &r) in e.iter().zip(&results) {
+                let at = st.kv_row(true, n / d.head_dim, st.token).1 + 2 * (n % d.head_dim);
+                r1[at..at + 2].copy_from_slice(&fp32_to_bf16_rne(r).to_le_bytes());
+            }
+        }
+        Op::Score(h, e) => {
+            let q = r2[0][d.head_dim * h..d.head_dim * (h + 1)].to_vec();
+            let keys: Vec<Vec<u16>> = e
+                .iter()
+                .map(|&key| {
+                    let (cached, offset) = st.kv_row(false, d.kv_group(*h), key);
+                    bf16_at(if cached { &r0 } else { &r1 }, offset, d.head_dim)
+                })
+                .collect();
+            let a: Vec<&[u16]> = vec![q.as_slice(); e.len()];
+            let b: Vec<&[u16]> = keys.iter().map(Vec::as_slice).collect();
+            let (_, results) = hidden::kwalk_trace::<Val>(&a, &b, 1).unwrap();
+            for (&n, &r) in e.iter().zip(&results) {
+                (r2[1][2 * n], r2[1][2 * n + 1]) = (r as u16, (r >> 16) as u16);
+            }
+        }
     }
-    Data { r2, rows }
+    Data { r2, rows, r1, r0 }
 }
 
 /// The commitments to the data: R2 with the statement's tensors, W with its tensor (other
@@ -196,10 +256,14 @@ pub fn data(st: &Statement) -> Data {
 pub struct Committed {
     pub r2: Hier,
     pub w: Option<Hier>,
+    pub r1: Option<FlatCommit>,
+    pub r0: Option<FlatCommit>,
 }
 
 pub const R2_KEY: u64 = 2;
 pub const W_KEY: u64 = 1;
+pub const R1_KEY: u64 = 3;
+pub const R0_KEY: u64 = 4;
 
 pub fn commit(st: &Statement, data: &Data) -> Committed {
     let (d, l) = (st.dims, st.layer);
@@ -213,12 +277,14 @@ pub fn commit(st: &Statement, data: &Data) -> Committed {
         }
         Hier::new("W", key(W_KEY), d.w_groups(), 6, vec![(d.w_index(l, w), w.name(l), values, (n > 1).then_some(k))])
     });
-    Committed { r2, w }
+    let flat = |tree: &'static str, seed: u64, msg: &Vec<u8>| (!msg.is_empty()).then(|| FlatCommit { tree, key: key(seed), msg: Tree::new(&key(seed), msg.clone()) });
+    Committed { r2, w, r1: flat("R1", R1_KEY, &data.r1), r0: flat("R0", R0_KEY, &data.r0) }
 }
 
 /// The statement with the roots of `c`.
 pub fn with_roots(st: &Statement, c: &Committed) -> Statement {
-    Statement { r2_root: c.r2.root(), w_root: c.w.as_ref().map_or([0; 8], Hier::root), ..st.clone() }
+    let flat = |f: &Option<FlatCommit>| f.as_ref().map_or([0; 8], |f| f.msg.root());
+    Statement { r2_root: c.r2.root(), w_root: c.w.as_ref().map_or([0; 8], Hier::root), r1_root: flat(&c.r1), r0_root: flat(&c.r0), ..st.clone() }
 }
 
 /// Each element's openings, as `Prover.prove` makes them: the inputs, then the output.
@@ -244,6 +310,23 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
         Op::Mul(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Silu, j), one(R2::Up, j), one(R2::Mul, j)])).collect(),
         Op::Res(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Res1, j), one(R2::Down, j), one(R2::Res2, j)])).collect(),
         Op::Res1(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Prev, j), one(R2::OProj, j), one(R2::Res1, j)])).collect(),
+        Op::GemmV(e) => {
+            let (r1, n) = (c.r1.as_ref().unwrap(), d.head_dim);
+            let out = |j: usize| {
+                let at = st.kv_row(true, j / n, st.token).1;
+                r1.open(&format!("v/{l}/{}", j / n), st.token - st.ctx, at, at + 2 * n)
+            };
+            e.iter().map(|&j| (Some(j), vec![row(R2::Rms1), w(W::V, j), out(j)])).collect()
+        }
+        Op::Score(h, e) => {
+            let n = d.head_dim;
+            let key = |pos: usize| {
+                let (cached, at) = st.kv_row(false, d.kv_group(*h), pos);
+                let flat = if cached { c.r0.as_ref() } else { c.r1.as_ref() }.unwrap();
+                flat.open(&format!("k/{l}/{}", d.kv_group(*h)), if cached { pos } else { pos - st.ctx }, at, at + 2 * n)
+            };
+            e.iter().map(|&pos| (Some(pos), vec![r2(R2::QRope, n * h, n, 2), key(pos), r2(R2::Score(*h), pos, 1, 4)])).collect()
+        }
     }
 }
 
@@ -251,9 +334,36 @@ pub fn parse(openings: &[(Option<usize>, Vec<Value>)]) -> Vec<PocOpening> {
     openings.iter().flat_map(|(_, o)| o).map(|o| serde_json::from_value(o.clone()).unwrap()).collect()
 }
 
-/// The statement of `op` in layer `layer`, with roots of random data, and its openings.
+/// The statement of `op` in layer `layer` for token 385 of 500, with roots of random data, and its
+/// openings.
 pub fn setup(layer: usize, op: Op) -> (Statement, Data, Opened) {
-    let st = Statement { dims: QWEN3_4B, tokens: 500, layer, op, w_root: [0; 8], w_key: b3tree::key_commitment(&key(W_KEY)), r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) };
+    setup_at(layer, op, 500, 385, 0)
+}
+
+/// A statement of zero roots and the test keys' commitments.
+pub fn blank(layer: usize, op: Op, tokens: usize, token: usize, ctx: usize) -> Statement {
+    let kc = |seed: u64| b3tree::key_commitment(&key(seed));
+    Statement {
+        dims: QWEN3_4B,
+        tokens,
+        token,
+        ctx,
+        layer,
+        op,
+        w_root: [0; 8],
+        w_key: kc(W_KEY),
+        r2_root: [0; 8],
+        r2_key: kc(R2_KEY),
+        r1_root: [0; 8],
+        r1_key: kc(R1_KEY),
+        r0_root: [0; 8],
+        r0_key: kc(R0_KEY),
+    }
+}
+
+/// `setup` for token `token` of a request of `tokens` tokens after a cached context of `ctx`.
+pub fn setup_at(layer: usize, op: Op, tokens: usize, token: usize, ctx: usize) -> (Statement, Data, Opened) {
+    let st = blank(layer, op, tokens, token, ctx);
     let data = data(&st);
     let c = commit(&st, &data);
     let st = with_roots(&st, &c);

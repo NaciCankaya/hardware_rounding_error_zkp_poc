@@ -296,6 +296,56 @@ elements 6.1 s at 4.5 GB peak memory, 8 `down` 6.1 s at 4.5 GB, 64 `silu` 1.8 s 
 at 114 FRI queries dominates it. FRI has blowup 4, 114 queries and 16 bits of grinding: 128 bits
 proven security for every operation at its cap.
 
+### Attention block (in progress)
+
+The same statement, batching and proof system cover these elements of the attention block:
+
+| Element | Operation | Cap per proof |
+|---|---|---|
+| `("rms", l, 1)` | RMSNorm on the layer's input (`res2` of the layer before, the embedding row for layer 0) | one row |
+| `("gemm", l, "q" \| "k" \| "o", n)` | K-walk and BF16 epilogue | 32, 32, 16 |
+| `("gemm", l, "v", n)` | the same; the output is a value of the token's rows in R1 | 32 |
+| `("qk_norm", l, "q" \| "k", h)` | RMSNorm over one head row of 128 values | one row |
+| `("fa2_score", l, h, n)` | K-walk of 8 block FMAs, FP32 result | 64 keys of one head |
+| `("res", l, 1, j)` | residual add | 64 |
+
+- **R1 and R0 inside the proof:** `v` and `fa2_score` open the round-one commitment, and the earlier
+  request's for cached positions: chunks of the one message with their paths to the public root, in
+  the same opening circuit. Their statement also names the roots and key commitments of R1 and R0,
+  the token's position, the request's tokens and the context length, which fix where the rows are.
+  In the protocol variant without key and value rows in round one (`r1_kv: false`) the two keep the
+  placeholder.
+- **FP32 values:** a score reaches the opening circuit as the two 16-bit halves of its pattern.
+- **Rejected,** besides the MLP's list: QK-norm over fewer than 16 head rows (tokens × heads).
+- **Still on the placeholder:** `rope`, `fa2_state`, `fa2_soft`, `fa2_value`, `fa2_norm`, the last
+  layer's `res2`, `final_norm`, `lm_head`, `embed` and the layer-0 checks. FlashAttention's softmax
+  needs MUFU.EX2 and MUFU.RCP; `research/ex2_datapath.py` and `research/rcp_datapath.py` give both as
+  a small ROM with one quadratic interpolation and check them against the measured tables on every
+  input (0 of 4,278,190,082 non-NaN inputs differ for EX2, 0 of 2,113,929,217 positive normal inputs
+  with a normal result for RCP).
+
+Measured on the test vectors' honest run, the first batch of each operation per token, one batch
+at a time on 12 cores (Intel Xeon Platinum 8480CL):
+
+| | Elements | Prove / batch | Verify / batch | Proof |
+|---|---|---|---|---|
+| `rms1` | 2 | 2.7 s | 0.25 s | 11.0 MB |
+| `q` | 7 | 3.0 s | 0.25 s | 11.2 MB |
+| `k` | 3 | 2.2 s | 0.25 s | 11.2 MB |
+| `v` | 3 | 2.3 s | 0.25 s | 11.2 MB |
+| `o` | 13 | 4.0 s | 0.25 s | 11.2 MB |
+| `qnorm`, `knorm` | 2 each | 2.0–2.1 s | 0.25 s | 11.0 MB |
+| `res1` | 2 | 2.0 s | 0.25 s | 10.6 MB |
+| `score` | 2 | 2.1 s | 0.25 s | 11.2 MB |
+
+End to end through `prove` and `verify` (three batches at a time, four threads each, with other
+work on the node): of the honest run's 2,570 elements, 2,120 get zero-knowledge proofs, in 685
+batches (7.1 GB); proving takes 28 minutes, verifying 1.7 minutes, and the run is accepted. Of the
+bit-flip run's (`runs/b3_smoke500_cheat`) 1,961 elements, 1,751 get them, in 443 batches; the run
+is rejected, with exactly the flipped element failing ("committed as 0xbf65, the operation gives
+0xbf6d").
+
+
 ## Results (H100, measured)
 
 Runs `runs/b3_smoke500`, `runs/b3_smoke500_cheat` and `runs/b3_smoke8000`. Serving-path times are
