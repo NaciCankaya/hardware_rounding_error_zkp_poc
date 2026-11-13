@@ -3,8 +3,9 @@
 Covered, of the MLP: ("rms", l, 2), ("gemm", l, "gate" | "up" | "down", n), ("silu", l, j), ("mul", l, j)
 and ("res", l, 2, j) except in the last layer (its output is R1's `hidden`).  Of the attention block:
 ("rms", l, 1), ("gemm", l, "q" | "k" | "o", n), ("qk_norm", l, "q" | "k", head), ("res", l, 1, j), and,
-with the key and value rows in round one (`r1_kv`), ("gemm", l, "v", n) and ("fa2_score", l, head, key),
-which open R1 and, for cached positions, R0.  Every other element keeps the placeholder
+("rope", l, "q", j), ("fa2_state", l, head, tile), ("fa2_soft", l, head, key), ("fa2_norm", l, head), and, with the key and value rows in round one (`r1_kv`), ("gemm", l, "v", n),
+("rope", l, "k", j), ("fa2_score", l, head, key) and ("fa2_value", l, head, block), which open R1 and,
+for cached positions, R0.  Every other element keeps the placeholder
 (poc/placeholder.py).
 
 One proof covers a *batch*: covered elements of one operation in one layer of one token (and, for the
@@ -32,10 +33,13 @@ import subprocess
 import tempfile
 import time
 
+import numpy as np
+
 from . import config
 
 CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64,
-        "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64}
+        "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64,
+        "qrope": 64, "krope": 64, "state": 32, "soft": 48, "norm": 16, "value": 8}
 
 
 def operation(tok, spec):
@@ -47,6 +51,18 @@ def operation(tok, spec):
             return "v", spec[1]
         if k == "fa2_score":
             return "score", spec[1], spec[2]
+        if k == "rope" and spec[2] == "k":
+            return "krope", spec[1]
+        if k == "fa2_value":
+            return "value", spec[1], spec[2]
+    if k == "rope" and spec[2] == "q":
+        return "qrope", spec[1]
+    if k == "fa2_state":
+        return "state", spec[1], spec[2]
+    if k == "fa2_soft":
+        return "soft", spec[1], spec[2]
+    if k == "fa2_norm":
+        return "norm", spec[1]
     if k == "rms":
         return ("rms1" if spec[2] == 1 else "rms"), spec[1]
     if k == "gemm" and spec[2] in ("gate", "up", "down", "q", "k", "o"):
@@ -102,7 +118,8 @@ def _batch(tok, op, layer, specs, roots, proof):
                 f = flat.setdefault(tree, {"bytes": tok.layouts[tree].size, "leaves": []})
                 f["leaves"] += [[group, i, tok.layouts[tree].leaf(group, i)[0]] for i in range(start, start + count)]
     used = ("W", "Wkey", "R2", "R2key") + tuple(k for t in flat for k in (t, t + "key"))
-    return {"layer": layer, "op": op, "head": specs[0][2] if op == "score" else None,
+    tables = {"cos": [int(x) for x in tok.cos], "sin": [int(x) for x in tok.sin]} if op in ("qrope", "krope") else None
+    return {"layer": layer, "op": op, "head": specs[0][2] if op in ("score", "state", "soft", "value") else None, "rope": tables,
             "elements": [e for e in map(_index, specs) if e is not None],
             "roots": {k: roots[k] for k in used},
             "layout": {"r2_groups": len(tok.layouts["R2"].names), "w_groups": len(tok.layouts["W"].names), "index": index,
@@ -128,7 +145,8 @@ def _run(cmd, tok, batches, where):
         raise FileNotFoundError(f"{config.ZK} not found: build it with `cargo build --release` in zk/, or set POC_ZK")
     path = os.path.join(where, f"{cmd}.json")
     with open(path, "w") as f:
-        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "batches": batches}, f)
+        scale = int(np.float32(tok.c).view(np.uint32))                                      # the softmax's c, an FP32 pattern
+        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "scale": scale, "batches": batches}, f)
     p = subprocess.run([config.ZK, cmd, path, "--workers", str(config.ZK_WORKERS)], stdout=subprocess.PIPE, text=True)
     if p.returncode:
         raise RuntimeError(f"poc-zk {cmd} exited with {p.returncode}")

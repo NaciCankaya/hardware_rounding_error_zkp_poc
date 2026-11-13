@@ -96,6 +96,11 @@ fn index_formulas() {
                 }
             }
             assert_eq!(R2::Prev.name(l), if l == 0 { "embed".to_string() } else { format!("L{}/res2", l - 1) });
+            for h in [0, 7, d.heads - 1] {
+                for g in [R2::Score(h), R2::Soft(h), R2::State(h), R2::Acc(h)] {
+                    assert_eq!(r2[d.r2_index(l, g)], g.name(l));
+                }
+            }
             for t in [W::Q, W::K, W::V, W::O, W::Gate, W::Up, W::Down, W::Rms1, W::Rms2, W::QNorm, W::KNorm] {
                 assert_eq!(w[d.w_index(l, t)], t.name(l));
             }
@@ -135,6 +140,19 @@ fn ops() -> Vec<Op> {
         Op::QkNorm(Qk::K, vec![7]),
         Op::GemmV(vec![5, 133, 1023]),
         Op::Score(7, vec![0, 3, 200, 385]),
+        // 3 and 67 are rotated with each other: each value is read twice
+        Op::Rope(Qk::Q, vec![3, 67, 200, 4095]),
+        Op::Rope(Qk::K, vec![5, 69, 1023]),
+        // of token 385's 7 tiles: the last (2 keys, none before it), the one that reads its state, the first
+        Op::State(7, vec![6, 5, 0]),
+        // of token 385's keys: a lane's first key overall (384, in the last tile) and its second (385),
+        // the first key of that lane in the tile before (320, fused), one that continues another
+        // of the statement (17 after 16), and one in the first tile
+        Op::Soft(7, vec![384, 385, 320, 16, 17, 5]),
+        Op::Norm(vec![7, 0, 31]),
+        // of token 385's 25 blocks: the first processed (24: two keys, nothing before it), the
+        // one after it (20: a tile's first, rescaled), the next (21), and the first tile's first
+        Op::Value(7, vec![24, 20, 21, 0]),
     ]
 }
 
@@ -155,6 +173,10 @@ fn constraints_and_tampering() {
         let j = match &op {
             Op::QkNorm(_, e) => st.dims.head_dim * e[0] + 17,
             Op::Score(_, e) => 2 * e[e.len() - 1], // the low half of the last score
+            Op::State(_, e) => 4 * e[e.len() - 1], // the low half of the last tile's maximum
+            Op::Soft(_, e) => 3 * e[e.len() - 1],  // the last key's probability
+            Op::Norm(e) => st.dims.head_dim * e[e.len() - 1] + 17,
+            Op::Value(_, e) => 2 * st.dims.head_dim * e[e.len() - 1] + 34, // a half of the last block's accumulators
             _ => op.elements().last().copied().unwrap_or(17),
         };
         // (tensor, value): for the scores also a value of the opened query row, and the high half
@@ -169,9 +191,9 @@ fn constraints_and_tampering() {
             // under the statement's roots
             assert!(poc::witness(&st, &o_bad).is_err(), "{op:?}: tensor {t}");
             assert!(rejected(&st, &o_bad), "{op:?}: tensor {t}");
-            // committed as such: the output no longer is the relation's (the value projection's
-            // outputs are in R1: below)
-            if t + 1 == data.r2.len() && !matches!(op, Op::GemmV(_)) {
+            // committed as such: the output no longer is the relation's (the outputs of the value
+            // projection and of the keys' RoPE are in R1: below)
+            if t + 1 == data.r2.len() && !matches!(op, Op::GemmV(_) | Op::Rope(Qk::K, _)) {
                 assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))), "{op:?}");
                 assert!(rejected(&own, &o_bad), "{op:?}: output committed as such");
             }
@@ -205,6 +227,20 @@ fn constraints_and_tampering() {
         if o.w.is_some() {
             other.push(Statement { w_root: st.w_key, ..st.clone() });
         }
+        if let Op::Rope(_, e) = &op {
+            // an element's cosine or sine with the other sign, or both (the output's sign then):
+            // a statement the openings do not satisfy wherever that changes the reference's output
+            let i = e[0] % st.dims.head_dim;
+            let flip = |table: &[u16]| table.iter().enumerate().map(|(k, &v)| if k == i { v ^ 0x8000 } else { v }).collect::<Vec<u16>>();
+            let variants = [
+                Statement { cos: flip(&st.cos), ..st.clone() },
+                Statement { sin: flip(&st.sin), ..st.clone() },
+                Statement { cos: flip(&st.cos), sin: flip(&st.sin), ..st.clone() },
+            ];
+            let changed: Vec<Statement> = variants.into_iter().filter(|v| common::data(v).r2 != data.r2 || common::data(v).r1 != data.r1).collect();
+            assert!(changed.len() >= 2, "{op:?}: the constants' signs change the output");
+            other.extend(changed);
+        }
         if o.r1.is_some() {
             other.push(Statement { r1_root: st.r1_key, ..st.clone() });
             other.push(Statement { token: st.token + 1, ..st.clone() });
@@ -216,6 +252,11 @@ fn constraints_and_tampering() {
                 Op::Rms1 => Op::Rms1,
                 Op::GemmV(e) => Op::GemmV(e.iter().map(|n| n ^ 1).collect()),
                 Op::Score(h, e) => Op::Score(*h, e.iter().map(|n| n ^ 1).collect()),
+                Op::Rope(qk, e) => Op::Rope(*qk, e.iter().map(|n| n ^ 1).collect()),
+                Op::State(h, e) => Op::State(*h, e.iter().map(|n| n ^ 1).collect()),
+                Op::Soft(h, e) => Op::Soft(*h, e.iter().map(|n| n ^ 2).collect()),
+                Op::Norm(e) => Op::Norm(e.iter().map(|n| n ^ 1).collect()),
+                Op::Value(h, e) => Op::Value(*h, e.iter().map(|n| n ^ 1).collect()),
                 Op::Res1(e) => Op::Res1(e.iter().map(|n| n ^ 1).collect()),
                 Op::QkNorm(qk, e) => Op::QkNorm(*qk, e.iter().map(|n| n ^ 1).collect()),
                 Op::Gemm(Proj::Gate, e) => Op::Gemm(Proj::Up, e.clone()),
@@ -267,6 +308,49 @@ fn score_cheat_rejected() {
         let (rows, balanced) = stark::check_batch(&airs, vec![op, opened], &[vec![], vec![]]);
         assert!(balanced, "{column}: the halves sent are the committed ones");
         assert_eq!(rows, vec![vec![row], vec![]], "{column}: only the split of the result's pattern fails");
+    }
+}
+
+/// RoPE against a prover that ignores its checks. The witness of the true tables does not satisfy
+/// the statement of another cosine or sine: the bus balances (the values are the committed ones),
+/// and the element's row fails, where its multiplier is not the public one. And a NaN in the head
+/// row, filled as the gadgets fill it, fails on the row that pins the operand not to be one.
+/// Disabling those constraints (`rope.rs`: the operands of the products, `nan_a`) makes this fail.
+#[test]
+fn rope_cheats_rejected() {
+    use poc_zk::rope::{RopeAir, RopeRow};
+    let (st, _, o) = setup(20, Op::Rope(Qk::Q, vec![3, 200]));
+    let traces = poc::traces(&st, &o).unwrap();
+    let flip = |table: &[u16]| table.iter().enumerate().map(|(k, &v)| if k == 3 { v ^ 0x8000 } else { v }).collect::<Vec<u16>>();
+    for other in [Statement { cos: flip(&st.cos), ..st.clone() }, Statement { sin: flip(&st.sin), ..st.clone() }] {
+        let (rows, balanced) = stark::check_batch(&other.airs().unwrap().0, traces.to_vec(), &[vec![], vec![]]);
+        assert!(balanced);
+        assert_eq!(rows, vec![vec![0], vec![]]);
+    }
+    let one = 0x3F80;
+    let air = RopeAir { rows: vec![RopeRow { cos: one, sin: one, x: 0, y: 1 }] };
+    for (x, y) in [(0x7FC1, one), (one, 0xFFC1), (0x7F81, one)] {
+        assert!(air.trace::<Val>(&[(x, y)]).is_err());
+        let (trace, _) = air.trace_any::<Val>(&[(x, y)]).unwrap();
+        let (rows, _) = stark::check_batch(&[poc::PocAir::Rope(air.clone())], vec![trace], &[vec![]]);
+        assert_eq!(rows, vec![vec![0]], "NaN {x:#06x}, {y:#06x}");
+    }
+    // without a NaN the same check passes
+    let (x, y) = (0x4012, 0xBF93);
+    let rows_of = |trace| stark::check_batch(&[poc::PocAir::Rope(air.clone())], vec![trace], &[vec![]]).0;
+    let (honest, _) = air.trace_any::<Val>(&[(x, y)]).unwrap();
+    assert_eq!(rows_of(honest.clone()), vec![Vec::<usize>::new()]);
+    // the values a row sends are the operands of its products; the sum is of its products
+    for (sx, sy) in [(x ^ 1, y), (x, y ^ 1)] {
+        let mut trace = honest.clone();
+        poc_zk::rope::set_sent(&mut trace, 0, sx, sy);
+        assert_eq!(rows_of(trace), vec![vec![0]], "sent {sx:#06x}, {sy:#06x}");
+    }
+    let (p, q) = (mul(x, one), mul(y, one));
+    for (sp, sq) in [(p ^ 1, q), (p, q ^ 1)] {
+        let mut trace = honest.clone();
+        poc_zk::rope::set_sum(&mut trace, 0, sp, sq);
+        assert_eq!(rows_of(trace), vec![vec![0]], "sum of {sp:#06x}, {sq:#06x}");
     }
 }
 
@@ -367,6 +451,14 @@ fn exclusions() {
     assert!(matches!(poc::witness(&st, &o), Err(Error::OutOfScope(_))));
     let rest = Statement { op: Op::Res(vec![3]), ..st.clone() };
     assert!(poc::witness(&rest, &o).is_ok());
+    // elements with tensors of their own (a head's accumulators and sums): each is checked on its
+    // own tensors, and a false output is found in its head only
+    let (st, mut data, o) = setup(3, Op::Norm(vec![5, 16, 31]));
+    assert_eq!(st.exclusions(&o), Ok(vec![]));
+    let out = data.r2.len() - 1;
+    data.r2[out][st.dims.head_dim * 16 + 3] ^= 1;
+    let (st, o) = open(&st, &data);
+    assert_eq!(st.exclusions(&o).unwrap().iter().map(|(e, err)| (*e, err.kind())).collect::<Vec<_>>(), vec![(16, "relation")]);
     // RMSNorm over fewer than 16 tokens takes another tree
     let (st, _, o) = setup(3, Op::Rms);
     assert!(matches!(Statement { tokens: 15, ..st }.exclusions(&o), Err(Error::OutOfScope(_))));
@@ -427,6 +519,12 @@ fn security() {
         Op::GemmV(spread(32, d.kv_dim())),
         Op::Score(31, spread(64, 500)),
         Op::Score(0, vec![499]),
+        Op::Rope(Qk::Q, spread(64, d.q_dim())),
+        Op::Rope(Qk::K, spread(64, d.kv_dim())),
+        Op::State(31, (0..8).collect()),
+        Op::Soft(31, spread(48, 500)),
+        Op::Norm(spread(16, d.heads)),
+        Op::Value(31, (0..8).collect()),
     ] {
         let st = blank(0, op, 500, 499, 0);
         let (airs, heights) = st.airs().unwrap();
@@ -454,6 +552,12 @@ fn poc_name(op: &Op) -> &'static str {
         Op::QkNorm(Qk::K, _) => "knorm",
         Op::GemmV(_) => "v",
         Op::Score(..) => "score",
+        Op::Rope(Qk::Q, _) => "qrope",
+        Op::Rope(Qk::K, _) => "krope",
+        Op::State(..) => "state",
+        Op::Soft(..) => "soft",
+        Op::Norm(_) => "norm",
+        Op::Value(..) => "value",
     }
 }
 
@@ -479,6 +583,12 @@ fn bench() {
         "res1" => Op::Res1(spread(d.hidden)),
         "v" => Op::GemmV(spread(d.kv_dim())),
         "score" => Op::Score(5, spread(386)),
+        "state" => Op::State(5, (0..n.min(7)).collect()),
+        "soft" => Op::Soft(5, spread(386)),
+        "norm" => Op::Norm(spread(d.heads)),
+        "value" => Op::Value(5, (0..n.min(24)).collect()),
+        "qrope" => Op::Rope(Qk::Q, spread(d.q_dim())),
+        "krope" => Op::Rope(Qk::K, spread(d.kv_dim())),
         "qnorm" => Op::QkNorm(Qk::Q, vec![n % d.heads]),
         "knorm" => Op::QkNorm(Qk::K, vec![n % d.kv_heads]),
         other => panic!("POC_OP={other}"),

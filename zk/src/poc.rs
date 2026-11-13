@@ -59,10 +59,15 @@ use crate::decode::OutOfScope;
 use crate::epilogue::{self, EpilogueCols, fp32_to_bf16_rne};
 use crate::fp32::{self, MulCols};
 use crate::hidden::{self, BUS, HiddenKWalkAir, MIN_HEIGHT, Shape};
+use crate::norm::{self, NormAir};
 use crate::rmsnorm::{self, HiddenRmsNormAir, STREAM_W, STREAM_X, STREAM_Y};
+use crate::rope::{self, RopeAir, RopeRow};
 use crate::silu::silu;
+use crate::soft::{self, SoftAir};
 use crate::stark::{self, FriChoice, HiddenProof, HidingConfig, Val};
+use crate::state::{StateAir, TILE, Tile};
 use crate::table::SILU;
+use crate::value::{self, Block, STREAM_R0, STREAM_R1, ValueAir};
 
 /// BF16 values per chunk.
 const CHUNK_VALUES: usize = 512;
@@ -117,6 +122,15 @@ pub enum R2 {
     QRope,
     /// FlashAttention's scores of a head: one FP32 value per key.
     Score(usize),
+    /// FlashAttention's states of a head: the running maximum and the rescale factor, two FP32
+    /// values per 64-key tile.
+    State(usize),
+    /// FlashAttention's entries of a head: per key, the BF16 probability and the FP32 running sum
+    /// of its lane.
+    Soft(usize),
+    /// FlashAttention's output accumulators of a head after each 16-key block: one FP32 value per
+    /// value of a head row.
+    Acc(usize),
     Fa2Out,
     OProj,
     Res1,
@@ -200,6 +214,9 @@ impl R2 {
             Self::KNorm => "k_norm",
             Self::QRope => "q_rope",
             Self::Score(h) => return format!("L{l}/fa2/{h}/score"),
+            Self::State(h) => return format!("L{l}/fa2/{h}/state"),
+            Self::Soft(h) => return format!("L{l}/fa2/{h}/soft"),
+            Self::Acc(h) => return format!("L{l}/fa2/{h}/acc"),
             Self::Fa2Out => "fa2_out",
             Self::OProj => "o_proj",
             Self::Res1 => "res1",
@@ -308,6 +325,9 @@ impl Dims {
             R2::KNorm => first + 4,
             R2::QRope => first + 5,
             R2::Score(h) => first + 6 + 4 * h,
+            R2::State(h) => first + 8 + 4 * h,
+            R2::Soft(h) => first + 7 + 4 * h,
+            R2::Acc(h) => first + 9 + 4 * h,
             R2::Fa2Out => after,
             R2::OProj => after + 1,
             R2::Res1 => after + 2,
@@ -324,7 +344,7 @@ impl Dims {
     /// The BF16 values of a tensor of R2; 0 for a tensor of other values (`r2_bytes`).
     pub fn r2_values(&self, g: R2) -> usize {
         match g {
-            R2::Score(_) => 0,
+            R2::Score(_) | R2::State(_) | R2::Soft(_) | R2::Acc(_) => 0,
             R2::Gate | R2::Up | R2::Silu | R2::Mul => self.ffn,
             R2::Prev | R2::Rms1 | R2::OProj | R2::Res1 | R2::Rms2 | R2::Down | R2::Res2 => self.hidden,
             R2::QProj | R2::QNorm | R2::QRope | R2::Fa2Out => self.q_dim(),
@@ -336,8 +356,17 @@ impl Dims {
     pub fn r2_bytes(&self, g: R2, keys: usize) -> usize {
         match g {
             R2::Score(_) => 4 * keys,
+            R2::State(_) => 8 * keys.div_ceil(TILE),
+            R2::Soft(_) => 6 * keys,
+            R2::Acc(_) => 4 * self.head_dim * keys.div_ceil(norm::BLOCK),
             g => 2 * self.r2_values(g),
         }
+    }
+
+    /// FlashAttention's c = softmax scale · log2(e), an FP32 pattern (`slices.Dims.scale_log2`):
+    /// 1 / sqrt(head_dim) as a float, times log2(e) in double, as a float.
+    pub fn scale_log2(&self) -> u32 {
+        ((f64::from((1.0 / (self.head_dim as f64).sqrt()) as f32) * std::f64::consts::LOG2_E) as f32).to_bits()
     }
 
     /// The KV head whose key and value rows a head reads.
@@ -379,17 +408,34 @@ pub enum Op {
     GemmV(Vec<usize>),
     /// ("fa2_score", l, head, key): the head's query row against the key rows in R1 or R0.
     Score(usize, Vec<usize>),
+    /// ("rope", l, which, j): value j of the rotated rows; the keys' are the token's key rows in R1.
+    Rope(Qk, Vec<usize>),
+    /// ("fa2_state", l, head, tile): the running maximum and the rescale factor after a tile.
+    State(usize, Vec<usize>),
+    /// ("fa2_soft", l, head, key): a key's probability and its lane's running sum.
+    Soft(usize, Vec<usize>),
+    /// ("fa2_norm", l, head): a head's outputs, its final accumulators over the softmax sum.
+    Norm(Vec<usize>),
+    /// ("fa2_value", l, head, block): the head's accumulators after a block of 16 keys, whose
+    /// value rows are in R1 or R0.
+    Value(usize, Vec<usize>),
 }
 
 impl Op {
     /// The operation's name in the jobs (`poc/zk.py`).
     pub fn parse(name: &str, head: Option<usize>, elements: Vec<usize>) -> Result<Self, Error> {
-        if head.is_some() != (name == "score") {
+        if head.is_some() != matches!(name, "score" | "state" | "soft" | "value") {
             return Err(Error::Statement(format!("operation {name} with head {head:?}")));
         }
         Ok(match name {
             "score" => Self::Score(head.unwrap(), elements),
+            "state" => Self::State(head.unwrap(), elements),
+            "soft" => Self::Soft(head.unwrap(), elements),
+            "norm" => Self::Norm(elements),
+            "value" => Self::Value(head.unwrap(), elements),
             "v" => Self::GemmV(elements),
+            "qrope" => Self::Rope(Qk::Q, elements),
+            "krope" => Self::Rope(Qk::K, elements),
             "rms" if elements.is_empty() => Self::Rms,
             "rms1" if elements.is_empty() => Self::Rms1,
             "gate" => Self::Gemm(Proj::Gate, elements),
@@ -411,7 +457,7 @@ impl Op {
     pub fn elements(&self) -> &[usize] {
         match self {
             Self::Rms | Self::Rms1 => &[],
-            Self::Gemm(_, e) | Self::Silu(e) | Self::Mul(e) | Self::Res(e) | Self::Res1(e) | Self::QkNorm(_, e) | Self::GemmV(e) | Self::Score(_, e) => e,
+            Self::Gemm(_, e) | Self::Silu(e) | Self::Mul(e) | Self::Res(e) | Self::Res1(e) | Self::QkNorm(_, e) | Self::GemmV(e) | Self::Score(_, e) | Self::Rope(_, e) | Self::State(_, e) | Self::Soft(_, e) | Self::Norm(e) | Self::Value(_, e) => e,
         }
     }
 
@@ -428,6 +474,11 @@ impl Op {
             Self::QkNorm(qk, _) => Self::QkNorm(*qk, elements),
             Self::GemmV(_) => Self::GemmV(elements),
             Self::Score(h, _) => Self::Score(*h, elements),
+            Self::Rope(qk, _) => Self::Rope(*qk, elements),
+            Self::State(h, _) => Self::State(*h, elements),
+            Self::Soft(h, _) => Self::Soft(*h, elements),
+            Self::Norm(_) => Self::Norm(elements),
+            Self::Value(h, _) => Self::Value(*h, elements),
         }
     }
 
@@ -507,6 +558,10 @@ pub struct Statement {
     pub r1_key: Cv,
     pub r0_root: Cv,
     pub r0_key: Cv,
+    /// The public RoPE tables of the token's position, one BF16 pattern per value of a head row;
+    /// empty but for Rope.
+    pub cos: Vec<u16>,
+    pub sin: Vec<u16>,
 }
 
 /// The opened part of a flat commitment (R1 or R0): its key and its message.
@@ -630,6 +685,9 @@ fn listed(digests: &[(usize, usize)]) -> Vec<Chunk> {
 
 /// BF16 value j of an opened message.
 fn value(m: &Message, j: usize) -> Result<u16, String> {
+    if 2 * j + 2 > m.len() {
+        return Err(format!("value {j} lies beyond the message of {} bytes", m.len()));
+    }
     let chunk = m.chunk(j / CHUNK_VALUES)?;
     let i = 2 * (j % CHUNK_VALUES);
     Ok(u16::from_le_bytes([chunk[i], chunk[i + 1]]))
@@ -657,12 +715,17 @@ impl Statement {
             Op::QkNorm(qk, e) => (e, qk.heads(d)),
             Op::GemmV(e) => (e, d.kv_dim()),
             Op::Score(_, e) => (e, self.token + 1),
+            Op::Rope(qk, e) => (e, qk.heads(d) * d.head_dim),
+            Op::State(_, e) => (e, (self.token + 1).div_ceil(TILE)),
+            Op::Soft(_, e) => (e, self.token + 1),
+            Op::Norm(e) => (e, d.heads),
+            Op::Value(_, e) => (e, (self.token + 1).div_ceil(norm::BLOCK)),
         }
     }
 
     /// The operation reads or writes key and value rows.
     fn reads_kv(&self) -> bool {
-        matches!(self.op, Op::GemmV(_) | Op::Score(..))
+        matches!(self.op, Op::GemmV(_) | Op::Score(..) | Op::Rope(Qk::K, _) | Op::Value(..))
     }
 
     pub fn check(&self) -> Result<(), Error> {
@@ -686,12 +749,19 @@ impl Statement {
             Op::Gemm(..) | Op::GemmV(_) => {
                 Shape::new(self.dims.w_shape(self.op_w().unwrap()).1, 1, e.len())?;
             }
+            Op::Rope(..) => {
+                let d = self.dims.head_dim;
+                if self.cos.len() != d || self.sin.len() != d || d % 2 != 0 {
+                    return Err(Error::Statement(format!("RoPE tables of {} and {} values for head rows of {d}", self.cos.len(), self.sin.len())));
+                }
+            }
             Op::Score(h, _) => {
                 if *h >= self.dims.heads {
                     return Err(Error::Statement(format!("head {h} of {}", self.dims.heads)));
                 }
                 Shape::new(self.dims.head_dim, 1, e.len())?;
             }
+            Op::State(h, _) | Op::Soft(h, _) | Op::Value(h, _) if *h >= self.dims.heads => return Err(Error::Statement(format!("head {h} of {}", self.dims.heads))),
             Op::Rms | Op::Rms1 if self.tokens < RMS_MIN_TOKENS => {
                 return Err(Error::OutOfScope(format!("RMSNorm's sum over {} tokens takes another reduction tree", self.tokens)));
             }
@@ -775,11 +845,125 @@ impl Statement {
                 }
                 Plan { r1, r0, ..Plan::new(vec![(R2::QRope, q), (R2::Score(*h), halves(e, 1 + e.len()))], None) }
             }
+            Op::Rope(qk, e) => {
+                // the values read, under their positions in the tensor; the outputs: values of
+                // q_rope, or of the token's key rows in R1
+                let mut read = Vec::new();
+                pick(&mut read, self.rope_rows(e).iter().flat_map(|r| [(r.x, r.x), (r.y, r.y)]), 0);
+                let mut plan = Plan::new(vec![(qk.io().1, read)], None);
+                match qk {
+                    Qk::Q => plan.r2.push((R2::QRope, picks(e, 1))),
+                    Qk::K => pick(&mut plan.r1, e.iter().enumerate().map(|(c, &j)| (self.key_value(j), c)), 1),
+                }
+                plan
+            }
+            Op::State(h, e) => {
+                // the halves of the tile's scores (stream 0) and of the states read and written
+                // (stream 1), each under its position in its tensor
+                let (mut scores, mut states) = (Vec::new(), Vec::new());
+                for t in self.tiles(e) {
+                    pick(&mut scores, (2 * TILE * t.index..2 * (TILE * t.index + t.keys)).map(|v| (v, v)), 0);
+                    let read = if t.prev { 4 * t.index + 4..4 * t.index + 6 } else { 0..0 };
+                    pick(&mut states, read.chain(4 * t.index..4 * t.index + 4).map(|v| (v, v)), 1);
+                }
+                Plan::new(vec![(R2::Score(*h), scores), (R2::State(*h), states)], None)
+            }
+            Op::Soft(h, e) => {
+                // per key: its score (stream 0), its tile's maximum and, for a fused add, factor
+                // (stream 1), the sum of the entry before and the entry written (stream 2)
+                let (mut scores, mut states, mut entries) = (Vec::new(), Vec::new(), Vec::new());
+                for key in e.iter().map(|&n| soft::lane(n, self.token + 1)) {
+                    let (n, j) = (key.index, key.index / TILE);
+                    pick(&mut scores, (2 * n..2 * n + 2).map(|v| (v, v)), 0);
+                    pick(&mut states, (4 * j..4 * j + if key.fused { 4 } else { 2 }).map(|v| (v, v)), 1);
+                    let before = key.prev.map_or(0..0, |q| 3 * q + 1..3 * q + 3);
+                    pick(&mut entries, before.chain(3 * n..3 * n + 3).map(|v| (v, v)), 2);
+                }
+                Plan::new(vec![(R2::Score(*h), scores), (R2::State(*h), states), (R2::Soft(*h), entries)], None)
+            }
+            Op::Norm(e) => {
+                // per head k: its final accumulators (stream 1 + 2k) and lane sums (stream 2 + 2k);
+                // the outputs, the heads' rows of one tensor (stream 0)
+                let (n, mut r2, mut out) = (d.head_dim, Vec::new(), Vec::new());
+                for (k, h) in e.iter().map(|&h| norm::head(h, self.token + 1)).enumerate() {
+                    let (mut acc, mut sums) = (Vec::new(), Vec::new());
+                    pick(&mut acc, (2 * n * h.block..2 * n * (h.block + 1)).map(|v| (v, v)), 1 + 2 * k);
+                    pick(&mut sums, h.lanes.iter().flatten().flat_map(|&q| [3 * q + 1, 3 * q + 2]).map(|v| (v, v)), 2 + 2 * k);
+                    r2.extend([(R2::Acc(h.head), acc), (R2::Soft(h.head), sums)]);
+                    pick(&mut out, (n * h.head..n * (h.head + 1)).map(|v| (v, v)), 0);
+                }
+                r2.push((R2::Fa2Out, out));
+                Plan::new(r2, None)
+            }
+            Op::Value(h, e) => {
+                // the keys' probabilities (stream 1) and the factor (stream 2), once per row of the
+                // element; the accumulators before and after (stream 0); the value rows in R1, R0
+                let n = d.head_dim;
+                let (mut probs, mut factors, mut acc) = (Vec::new(), Vec::new(), Vec::new());
+                let mut plan = Plan::default();
+                for b in self.blocks(*h, e) {
+                    let at = 4 * (b.index / 4) + 2;
+                    for _ in 0..n {
+                        pick(&mut probs, (0..b.keys).map(|i| 3 * (norm::BLOCK * b.index + i)).map(|v| (v, v)), 1);
+                        pick(&mut factors, (if b.rescale { at..at + 2 } else { 0..0 }).map(|v| (v, v)), 2);
+                    }
+                    let before = b.prev.map_or(0..0, |p| 2 * n * p..2 * n * (p + 1));
+                    pick(&mut acc, before.chain(2 * n * b.index..2 * n * (b.index + 1)).map(|v| (v, v)), 0);
+                    for &(stream, at) in &b.rows {
+                        pick(if stream == STREAM_R0 { &mut plan.r0 } else { &mut plan.r1 }, (at..at + n).map(|v| (v, v)), stream);
+                    }
+                }
+                plan.r2.push((R2::Soft(*h), probs));
+                if !factors.is_empty() {
+                    plan.r2.push((R2::State(*h), factors));
+                }
+                plan.r2.push((R2::Acc(*h), acc));
+                plan
+            }
             Op::Silu(e) => Plan::new(vec![(R2::Gate, picks(e, 0)), (R2::Silu, picks(e, 1))], None),
             Op::Mul(e) => Plan::new(vec![(R2::Silu, picks(e, 0)), (R2::Up, picks(e, 1)), (R2::Mul, picks(e, 2))], None),
             Op::Res(e) => Plan::new(vec![(R2::Res1, picks(e, 0)), (R2::Down, picks(e, 1)), (R2::Res2, picks(e, 2))], None),
             Op::Res1(e) => Plan::new(vec![(R2::Prev, picks(e, 0)), (R2::OProj, picks(e, 1)), (R2::Res1, picks(e, 2))], None),
         }
+    }
+
+    /// The tiles `e` of the token's keys: tile j holds the keys 64j .. min(64j + 64, token + 1),
+    /// and every tile but the last one has one processed before it (tiles go last to first).
+    fn tiles(&self, e: &[usize]) -> Vec<Tile> {
+        let keys = self.token + 1;
+        e.iter().map(|&j| Tile { index: j, keys: TILE.min(keys.saturating_sub(TILE * j)), prev: j + 1 < keys.div_ceil(TILE) }).collect()
+    }
+
+    /// The blocks `e` of head h's keys, with where each key's value row is: R0 for a cached
+    /// position, else R1, as BF16 values of the message.
+    fn blocks(&self, h: usize, e: &[usize]) -> Vec<Block> {
+        let place = |key: usize| {
+            let (cached, offset) = self.kv_row(true, self.dims.kv_group(h), key);
+            (if cached { STREAM_R0 } else { STREAM_R1 }, offset / 2)
+        };
+        let block = |&b: &usize| {
+            let block = value::block(b, self.token + 1);
+            Block { rows: (0..block.keys).map(|i| place(norm::BLOCK * b + i)).collect(), ..block }
+        };
+        e.iter().map(block).collect()
+    }
+
+    /// The rows of the RoPE circuit for the values `e`: value j of the tensor of head rows is
+    /// value j mod D of its row, rotated with the row's value D/2 further or back.
+    fn rope_rows(&self, e: &[usize]) -> Vec<RopeRow> {
+        let d = self.dims.head_dim;
+        let row = |&j: &usize| {
+            let (i, first) = (j % d, j - j % d);
+            RopeRow { cos: self.cos[i], sin: rope::sine(self.sin[i], i, d), x: j, y: first + rope::partner(i, d) }
+        };
+        e.iter().map(row).collect()
+    }
+
+    /// The index in R1, as a BF16 value, of value j of the token's key rows of a layer (value
+    /// j mod D of KV head j / D).
+    pub fn key_value(&self, j: usize) -> usize {
+        let d = self.dims.head_dim;
+        self.kv_row(false, j / d, self.token).1 / 2 + j % d
     }
 
     /// The tensors of R2 the statement opens.
@@ -888,6 +1072,11 @@ impl Statement {
             Op::Gemm(proj, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.r2_values(proj.io().0), m: 1, n: e.len() }, fp32: false }),
             Op::GemmV(e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.hidden, m: 1, n: e.len() }, fp32: false }),
             Op::Score(_, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.head_dim, m: 1, n: e.len() }, fp32: true }),
+            Op::Rope(_, e) => PocAir::Rope(RopeAir { rows: self.rope_rows(e) }),
+            Op::State(_, e) => PocAir::State(StateAir { tiles: self.tiles(e), scale: d.scale_log2() }),
+            Op::Soft(_, e) => PocAir::Soft(SoftAir { keys: e.iter().map(|&n| soft::lane(n, self.token + 1)).collect(), scale: d.scale_log2() }),
+            Op::Norm(e) => PocAir::Norm(NormAir { heads: e.iter().map(|&h| norm::head(h, self.token + 1)).collect(), dim: d.head_dim }),
+            Op::Value(h, e) => PocAir::Value(ValueAir { blocks: self.blocks(*h, e), dim: d.head_dim }),
             Op::Silu(e) => PocAir::Point(PointAir { kind: Kind::Silu, n: e.len() }),
             Op::Mul(e) => PocAir::Point(PointAir { kind: Kind::Mul, n: e.len() }),
             Op::Res(e) | Op::Res1(e) => PocAir::Point(PointAir { kind: Kind::Add, n: e.len() }),
@@ -926,6 +1115,8 @@ impl Statement {
             let b: Vec<&[u16]> = b.iter().map(Vec::as_slice).collect();
             hidden::kwalk_trace::<Val>(&a, &b, height)
         };
+        // an FP32 value of a tensor of R2 from its two halves
+        let fp32 = |t: usize, v: usize| Ok::<u32, Error>(u32::from(at(t, v)?) | u32::from(at(t, v + 1)?) << 16);
         // the output tensor, and (index, committed, computed) of every output
         let out = tensors.len() - 1;
         let mut what = tensors[out].name(l);
@@ -963,6 +1154,83 @@ impl Statement {
                 let outputs = e.iter().zip(&results).map(|(&n, &r)| Ok((n, committed(n)?, r)));
                 (trace, outputs.collect::<Result<_, Error>>()?)
             }
+            (Op::Rope(qk, e), PocAir::Rope(air)) => {
+                let inputs: Vec<(u16, u16)> = air.rows.iter().map(|r| Ok((at(0, r.x)?, at(0, r.y)?))).collect::<Result<_, Error>>()?;
+                let (trace, results) = air.trace::<Val>(&inputs)?;
+                let committed = |j: usize| match qk {
+                    Qk::Q => at(1, j),
+                    Qk::K => Ok(flat(false, self.key_value(j), 1)?[0]),
+                };
+                if *qk == Qk::K {
+                    what = format!("L{l}'s key rows of token {} in R1", self.token);
+                }
+                let outputs = e.iter().zip(&results).map(|(&j, &r)| Ok((j, committed(j)?.into(), r.into())));
+                (trace, outputs.collect::<Result<_, Error>>()?)
+            }
+            (Op::State(..), PocAir::State(air)) => {
+                let inputs = air.tiles.iter().map(|t| {
+                    let scores = (0..t.keys).map(|i| fp32(0, 2 * (TILE * t.index + i))).collect::<Result<Vec<u32>, Error>>()?;
+                    Ok((scores, if t.prev { Some(fp32(1, 4 * t.index + 4)?) } else { None }))
+                });
+                let (trace, states) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let mut outputs = Vec::new();
+                for (t, (mx, r)) in air.tiles.iter().zip(states) {
+                    outputs.extend([(2 * t.index, fp32(1, 4 * t.index)?, mx), (2 * t.index + 1, fp32(1, 4 * t.index + 2)?, r)]);
+                }
+                (trace, outputs)
+            }
+            (Op::Soft(..), PocAir::Soft(air)) => {
+                let inputs = air.keys.iter().map(|key| {
+                    let (n, j) = (key.index, key.index / TILE);
+                    let r = if key.fused { fp32(1, 4 * j + 2)? } else { 0 };
+                    Ok((fp32(0, 2 * n)?, fp32(1, 4 * j)?, r, key.prev.map(|q| fp32(2, 3 * q + 1)).transpose()?))
+                });
+                let (trace, entries) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let mut outputs = Vec::new();
+                for (key, (p16, l)) in air.keys.iter().zip(entries) {
+                    let n = key.index;
+                    outputs.extend([(n, at(2, 3 * n)?.into(), p16.into()), (n, fp32(2, 3 * n + 1)?, l)]);
+                }
+                (trace, outputs)
+            }
+            (Op::Norm(_), PocAir::Norm(air)) => {
+                let n = air.dim;
+                let inputs = air.heads.iter().enumerate().map(|(k, h)| {
+                    let acc = (0..n).map(|i| fp32(2 * k, 2 * (n * h.block + i))).collect::<Result<Vec<u32>, Error>>()?;
+                    let mut lanes = [None; norm::LANES];
+                    for (lane, key) in lanes.iter_mut().zip(h.lanes) {
+                        *lane = key.map(|q| fp32(2 * k + 1, 3 * q + 1)).transpose()?;
+                    }
+                    Ok((acc, lanes))
+                });
+                let (trace, rows) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let mut outputs = Vec::new();
+                for (h, row) in air.heads.iter().zip(rows) {
+                    for (i, y) in row.into_iter().enumerate() {
+                        outputs.push((n * h.head + i, at(out, n * h.head + i)?.into(), y.into()));
+                    }
+                }
+                (trace, outputs)
+            }
+            (Op::Value(..), PocAir::Value(air)) => {
+                // the tensors: the entries, the states if a block rescales, the accumulators
+                let n = air.dim;
+                let inputs = air.blocks.iter().map(|b| {
+                    let acc = b.prev.map(|p| (0..n).map(|i| fp32(out, 2 * (n * p + i))).collect::<Result<Vec<u32>, Error>>()).transpose()?;
+                    let r = if b.rescale { Some(fp32(1, 4 * (b.index / 4) + 2)?) } else { None };
+                    let p = (0..b.keys).map(|i| at(0, 3 * (norm::BLOCK * b.index + i))).collect::<Result<Vec<u16>, Error>>()?;
+                    let v = b.rows.iter().map(|&(stream, at)| flat(stream == STREAM_R0, at, n)).collect::<Result<Vec<_>, Error>>()?;
+                    Ok(value::Inputs { acc, r, p, v })
+                });
+                let (trace, after) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let mut outputs = Vec::new();
+                for (b, acc) in air.blocks.iter().zip(after) {
+                    for (i, y) in acc.into_iter().enumerate() {
+                        outputs.push((n * b.index + i, fp32(out, 2 * (n * b.index + i))?, y));
+                    }
+                }
+                (trace, outputs)
+            }
             (Op::Silu(e) | Op::Mul(e) | Op::Res(e) | Op::Res1(e), PocAir::Point(air)) => {
                 let inputs: Vec<(u16, u16)> = e.iter().map(|&j| Ok((at(0, j)?, if out > 1 { at(1, j)? } else { 0 }))).collect::<Result<_, Error>>()?;
                 let (trace, results) = air.trace::<Val>(&inputs)?;
@@ -986,10 +1254,12 @@ impl Statement {
         if self.op.whole() {
             return self.op_trace(o)?.1.map(|()| vec![]);
         }
-        let mut out = vec![];
+        let (mut out, tensors) = (vec![], self.tensors());
         for &e in self.op.elements() {
             let one = Statement { op: self.op.with_elements(vec![e]), ..self.clone() };
-            match one.op_trace(o) {
+            // the tensors of R2 this element reads, among the statement's
+            let r2 = one.tensors().iter().map(|g| o.r2[tensors.iter().position(|t| t == g).expect("an element's tensors are the statement's")].clone()).collect();
+            match one.op_trace(&Opened { r2, ..o.clone() }) {
                 Ok((_, Ok(()))) => {}
                 Ok((_, Err(err))) | Err(err @ Error::OutOfScope(_)) => out.push((e, err)),
                 Err(err) => return Err(err),
@@ -1166,6 +1436,11 @@ pub enum PocAir {
     Rms(HiddenRmsNormAir),
     KWalk(HiddenKWalkAir),
     Point(PointAir),
+    Rope(RopeAir),
+    State(StateAir),
+    Soft(SoftAir),
+    Norm(NormAir),
+    Value(ValueAir),
     Open(OpenAir),
 }
 
@@ -1175,6 +1450,11 @@ macro_rules! each_air {
             PocAir::Rms($a) => $e,
             PocAir::KWalk($a) => $e,
             PocAir::Point($a) => $e,
+            PocAir::Rope($a) => $e,
+            PocAir::State($a) => $e,
+            PocAir::Soft($a) => $e,
+            PocAir::Norm($a) => $e,
+            PocAir::Value($a) => $e,
             PocAir::Open($a) => $e,
         }
     };

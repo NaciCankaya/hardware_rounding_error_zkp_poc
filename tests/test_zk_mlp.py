@@ -136,6 +136,11 @@ def test_layouts(r1_kv, tmp_path):
         specs += [("rms", l, 1) for l in (0, 35)] + [("gemm", l, p, 5) for l in (0, 35) for p in ("q", "k", "o")]
         specs += [("qk_norm", l, w, 7) for l in (0, 35) for w in ("q", "k")] + [("res", l, 1, 9) for l in (0, 1, 35)]
         specs += [("gemm", l, "v", n) for l in (0, 35) for n in (5, 1023)] + [("fa2_score", l, h, n) for l in (0, 35) for h in (0, 31) for n in sorted({0, t})]
+        specs += [("rope", l, w, j) for l in (0, 35) for w, j in (("q", 3), ("q", 67), ("q", 4095), ("k", 5), ("k", 1023))]
+        specs += [("fa2_state", l, h, j) for l in (0, 35) for h in (0, 31) for j in sorted({0, t // 64})]
+        specs += [("fa2_soft", l, h, n) for l in (0, 35) for h in (0, 31) for n in sorted({0, t})]
+        specs += [("fa2_norm", l, h) for l in (0, 35) for h in (0, 31)]
+        specs += [("fa2_value", l, h, b) for l in (0, 35) for h in (0, 31) for b in sorted({0, t // 16})]
         batches = [{**zk._batch(tok, op, layer, ss, roots, "none.bin"), "witness": "none.json"} for op, layer, ss in zk.groups(tok, specs)]
         bad = json.loads(json.dumps(batches))
         for b in bad:

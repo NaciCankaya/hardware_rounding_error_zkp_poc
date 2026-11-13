@@ -296,9 +296,9 @@ elements 6.1 s at 4.5 GB peak memory, 8 `down` 6.1 s at 4.5 GB, 64 `silu` 1.8 s 
 at 114 FRI queries dominates it. FRI has blowup 4, 114 queries and 16 bits of grinding: 128 bits
 proven security for every operation at its cap.
 
-### Attention block (in progress)
+### Attention block
 
-The same statement, batching and proof system cover these elements of the attention block:
+The same statement, batching and proof system cover every element of the attention block:
 
 | Element | Operation | Cap per proof |
 |---|---|---|
@@ -306,23 +306,40 @@ The same statement, batching and proof system cover these elements of the attent
 | `("gemm", l, "q" \| "k" \| "o", n)` | K-walk and BF16 epilogue | 32, 32, 16 |
 | `("gemm", l, "v", n)` | the same; the output is a value of the token's rows in R1 | 32 |
 | `("qk_norm", l, "q" \| "k", h)` | RMSNorm over one head row of 128 values | one row |
+| `("rope", l, "q" \| "k", j)` | two BF16 products with the public cosine and sine, and their sum; the keys' output is a value of the token's rows in R1 | 64 |
 | `("fa2_score", l, h, n)` | K-walk of 8 block FMAs, FP32 result | 64 keys of one head |
+| `("fa2_state", l, h, tile)` | the running maximum over the tile's scores and the tile before; the rescale factor MUFU.EX2((prev − max) · c) | 32 tiles of one head |
+| `("fa2_soft", l, h, n)` | the probability MUFU.EX2(fma(score, c, −max · c)), its BF16 rounding, and the lane's running sum (an add, or fused with the rescale) | 48 keys of one head |
+| `("fa2_value", l, h, block)` | per output value: the rescale of the accumulator and one block FMA over the block's 16 probabilities and value-row entries | 8 blocks of one head |
+| `("fa2_norm", l, h)` | the softmax sum (three FP32 adds), MUFU.RCP, and 128 products rounded to BF16 | 16 heads |
 | `("res", l, 1, j)` | residual add | 64 |
 
-- **R1 and R0 inside the proof:** `v` and `fa2_score` open the round-one commitment, and the earlier
+- **R1 and R0 inside the proof:** `v`, the keys' `rope`, `fa2_score` and `fa2_value` open the round-one commitment, and the earlier
   request's for cached positions: chunks of the one message with their paths to the public root, in
   the same opening circuit. Their statement also names the roots and key commitments of R1 and R0,
   the token's position, the request's tokens and the context length, which fix where the rows are.
-  In the protocol variant without key and value rows in round one (`r1_kv: false`) the two keep the
-  placeholder.
+  In the protocol variant without key and value rows in round one (`r1_kv: false`) the four keep
+  the placeholder.
 - **FP32 values:** a score reaches the opening circuit as the two 16-bit halves of its pattern.
-- **Rejected,** besides the MLP's list: QK-norm over fewer than 16 head rows (tokens × heads).
-- **Still on the placeholder:** `rope`, `fa2_state`, `fa2_soft`, `fa2_value`, `fa2_norm`, the last
-  layer's `res2`, `final_norm`, `lm_head`, `embed` and the layer-0 checks. FlashAttention's softmax
-  needs MUFU.EX2 and MUFU.RCP; `research/ex2_datapath.py` and `research/rcp_datapath.py` give both as
-  a small ROM with one quadratic interpolation and check them against the measured tables on every
-  input (0 of 4,278,190,082 non-NaN inputs differ for EX2, 0 of 2,113,929,217 positive normal inputs
-  with a normal result for RCP).
+- **RoPE's constants:** the statement carries the public cosine and sine of the token's position;
+  the sign of the rotated value is moved into the sine, which is exact for every value but NaN.
+- **Rejected,** besides the MLP's list: QK-norm over fewer than 16 head rows (tokens × heads), and
+  a NaN in a head row that RoPE reads.
+- **MUFU.EX2 and MUFU.RCP** are a small ROM with one quadratic interpolation each (`zk/src/ex2.rs`,
+  `zk/src/rcp.rs`), as MUFU.RSQ is. `research/ex2_datapath.py` and `research/rcp_datapath.py` check
+  the closed forms against the measured tables on every input (0 of 4,278,190,082 non-NaN inputs
+  differ for EX2, 0 of 2,113,929,217 positive normal inputs with a normal result for RCP).
+- **The fused multiply-add** (`zk/src/fma.rs`) rounds once, as the hardware does. `fma32` of
+  `poc/bf16.py` evaluates it in float64, which rounds twice where the float64 sum is not exact
+  (`double_rounding` in `zk/tests/fma.rs` has such an input); on the softmax's exponent the two
+  agree. Its operands and results must be ±0 or normal numbers.
+- **The running maximum** compares FP32 values as integers; a candidate that is infinite or NaN is
+  rejected. If a tile's maximum is a zero and zeros of both signs attain it, the first is kept.
+- **The output accumulation** rejects an accumulator that is subnormal or NaN after its rescale
+  (the block FMA takes ±0, normal numbers and ±inf), and **the final division** a softmax sum
+  that is not a positive normal number (for a zero sum the PoC divides by 1).
+- **Still on the placeholder,** outside the attention block: the last layer's `res2`,
+  `final_norm`, `lm_head`, `embed` and the layer-0 checks.
 
 Measured on the test vectors' honest run, the first batch of each operation per token, one batch
 at a time on 12 cores (Intel Xeon Platinum 8480CL):

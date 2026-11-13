@@ -8,10 +8,12 @@
 //! {"dims": {"layers", "hidden", "ffn", "heads", "kv_heads", "head_dim", "kv_rows"},   poc::Dims
 //!  "tokens": M, "token": t, "ctx": C,                                        the request's tokens, the challenged
 //!                                                                            position, the cached context's length
+//!  "scale": c,                                                               the softmax's c, an FP32 pattern
 //!  "batches": [{"layer": l,
 //!               "op": "rms" | "gate" | "up" | "down" | "silu" | "mul" | "res" | "rms1" | "q" | "k" | "v" | "o"
-//!                     | "qnorm" | "knorm" | "res1" | "score",                `poc::Op::parse`
-//!               "head": h,                                                   score only
+//!                     | "qnorm" | "knorm" | "res1" | "score" | "qrope" | "krope" | "state" | "soft" | "norm" | "value",   `poc::Op::parse`
+//!               "head": h,                                                   score, state, soft, value
+//!               "rope": {"cos": [...], "sin": [...]},                        qrope, krope: the position's tables
 //!               "elements": [...],                                           none for rms and rms1
 //!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them
 //!                         "R1", "R1key", "R0", "R0key"},                     if the batch reads them
@@ -64,6 +66,9 @@ pub struct Jobs {
     pub token: usize,
     #[serde(default)]
     pub ctx: usize,
+    /// FlashAttention's c as the PoC has it, an FP32 pattern (`poc::Dims::scale_log2`).
+    #[serde(default)]
+    pub scale: Option<u32>,
     pub batches: Vec<Batch>,
 }
 
@@ -74,6 +79,9 @@ pub struct Batch {
     /// The head of an operation on one head's tensors.
     #[serde(default)]
     pub head: Option<usize>,
+    /// The RoPE tables of the token's position, for the RoPE operations.
+    #[serde(default)]
+    pub rope: Option<RopeTables>,
     #[serde(default)]
     pub elements: Vec<usize>,
     pub roots: Roots,
@@ -81,6 +89,12 @@ pub struct Batch {
     pub proof: PathBuf,
     #[serde(default)]
     pub witness: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+pub struct RopeTables {
+    pub cos: Vec<u16>,
+    pub sin: Vec<u16>,
 }
 
 #[derive(Deserialize)]
@@ -195,9 +209,14 @@ impl Batch {
             r1_key: flat(&self.roots.r1_key)?,
             r0_root: flat(&self.roots.r0)?,
             r0_key: flat(&self.roots.r0_key)?,
+            cos: self.rope.as_ref().map_or(vec![], |r| r.cos.clone()),
+            sin: self.rope.as_ref().map_or(vec![], |r| r.sin.clone()),
         };
         st.check()?;
         let (d, l) = (&st.dims, st.layer);
+        if jobs.scale.is_some_and(|c| c != d.scale_log2()) {
+            return Err(Error::Statement(format!("the softmax's c is {:#010x}, the PoC's {:#010x}", d.scale_log2(), jobs.scale.unwrap())));
+        }
         if (self.layout.r2_groups, self.layout.w_groups) != (d.r2_groups(), d.w_groups()) {
             return Err(Error::Statement(format!(
                 "the PoC's R2 and W have {} and {} tensors, the statement's {} and {}",
