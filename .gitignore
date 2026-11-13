@@ -17,6 +17,7 @@ local.env
 /build/
 /logs/
 /attack/
+/export/
 __pycache__/
 *.pyc
 *.nbi
