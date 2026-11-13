@@ -8,23 +8,27 @@ and ("res", l, 2, j) except in the last layer (its output is R1's `hidden`).  Of
 for cached positions, R0.  Every other element keeps the placeholder
 (poc/placeholder.py).
 
-One proof covers a *batch*: covered elements of one operation in one layer of one token (and, for the
-scores, one head), in challenge order, at most CAPS[operation] of them (an RMSNorm row or a QK-norm
-head row is one batch).  The verifier forms the batches
-itself from the challenge (`groups`); the prover has no say.  A proof opens every input and output
-inside the circuit, from the roots and key commitments of W, R2 and, where read, R1 and R0, and reveals
-nothing else.
+A *batch* is one statement: covered elements of one operation in one layer of one token (and, for
+FlashAttention's per-head tensors, one head), in challenge order, at most CAPS[operation] of them (an
+RMSNorm row or a QK-norm head row is one batch).  Batches share proofs: poc-zk puts the batches of a
+token into *bundles*, in the order of their layers, each up to BUNDLE["rows"] BLAKE3 compressions and
+BUNDLE["parts"] batches (zk/src/job.rs, `plan`), and one proof covers a bundle.  The verifier forms
+the batches (`groups`) and the bundles itself from the challenge; the prover has no say.  A proof
+opens every input and output inside the circuit, from the roots and key commitments of W, R2 and,
+where read, R1 and R0, and reveals nothing else.
 
   prove_token    writes the covered elements' witnesses (their placeholder openings) as job files, runs
                  `poc-zk prove`, and replaces each covered element's proof by {"system": "zk", "batch":
-                 i}; the proof itself is <run>/proofs/zk_<t>/<i>.bin.  An element that cannot be proven
+                 i}; the proof of its bundle is <run>/proofs/zk_<t>/<j>.bin, j the bundle's first
+                 batch.  An element that cannot be proven
                  (outside the circuits' scope, such as a NaN input of RMSNorm or two NaN operands of the
                  product or the residual add, or a relation that does not hold) gets {"system": "zk", "batch": i, "error": reason} and fails
                  verification; the other elements of its batch are proven without it.
   verify_token   builds the statements from public data only (the challenge, the roots) and runs
                  `poc-zk verify`.
 
-The run config may set "zk_caps" ({operation: cap}) to change CAPS; prover and verifier read it there.
+The run config may set "zk_caps" ({operation: cap}) to change CAPS and "zk_bundle" ({"rows", "parts"})
+to change BUNDLE; prover and verifier read them there.  {"rows": 0, "parts": 1} is one proof per batch.
 """
 import json
 import os
@@ -40,6 +44,9 @@ from . import config
 CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64,
         "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64,
         "qrope": 64, "krope": 64, "state": 32, "soft": 48, "norm": 16, "value": 8}
+
+# The most a bundle holds, as zk/src/job.rs has it (`BUNDLE`): compressions of its openings, batches.
+BUNDLE = {"rows": 4096, "parts": 32}
 
 
 def operation(tok, spec):
@@ -139,14 +146,16 @@ def _opening(o):
             "top": _chunk(o["top"]) if o.get("top") is not None else None}
 
 
-def _run(cmd, tok, batches, where):
-    """`poc-zk cmd` on the batches of one token, its job file in `where`; returns its results."""
+def _run(cmd, tok, batches, where, bundle=None):
+    """`poc-zk cmd` on the batches of one token, its job file in `where`; returns its results, one per
+    batch.  bundle: the caps of a bundle, if not BUNDLE."""
     if not os.path.exists(config.ZK):
         raise FileNotFoundError(f"{config.ZK} not found: build it with `cargo build --release` in zk/, or set POC_ZK")
     path = os.path.join(where, f"{cmd}.json")
     with open(path, "w") as f:
         scale = int(np.float32(tok.c).view(np.uint32))                                      # the softmax's c, an FP32 pattern
-        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "scale": scale, "batches": batches}, f)
+        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "scale": scale,
+                   "bundle": {**BUNDLE, **(bundle or {})}, "batches": batches}, f)
     p = subprocess.run([config.ZK, cmd, path, "--workers", str(config.ZK_WORKERS)], stdout=subprocess.PIPE, text=True)
     if p.returncode:
         raise RuntimeError(f"poc-zk {cmd} exited with {p.returncode}")
@@ -179,7 +188,7 @@ def prove_token(run, cfg, tok, proofs, cmd="prove"):
                     json.dump({"elements": elements}, f)
                 jobs.append({**_batch(tok, op, layer, specs, by_spec[specs[0]][0]["roots"], os.path.join(out_dir, f"{i}.bin")),
                              "witness": f"{i}.json"})
-            results = _run(cmd, tok, jobs, tmp)
+            results = _run(cmd, tok, jobs, tmp, cfg.get("zk_bundle"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     out, failed = [], []
@@ -196,10 +205,12 @@ def prove_token(run, cfg, tok, proofs, cmd="prove"):
             failed.append({"element": list(s), "kind": why["kind"], "reason": why["reason"]})
             out.append((st, {"system": "zk", "batch": i, "error": f"{why['kind']}: {why['reason']}"}))
     unproven = {tuple(f["element"]) for f in failed}
+    # a bundle's time and proof size are with its first proven batch
     done = [{"op": op, "layer": layer, "elements": len(specs), "proven": sum(s not in unproven for s in specs),
-             "seconds": r["seconds"], "proof_bytes": r.get("proof_bytes", 0)} for (op, layer, specs), r in zip(batches, results)]
+             "bundle": r.get("bundle"), "seconds": r["seconds"], "proof_bytes": r.get("proof_bytes", 0)}
+            for (op, layer, specs), r in zip(batches, results)]
     return out, {"elements": len(where), "proven": len(where) - len(failed), "failed": failed, "batches": done,
-                 "seconds": time.time() - t0}
+                 "proofs": sum(b["proof_bytes"] > 0 for b in done), "seconds": time.time() - t0}
 
 
 def verify_token(run, cfg, tok, specs, roots, proofs):
@@ -220,13 +231,18 @@ def verify_token(run, cfg, tok, specs, roots, proofs):
                 out[s] = (False, f"not proven: {p['error']}")
             else:
                 proven.append(s)
-        if proven:
-            jobs.append(_batch(tok, op, layer, proven, roots, os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}", f"{i}.bin"))))
-            members.append(proven)
-    if jobs:
+        # every batch of the challenge takes its place in the bundles, with the elements the prover
+        # proved; the layout is that of all its challenged elements
+        job = _batch(tok, op, layer, batch, roots, os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}", f"{i}.bin")))
+        job["challenge"] = job["elements"]
+        job["elements"] = [e for e in map(_index, proven) if e is not None]
+        job["absent"] = not proven
+        jobs.append(job)
+        members.append(proven)
+    if any(members):
         tmp = tempfile.mkdtemp(prefix="zk_verify_")
         try:
-            results = _run("verify", tok, jobs, tmp)
+            results = _run("verify", tok, jobs, tmp, cfg.get("zk_bundle"))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         for r, batch in zip(results, members):

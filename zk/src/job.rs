@@ -1,6 +1,6 @@
 //! Jobs of the command line (`main.rs`, written by `poc/zk.py`): one challenged token's
 //! statements as JSON, the prover's witness as the PoC's own openings, one proof file per
-//! statement.
+//! bundle of statements.
 //!
 //! A job file:
 //!
@@ -9,18 +9,22 @@
 //!  "tokens": M, "token": t, "ctx": C,                                        the request's tokens, the challenged
 //!                                                                            position, the cached context's length
 //!  "scale": c,                                                               the softmax's c, an FP32 pattern
+//!  "bundle": {"rows": R, "parts": P},                                        the caps of `plan`; default `BUNDLE`
 //!  "batches": [{"layer": l,
 //!               "op": "rms" | "gate" | "up" | "down" | "silu" | "mul" | "res" | "rms1" | "q" | "k" | "v" | "o"
 //!                     | "qnorm" | "knorm" | "res1" | "score" | "qrope" | "krope" | "state" | "soft" | "norm" | "value",   `poc::Op::parse`
 //!               "head": h,                                                   score, state, soft, value
 //!               "rope": {"cos": [...], "sin": [...]},                        qrope, krope: the position's tables
 //!               "elements": [...],                                           none for rms and rms1
+//!               "challenge": [...],                                          verify: the challenged elements, if more
+//!               "absent": bool,                                              verify: the prover gave no proof of it
 //!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them
 //!                         "R1", "R1key", "R0", "R0key"},                     if the batch reads them
 //!               "layout": {"r2_groups", "w_groups",
 //!                          "index": {"R2": {tensor: index}, "W": {tensor: index}},
 //!                          "flat": {"R1" | "R0": {"bytes", "leaves": [[group, leaf, offset]]}}},
-//!               "proof": path,                                               written by prove, read by verify
+//!               "proof": path,                                               of a bundle's first batch: written by
+//!                                                                            prove, read by verify
 //!               "witness": path}]}                                           prove only
 //! ```
 //!
@@ -38,10 +42,13 @@
 //! A path lists the sibling chaining values from the chunk up, `null` where the node is
 //! carried up. Paths in a job file are relative to its directory.
 //!
-//! `prove` excludes the elements that cannot be proven each on their own
-//! (`Statement::exclusions`) and proves the others; `check` does the same but stops before
-//! the proof; `verify` takes the elements the proof is for. Each gives one JSON result per
-//! batch.
+//! A batch is one statement. Batches share proofs (`bundle.rs`): `plan` puts them into
+//! bundles, from the challenge alone, so that the verifier forms the bundles the prover
+//! formed. `prove` excludes the elements that cannot be proven each on their own
+//! (`Statement::exclusions`), and proves what is left of a bundle's batches in one proof;
+//! `check` does the same but stops before the proof; `verify` takes, for every batch, the
+//! elements the proof is for, or that the prover gave none (`absent`). Each gives one JSON
+//! result per batch.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,8 +61,21 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::b3tree::{Cv, Message, cv_of};
+use crate::bundle::{self, Bundle};
 use crate::poc::{self, Dims, Error, Flat, Op, Opened, Statement, Weights};
 use crate::stark::{self, HIDDEN_FRI, HiddenProof};
+
+/// The most a bundle holds (`plan`): compressions of its openings, and statements.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct Caps {
+    pub rows: usize,
+    pub parts: usize,
+}
+
+/// The caps of a job file that names none: the openings of the largest batches of
+/// `poc/zk.py` (4,096 rows), and as many operation AIRs as add about as many columns as the
+/// openings have.
+pub const BUNDLE: Caps = Caps { rows: 4096, parts: 32 };
 
 #[derive(Deserialize)]
 pub struct Jobs {
@@ -69,6 +89,9 @@ pub struct Jobs {
     /// FlashAttention's c as the PoC has it, an FP32 pattern (`poc::Dims::scale_log2`).
     #[serde(default)]
     pub scale: Option<u32>,
+    /// The caps of a bundle; `BUNDLE` if none.
+    #[serde(default)]
+    pub bundle: Option<Caps>,
     pub batches: Vec<Batch>,
 }
 
@@ -84,6 +107,12 @@ pub struct Batch {
     pub rope: Option<RopeTables>,
     #[serde(default)]
     pub elements: Vec<usize>,
+    /// The challenged elements, where `elements` are only those the prover could prove.
+    #[serde(default)]
+    pub challenge: Option<Vec<usize>>,
+    /// The prover gave no proof of the batch: it only has its place in the bundles.
+    #[serde(default)]
+    pub absent: bool,
     pub roots: Roots,
     pub layout: Layout,
     pub proof: PathBuf,
@@ -369,127 +398,274 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, Error>, kind: fn(String) -> Error) -
     })
 }
 
-/// Proves batch i: its elements less those that cannot be proven each on their own.
-pub fn prove_batch(jobs: &Jobs, dir: &Path, i: usize) -> Value {
-    prove_or_check(jobs, dir, i, true)
+/// The bundles of the batches: lists of batch indices, each proven by one proof
+/// (`bundle.rs`), which is the `proof` of the first batch of the list.
+///
+/// The verifier must form the prover's bundles without knowing what the prover could
+/// prove, so they follow from the challenge alone: the batches in the order of their layers,
+/// each with the compressions of its openings on all its challenged elements. A batch joins
+/// the bundle before it unless that would exceed the caps; a batch whose statement cannot
+/// be built is a bundle of its own. What the prover cannot prove later only leaves its
+/// bundle.
+pub fn plan(jobs: &Jobs) -> Vec<Vec<usize>> {
+    plan_sized(jobs).into_iter().map(|(list, _)| list).collect()
 }
 
-/// Batch i as `prove_batch` takes it, with every check of the prover, but no proof.
-pub fn check_batch(jobs: &Jobs, dir: &Path, i: usize) -> Value {
-    prove_or_check(jobs, dir, i, false)
-}
-
-fn prove_or_check(jobs: &Jobs, dir: &Path, i: usize, prove: bool) -> Value {
-    let t = Instant::now();
-    let b = &jobs.batches[i];
-    let mut excluded: Vec<(usize, Error)> = vec![];
-    let result = (|| -> Result<(Vec<usize>, usize), Error> {
-        let st = b.statement(jobs, b.elements.clone())?;
-        let path = b.witness.as_ref().ok_or_else(|| Error::Opening("no witness".into()))?;
-        let witness: Witness = read_json(&dir.join(path)).map_err(Error::Opening)?;
-        let listed: Vec<Option<usize>> = witness.elements.iter().map(|e| e.element).collect();
-        let want: Vec<Option<usize>> = if b.elements.is_empty() { vec![None] } else { b.elements.iter().copied().map(Some).collect() };
-        if listed != want {
-            return Err(Error::Opening(format!("the witness is for elements {listed:?}, the batch has {want:?}")));
-        }
-        let o = opened(&st, witness.elements.iter().flat_map(|e| &e.openings))?;
-        excluded = st.exclusions(&o)?;
-        let keep: Vec<usize> = b.elements.iter().copied().filter(|e| excluded.iter().all(|x| x.0 != *e)).collect();
-        if keep.is_empty() && !b.elements.is_empty() {
-            return Err(excluded[0].1.clone());
-        }
-        let st = Statement { op: st.op.with_elements(keep.clone()), ..st };
-        let o = opened(&st, witness.elements.iter().filter(|e| e.element.is_none_or(|x| keep.contains(&x))).flat_map(|e| &e.openings))?;
-        if !prove {
-            poc::witness(&st, &o)?;
-            return Ok((keep, 0));
-        }
-        let proof = guarded(|| poc::prove(HIDDEN_FRI, &stark::hiding_config(HIDDEN_FRI), &st, &o), Error::Opening)?;
-        let bytes = postcard::to_allocvec(&proof).map_err(|e| Error::Proof(e.to_string()))?;
-        let out = dir.join(&b.proof);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::Proof(e.to_string()))?;
-        }
-        std::fs::write(&out, &bytes).map_err(|e| Error::Proof(format!("{}: {e}", out.display())))?;
-        Ok((keep, bytes.len()))
-    })();
-    let excluded: Vec<Value> = excluded.iter().map(|(e, err)| json!({"element": e, "kind": err.kind(), "reason": err.reason()})).collect();
-    let seconds = t.elapsed().as_secs_f64();
-    match result {
-        Ok((elements, size)) => {
-            if prove {
-                eprintln!("batch {i} (L{} {}, {} elements): proved in {seconds:.2} s, {:.1} MB", b.layer, b.op, elements.len().max(1), size as f64 / 1e6);
+/// The bundles of `plan`, each with the compressions of its batches' openings (0 for a batch
+/// whose statement cannot be built).
+pub fn plan_sized(jobs: &Jobs) -> Vec<(Vec<usize>, usize)> {
+    let caps = jobs.bundle.unwrap_or(BUNDLE);
+    let mut order: Vec<usize> = (0..jobs.batches.len()).collect();
+    order.sort_by_key(|&i| (jobs.batches[i].layer, i));
+    let mut bundles: Vec<(Vec<usize>, usize)> = vec![];
+    // the compressions of the last bundle; none: it takes no more
+    let mut rows = None;
+    for i in order {
+        let b = &jobs.batches[i];
+        let challenge = b.challenge.clone().unwrap_or_else(|| b.elements.clone());
+        let size = b.statement(jobs, challenge).and_then(|st| Bundle { parts: vec![st] }.compressions()).ok();
+        match (rows, size) {
+            (Some(r), Some(n)) if r + n <= caps.rows && bundles.last().is_some_and(|l| l.0.len() < caps.parts) => {
+                let last = bundles.last_mut().unwrap();
+                last.0.push(i);
+                last.1 = r + n;
+                rows = Some(r + n);
             }
-            json!({"batch": i, "ok": true, "elements": elements, "excluded": excluded, "error": null, "seconds": seconds, "proof_bytes": size})
+            _ => {
+                bundles.push((vec![i], size.unwrap_or(0)));
+                rows = size;
+            }
         }
-        Err(e) => {
-            eprintln!("batch {i} (L{} {}): {}: {e}", b.layer, b.op, if prove { "not proved" } else { "cannot be proved" });
-            json!({"batch": i, "ok": false, "elements": [], "excluded": excluded, "error": error(&e), "seconds": seconds})
-        }
+    }
+    bundles
+}
+
+/// The compressions the bundle `list` would need if its batches shared their openings
+/// (`poc::shared_compressions`), on all challenged elements; none if a statement cannot be built.
+pub fn shared(jobs: &Jobs, list: &[usize]) -> Option<usize> {
+    let statement = |&i: &usize| {
+        let b = &jobs.batches[i];
+        b.statement(jobs, b.challenge.clone().unwrap_or_else(|| b.elements.clone()))
+    };
+    let parts: Vec<Statement> = list.iter().map(statement).collect::<Result<_, _>>().ok()?;
+    poc::shared_compressions(&parts).ok()
+}
+
+/// What batch i can prove: its statement on the elements that can be proven each on their
+/// own, and their openings.
+struct Prepared {
+    st: Statement,
+    o: Opened,
+    keep: Vec<usize>,
+}
+
+fn prepare(jobs: &Jobs, dir: &Path, i: usize, excluded: &mut Vec<(usize, Error)>) -> Result<Prepared, Error> {
+    let b = &jobs.batches[i];
+    let st = b.statement(jobs, b.elements.clone())?;
+    let path = b.witness.as_ref().ok_or_else(|| Error::Opening("no witness".into()))?;
+    let witness: Witness = read_json(&dir.join(path)).map_err(Error::Opening)?;
+    let listed: Vec<Option<usize>> = witness.elements.iter().map(|e| e.element).collect();
+    let want: Vec<Option<usize>> = if b.elements.is_empty() { vec![None] } else { b.elements.iter().copied().map(Some).collect() };
+    if listed != want {
+        return Err(Error::Opening(format!("the witness is for elements {listed:?}, the batch has {want:?}")));
+    }
+    let o = opened(&st, witness.elements.iter().flat_map(|e| &e.openings))?;
+    *excluded = st.exclusions(&o)?;
+    let keep: Vec<usize> = b.elements.iter().copied().filter(|e| excluded.iter().all(|x| x.0 != *e)).collect();
+    if keep.is_empty() && !b.elements.is_empty() {
+        return Err(excluded[0].1.clone());
+    }
+    let st = Statement { op: st.op.with_elements(keep.clone()), ..st };
+    let o = opened(&st, witness.elements.iter().filter(|e| e.element.is_none_or(|x| keep.contains(&x))).flat_map(|e| &e.openings))?;
+    poc::precheck(&st, &o)?;
+    Ok(Prepared { st, o, keep })
+}
+
+/// "L3" or "L3-5": the layers of the batches `list`.
+fn layers(jobs: &Jobs, list: &[usize]) -> String {
+    let l = list.iter().map(|&i| jobs.batches[i].layer);
+    match (l.clone().min(), l.max()) {
+        (Some(a), Some(b)) if a != b => format!("L{a}-{b}"),
+        (Some(a), _) => format!("L{a}"),
+        _ => String::new(),
     }
 }
 
-/// Verifies batch i: the proof file against the statement, which the verifier builds from
-/// public data only.
-pub fn verify_batch(jobs: &Jobs, dir: &Path, i: usize) -> Value {
+/// Proves the batches `list`, a bundle of `plan`, in one proof: each batch's elements less
+/// those that cannot be proven each on their own. One result per batch, in the order of `list`.
+pub fn prove_bundle(jobs: &Jobs, dir: &Path, list: &[usize]) -> Vec<Value> {
+    prove_or_check(jobs, dir, list, true)
+}
+
+/// The bundle as `prove_bundle` takes it, with every check of the prover, but no proof.
+pub fn check_bundle(jobs: &Jobs, dir: &Path, list: &[usize]) -> Vec<Value> {
+    prove_or_check(jobs, dir, list, false)
+}
+
+fn prove_or_check(jobs: &Jobs, dir: &Path, list: &[usize], prove: bool) -> Vec<Value> {
     let t = Instant::now();
-    let b = &jobs.batches[i];
-    let result = (|| -> Result<(), Error> {
-        let st = b.statement(jobs, b.elements.clone())?;
-        let path = dir.join(&b.proof);
-        let bytes = std::fs::read(&path).map_err(|e| Error::Proof(format!("{}: {e}", path.display())))?;
-        let proof: HiddenProof = postcard::from_bytes(&bytes).map_err(|e| Error::Proof(format!("malformed proof: {e}")))?;
-        guarded(|| poc::verify(HIDDEN_FRI, &stark::hiding_config(HIDDEN_FRI), &st, &proof), Error::Proof)
-    })();
-    let seconds = t.elapsed().as_secs_f64();
-    match result {
-        Ok(()) => json!({"batch": i, "ok": true, "error": null, "seconds": seconds}),
-        Err(e) => {
-            eprintln!("batch {i} (L{} {}): rejected: {e}", b.layer, b.op);
-            json!({"batch": i, "ok": false, "error": error(&e), "seconds": seconds})
+    let mut excluded: Vec<Vec<(usize, Error)>> = vec![vec![]; list.len()];
+    // per batch: the elements it proves, or why none
+    let mut outcome: Vec<Result<Vec<usize>, Error>> = Vec::with_capacity(list.len());
+    let (mut parts, mut openings) = (vec![], vec![]);
+    for (&i, excluded) in list.iter().zip(&mut excluded) {
+        outcome.push(prepare(jobs, dir, i, excluded).map(|p| {
+            parts.push(p.st);
+            openings.push(p.o);
+            p.keep
+        }));
+    }
+    let (mut size, mut compressions) = (0, 0);
+    let proven = parts.len();
+    if proven > 0 {
+        let bundle = Bundle { parts };
+        let proof = (|| -> Result<usize, Error> {
+            compressions = bundle.precheck(&openings)?;
+            if !prove {
+                return Ok(0);
+            }
+            let proof = guarded(|| bundle::prove(HIDDEN_FRI, &stark::hiding_config(HIDDEN_FRI), &bundle, &openings), Error::Opening)?;
+            let bytes = postcard::to_allocvec(&proof).map_err(|e| Error::Proof(e.to_string()))?;
+            let out = dir.join(&jobs.batches[list[0]].proof);
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| Error::Proof(e.to_string()))?;
+            }
+            std::fs::write(&out, &bytes).map_err(|e| Error::Proof(format!("{}: {e}", out.display())))?;
+            Ok(bytes.len())
+        })();
+        match proof {
+            Ok(n) => size = n,
+            // no proof: none of the bundle's batches is proven
+            Err(e) => outcome.iter_mut().filter(|o| o.is_ok()).for_each(|o| *o = Err(e.clone())),
         }
     }
+    let seconds = t.elapsed().as_secs_f64();
+    let what = format!("bundle {} ({}, {} of {} batches, {compressions} compressions)", list[0], layers(jobs, list), proven, list.len());
+    if prove && outcome.iter().any(Result::is_ok) {
+        eprintln!("{what}: proved in {seconds:.2} s, {:.1} MB", size as f64 / 1e6);
+    }
+    // the bundle's time and proof size are in the result of its first proven batch
+    let mut first = true;
+    let mut results = Vec::with_capacity(list.len());
+    for ((&i, outcome), excluded) in list.iter().zip(outcome).zip(excluded) {
+        let b = &jobs.batches[i];
+        let excluded: Vec<Value> = excluded.iter().map(|(e, err)| json!({"element": e, "kind": err.kind(), "reason": err.reason()})).collect();
+        results.push(match outcome {
+            Ok(elements) => {
+                let (seconds, size) = if std::mem::take(&mut first) { (seconds, size) } else { (0.0, 0) };
+                json!({"batch": i, "bundle": list[0], "ok": true, "elements": elements, "excluded": excluded, "error": null, "seconds": seconds, "proof_bytes": size})
+            }
+            Err(e) => {
+                eprintln!("batch {i} (L{} {}): {}: {e}", b.layer, b.op, if prove { "not proved" } else { "cannot be proved" });
+                json!({"batch": i, "bundle": list[0], "ok": false, "elements": [], "excluded": excluded, "error": error(&e), "seconds": 0.0})
+            }
+        });
+    }
+    results
+}
+
+/// Verifies the batches `list`, a bundle of `plan`: the proof file against the statements
+/// of the batches the prover gave a proof of, which the verifier builds from public data
+/// only. One result per batch, in the order of `list`.
+pub fn verify_bundle(jobs: &Jobs, dir: &Path, list: &[usize]) -> Vec<Value> {
+    let t = Instant::now();
+    let mut parts = vec![];
+    let mut outcome: Vec<Result<(), Error>> = Vec::with_capacity(list.len());
+    for &i in list {
+        let b = &jobs.batches[i];
+        outcome.push(if b.absent {
+            Err(Error::Proof("the prover gave no proof of the batch".into()))
+        } else {
+            b.statement(jobs, b.elements.clone()).map(|st| parts.push(st))
+        });
+    }
+    if !parts.is_empty() {
+        let verified = (|| -> Result<(), Error> {
+            let path = dir.join(&jobs.batches[list[0]].proof);
+            let bytes = std::fs::read(&path).map_err(|e| Error::Proof(format!("{}: {e}", path.display())))?;
+            let proof: HiddenProof = postcard::from_bytes(&bytes).map_err(|e| Error::Proof(format!("malformed proof: {e}")))?;
+            let bundle = Bundle { parts };
+            guarded(|| bundle::verify(HIDDEN_FRI, &stark::hiding_config(HIDDEN_FRI), &bundle, &proof), Error::Proof)
+        })();
+        if let Err(e) = verified {
+            outcome.iter_mut().filter(|o| o.is_ok()).for_each(|o| *o = Err(e.clone()));
+        }
+    }
+    let seconds = t.elapsed().as_secs_f64();
+    let mut first = true;
+    let mut results = Vec::with_capacity(list.len());
+    for (&i, outcome) in list.iter().zip(outcome) {
+        let b = &jobs.batches[i];
+        let seconds = if std::mem::take(&mut first) { seconds } else { 0.0 };
+        results.push(match outcome {
+            Ok(()) => json!({"batch": i, "bundle": list[0], "ok": true, "error": null, "seconds": seconds}),
+            Err(e) => {
+                if !b.absent {
+                    eprintln!("batch {i} (L{} {}): rejected: {e}", b.layer, b.op);
+                }
+                json!({"batch": i, "bundle": list[0], "ok": false, "error": error(&e), "seconds": seconds})
+            }
+        });
+    }
+    results
 }
 
 /// Attempts at a proof that does not finish in time (`prove_isolated`).
 pub const ATTEMPTS: usize = 3;
 
-/// Proves batch i of the job file `path` in a child process (`poc-zk prove-one`), again if
-/// it has not finished after `timeout`. Plonky3 0.8.0's hiding PCS holds a spin lock on its
-/// RNG across parallel work (`HidingFriPcs::get_quotient_ldes`), while the prover computes
-/// the AIRs' quotients in parallel: rarely, the thread holding the lock takes over another
-/// AIR's work, which then waits for the lock forever, spinning.
-pub fn prove_isolated(path: &Path, i: usize, timeout: Duration) -> Value {
+/// The time a bundle of `rows` compressions gets, at `per_cap` for one of up to `BUNDLE.rows`:
+/// the prover's work grows with the rows of the openings.
+pub fn timeout(per_cap: Duration, rows: usize) -> Duration {
+    per_cap * rows.div_ceil(BUNDLE.rows).max(1) as u32
+}
+
+/// Proves the bundle `list` of the job file `path` in a child process (`poc-zk prove-one`),
+/// again if it has not finished after `timeout`. Plonky3 0.8.0's hiding PCS holds a spin
+/// lock on its RNG across parallel work (`HidingFriPcs::get_quotient_ldes`), while the
+/// prover computes the AIRs' quotients in parallel: rarely, the thread holding the lock
+/// takes over another AIR's work, which then waits for the lock forever, spinning.
+pub fn prove_isolated(path: &Path, list: &[usize], timeout: Duration) -> Vec<Value> {
     let t = Instant::now();
-    let failed = |reason: String| {
-        eprintln!("batch {i}: not proved: {reason}");
-        json!({"batch": i, "ok": false, "elements": [], "excluded": [], "error": {"kind": "proof", "reason": reason}, "seconds": t.elapsed().as_secs_f64()})
+    let failed = |reason: String| -> Vec<Value> {
+        eprintln!("bundle {}: not proved: {reason}", list[0]);
+        let seconds = t.elapsed().as_secs_f64();
+        list.iter().map(|i| json!({"batch": i, "bundle": list[0], "ok": false, "elements": [], "excluded": [], "error": {"kind": "proof", "reason": reason}, "seconds": seconds})).collect()
     };
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => return failed(format!("cannot find poc-zk: {e}")),
     };
+    let batches = list.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
     for attempt in 1..=ATTEMPTS {
-        let mut child = match Command::new(&exe).arg("prove-one").arg(path).arg(i.to_string()).stdout(Stdio::piped()).spawn() {
+        let mut child = match Command::new(&exe).arg("prove-one").arg(path).arg(&batches).stdout(Stdio::piped()).spawn() {
             Ok(child) => child,
             Err(e) => return failed(format!("cannot start the prover: {e}")),
         };
+        // the child's results, read while it runs (a pipe holds only so much)
+        let mut stdout = child.stdout.take().expect("the child's output is piped");
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut stdout, &mut out).map(|_| out)
+        });
         let start = Instant::now();
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => {
-                    let out = child.wait_with_output().map(|o| (o.status, o.stdout));
-                    return match out {
-                        Ok((status, stdout)) if status.success() => serde_json::from_slice(&stdout).unwrap_or_else(|e| failed(format!("the prover's result: {e}"))),
-                        Ok((status, _)) => failed(format!("the prover exited with {status}")),
-                        Err(e) => failed(e.to_string()),
+                Ok(Some(status)) => {
+                    let out = reader.join().ok().and_then(Result::ok).unwrap_or_default();
+                    if !status.success() {
+                        return failed(format!("the prover exited with {status}"));
+                    }
+                    return match serde_json::from_slice::<Vec<Value>>(&out) {
+                        Ok(results) if results.len() == list.len() => results,
+                        Ok(results) => failed(format!("the prover gave {} results for {} batches", results.len(), list.len())),
+                        Err(e) => failed(format!("the prover's result: {e}")),
                     };
                 }
                 Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    eprintln!("batch {i}: no proof after {} s (attempt {attempt} of {ATTEMPTS})", timeout.as_secs());
+                    eprintln!("bundle {}: no proof after {} s (attempt {attempt} of {ATTEMPTS})", list[0], timeout.as_secs());
                     break;
                 }
                 Err(e) => return failed(e.to_string()),
@@ -499,23 +675,27 @@ pub fn prove_isolated(path: &Path, i: usize, timeout: Duration) -> Value {
     failed(format!("no proof after {ATTEMPTS} attempts of {} s", timeout.as_secs()))
 }
 
-/// `f` on every batch, `workers` at a time, in threads with room for the prover's stack.
-pub fn run(jobs: &Jobs, dir: &Path, workers: usize, f: &(dyn Fn(&Jobs, &Path, usize) -> Value + Sync)) -> Vec<Value> {
-    let n = jobs.batches.len();
+/// `f` on every bundle, `workers` at a time, in threads with room for the prover's stack:
+/// one result per batch, by batch.
+pub fn run(jobs: &Jobs, bundles: &[Vec<usize>], workers: usize, f: &(dyn Fn(&[usize]) -> Vec<Value> + Sync)) -> Vec<Value> {
+    let n = bundles.len();
     let next = AtomicUsize::new(0);
-    let results = Mutex::new(vec![Value::Null; n]);
+    let results = Mutex::new(vec![Value::Null; jobs.batches.len()]);
     std::thread::scope(|s| {
         for _ in 0..workers.clamp(1, n.max(1)) {
             std::thread::Builder::new()
                 .stack_size(256 << 20)
                 .spawn_scoped(s, || {
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= n {
                             break;
                         }
-                        let r = f(jobs, dir, i);
-                        results.lock().unwrap()[i] = r;
+                        let r = f(&bundles[k]);
+                        let mut results = results.lock().unwrap();
+                        for (&i, r) in bundles[k].iter().zip(r) {
+                            results[i] = r;
+                        }
                     }
                 })
                 .expect("cannot start a worker");

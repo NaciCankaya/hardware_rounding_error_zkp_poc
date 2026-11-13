@@ -2,7 +2,9 @@
 //! commitments as they are: the proof opens every input and output up to the public roots of
 //! W, R2, R1 and R0 (`blake3_open.rs`).
 //!
-//! One proof is one operation of a layer on a list of elements:
+//! A statement is one operation of a layer on a list of elements. It can be proven alone
+//! (`prove`), or with other statements of the token in one proof (`bundle.rs`), which is what
+//! the command line does.
 //!
 //! ```text
 //! Rms          rms2      = rmsnorm(res1, rms2.w)                       ("rms", l, 2)
@@ -21,6 +23,14 @@
 //! Score(h)     score[n]  = k_walk(q_rope[h], key row n), FP32          ("fa2_score", l, h, n)
 //!                          the key rows of positions n in R1, or in R0 if cached
 //! Res1         res1[j]   = bf16(prev[j] + o_proj[j])                   ("res", l, 1, j)
+//! Rope(q|k)    rope[j]   = bf16(bf16(x[j]·cos) + bf16(x[j']·sin))      ("rope", l, q|k, j)
+//!                          `rope.rs`; the keys' outputs are in R1
+//! State(h)     state[t]  = (max, rescale factor) of tile t             ("fa2_state", l, h, t)
+//! Soft(h)      soft[n]   = (probability, lane sum) of key n            ("fa2_soft", l, h, n)
+//! Value(h)     acc[b]    = the accumulator after block b               ("fa2_value", l, h, b)
+//!                          the value rows of its keys in R1, or in R0 if cached
+//! Norm         out[h]    = bf16(acc[h] · rcp(sum[h])), one head row     ("fa2_norm", l, h)
+//!                          `state.rs`, `soft.rs`, `value.rs`, `norm.rs`
 //! ```
 //!
 //! Statement: for public roots and key commitments of W and R2 (the challenged token's),
@@ -454,6 +464,34 @@ impl Op {
         })
     }
 
+    /// The name `parse` takes.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Rms => "rms",
+            Self::Rms1 => "rms1",
+            Self::Gemm(Proj::Gate, _) => "gate",
+            Self::Gemm(Proj::Up, _) => "up",
+            Self::Gemm(Proj::Down, _) => "down",
+            Self::Gemm(Proj::Q, _) => "q",
+            Self::Gemm(Proj::K, _) => "k",
+            Self::Gemm(Proj::O, _) => "o",
+            Self::Silu(_) => "silu",
+            Self::Mul(_) => "mul",
+            Self::Res(_) => "res",
+            Self::Res1(_) => "res1",
+            Self::QkNorm(Qk::Q, _) => "qnorm",
+            Self::QkNorm(Qk::K, _) => "knorm",
+            Self::GemmV(_) => "v",
+            Self::Score(..) => "score",
+            Self::Rope(Qk::Q, _) => "qrope",
+            Self::Rope(Qk::K, _) => "krope",
+            Self::State(..) => "state",
+            Self::Soft(..) => "soft",
+            Self::Norm(_) => "norm",
+            Self::Value(..) => "value",
+        }
+    }
+
     pub fn elements(&self) -> &[usize] {
         match self {
             Self::Rms | Self::Rms1 => &[],
@@ -518,6 +556,18 @@ impl Error {
     pub fn reason(&self) -> &str {
         match self {
             Self::Statement(r) | Self::OutOfScope(r) | Self::Opening(r) | Self::Relation(r) | Self::Proof(r) => r,
+        }
+    }
+
+    /// The same error, its reason after `what` (the part of a bundle it is in).
+    pub fn within(self, what: &str) -> Self {
+        let named = |r: String| format!("{what}{r}");
+        match self {
+            Self::Statement(r) => Self::Statement(named(r)),
+            Self::OutOfScope(r) => Self::OutOfScope(named(r)),
+            Self::Opening(r) => Self::Opening(named(r)),
+            Self::Relation(r) => Self::Relation(named(r)),
+            Self::Proof(r) => Self::Proof(named(r)),
         }
     }
 }
@@ -611,6 +661,52 @@ struct Plan {
 impl Plan {
     fn new(r2: Vec<(R2, Vec<Chunk>)>, w: Option<(W, Rows)>) -> Self {
         Self { r2, w, ..Self::default() }
+    }
+
+    /// Moves every stream by `base`: the statement's names on the bus as one part of a proof
+    /// of several (`bundle.rs`).
+    fn shift(&mut self, base: usize) {
+        let rows = self.w.iter_mut().flat_map(|(_, rows)| rows.iter_mut().map(|(_, chunks)| chunks));
+        for chunks in self.r2.iter_mut().map(|(_, chunks)| chunks).chain(rows).chain([&mut self.r1, &mut self.r0]) {
+            for c in chunks.iter_mut() {
+                let streams = c.values.iter_mut().map(|v| &mut v.1).chain(c.ranges.iter_mut().map(|r| &mut r.stream)).chain([&mut c.stream]);
+                for stream in streams {
+                    assert!(*stream < PART_STREAMS, "stream {stream} of a statement");
+                    *stream += base;
+                }
+            }
+        }
+    }
+}
+
+/// The streams of one statement are below this: the distance between the names of two
+/// statements in one proof.
+pub const PART_STREAMS: usize = 1 << 16;
+
+/// The keys and the public rows of the openings of one proof. A key is committed once,
+/// however many statements open under it; each public row has what a mismatch means.
+#[derive(Default)]
+pub(crate) struct Public {
+    /// (the commitment, the key, its index in the builder)
+    keys: Vec<(Cv, Cv, usize)>,
+    /// (the row, what it checks)
+    pub(crate) rows: Vec<(usize, String)>,
+}
+
+impl Public {
+    fn key(&mut self, b: &mut Builder, key: Cv, commitment: Cv, name: &str) -> Result<usize, Error> {
+        if let Some(&(_, known, id)) = self.keys.iter().find(|k| k.0 == commitment) {
+            return if known == key { Ok(id) } else { Err(Error::Opening(format!("{name} is opened under a key that another opening of the same commitment does not use"))) };
+        }
+        let id = b.key(key, commitment);
+        self.keys.push((commitment, key, id));
+        self.rows.push((b.steps.len() - 1, format!("the {name} key does not match its commitment")));
+        Ok(id)
+    }
+
+    fn root(&mut self, b: &mut Builder, row: usize, root: Cv, what: String) {
+        b.publish(row, root);
+        self.rows.push((row, what));
     }
 }
 
@@ -1012,27 +1108,36 @@ impl Statement {
 
     /// The openings, and their compressions for `o`.
     pub fn openings(&self, o: &Opened) -> Result<(OpenAir, Vec<Compression>), Error> {
+        let (mut b, mut public) = (Builder::default(), Public::default());
+        self.open_into(&mut b, &mut public, o, 0, "")?;
+        Ok(b.finish())
+    }
+
+    /// Adds the statement's openings to those of a proof, with their compressions for `o`: its
+    /// streams moved by `base`, its keys those of `public`, its public rows named after `part`.
+    pub(crate) fn open_into(&self, b: &mut Builder, public: &mut Public, o: &Opened, base: usize, part: &str) -> Result<(), Error> {
         let (d, l) = (&self.dims, self.layer);
-        let plan = self.plan();
-        let mut b = Builder::default();
-        let at = |what: String| move |e: String| Error::Opening(format!("{what}: {e}"));
+        let mut plan = self.plan();
+        plan.shift(base);
+        let at = |what: String| move |e: String| Error::Opening(format!("{part}{what}: {e}"));
+        let hashes = |name: &str| format!("{part}the openings do not hash to the {name} root");
 
         // R2: the tensors, then the token's list
-        let key = b.key(o.r2_key, self.r2_key);
+        let key = public.key(b, o.r2_key, self.r2_key, "R2")?;
         let mut tensors = Vec::with_capacity(plan.r2.len());
         for ((g, chunks), m) in plan.r2.into_iter().zip(&o.r2) {
             tensors.push((d.r2_index(l, g), b.open(key, m, chunks).map_err(at(g.name(l)))?.0));
         }
         let (root, _) = b.open(key, &o.r2_top, listed(&tensors)).map_err(at("R2's tensor digests".into()))?;
-        b.publish(root, self.r2_root);
+        public.root(b, root, self.r2_root, hashes("R2"));
 
         // W: the rows, their tensor's list (a vector is its own digest), the model's list
         if let Some((w, rows)) = plan.w {
-            let o = o.w.as_ref().ok_or_else(|| Error::Opening(format!("{} is not opened", w.name(l))))?;
-            let key = b.key(o.key, self.w_key);
+            let o = o.w.as_ref().ok_or_else(|| Error::Opening(format!("{part}{} is not opened", w.name(l))))?;
+            let key = public.key(b, o.key, self.w_key, "W")?;
             let mut digests = Vec::with_capacity(rows.len());
             for (n, chunks) in rows {
-                let m = o.rows.get(&n).ok_or_else(|| Error::Opening(format!("row {n} of {} is not opened", w.name(l))))?;
+                let m = o.rows.get(&n).ok_or_else(|| Error::Opening(format!("{part}row {n} of {} is not opened", w.name(l))))?;
                 digests.push((n, b.open(key, m, chunks).map_err(at(format!("row {n} of {}", w.name(l))))?.0));
             }
             let tensor = match &o.list {
@@ -1040,7 +1145,7 @@ impl Statement {
                 None => digests[0].1,
             };
             let (root, _) = b.open(key, &o.top, listed(&[(d.w_index(l, w), tensor)])).map_err(at("W's tensor digests".into()))?;
-            b.publish(root, self.w_root);
+            public.root(b, root, self.w_root, hashes("W"));
         }
 
         // R1 and R0: chunks of the one message, up to its root
@@ -1048,23 +1153,15 @@ impl Statement {
             if chunks.is_empty() {
                 continue;
             }
-            let flat = flat.as_ref().ok_or_else(|| Error::Opening(format!("{name} is not opened")))?;
-            let key = b.key(flat.key, commitment);
+            let flat = flat.as_ref().ok_or_else(|| Error::Opening(format!("{part}{name} is not opened")))?;
+            let key = public.key(b, flat.key, commitment, name)?;
             let (row, _) = b.open(key, &flat.msg, chunks).map_err(at(name.into()))?;
-            b.publish(row, root);
+            public.root(b, row, root, hashes(name));
         }
-        Ok(b.finish())
+        Ok(())
     }
 
-    /// What each public row of the openings checks, in their order.
-    fn published(&self) -> Vec<String> {
-        let plan = self.plan();
-        let used = [("R2", true), ("W", plan.w.is_some()), ("R1", !plan.r1.is_empty()), ("R0", !plan.r0.is_empty())];
-        let names = used.iter().filter(|u| u.1).map(|u| u.0);
-        names.flat_map(|n| [format!("the {n} key does not match its commitment"), format!("the openings do not hash to the {n} root")]).collect()
-    }
-
-    fn op_air(&self) -> PocAir {
+    pub(crate) fn op_air(&self) -> PocAir {
         let d = &self.dims;
         match &self.op {
             Op::Rms | Op::Rms1 => PocAir::Rms(HiddenRmsNormAir { h: d.hidden }),
@@ -1094,7 +1191,7 @@ impl Statement {
 
     /// The trace of the operation's AIR on the opened inputs, and whether the committed
     /// outputs are what it computes. Fails if the inputs are out of the AIR's scope.
-    fn op_trace(&self, o: &Opened) -> Result<(RowMajorMatrix<Val>, Result<(), Error>), Error> {
+    pub(crate) fn op_trace(&self, o: &Opened) -> Result<(RowMajorMatrix<Val>, Result<(), Error>), Error> {
         let (d, l, tensors) = (&self.dims, self.layer, self.tensors());
         let opening = |what: String| move |e: String| Error::Opening(format!("{what}: {e}"));
         let all = |t: usize| values(&o.r2[t]).map_err(opening(tensors[t].name(l)));
@@ -1519,13 +1616,76 @@ pub fn witness(st: &Statement, o: &Opened) -> Result<([RowMajorMatrix<Val>; 2], 
     st.check()?;
     let (op, relation) = st.op_trace(o)?;
     relation?;
-    let (open, compressions) = st.openings(o)?;
-    let published = open.steps.iter().zip(&compressions).filter_map(|(s, c)| s.public.map(|d| d == c.cv_out()));
-    if let Some((i, _)) = published.enumerate().find(|&(_, ok)| !ok) {
-        return Err(Error::Opening(st.published()[i].clone()));
-    }
+    let (mut b, mut public) = (Builder::default(), Public::default());
+    st.open_into(&mut b, &mut public, o, 0, "")?;
+    let (open, compressions) = b.finish();
+    check_public(&open, &compressions, &public)?;
     let n = compressions.len();
     Ok(([op, open.trace(compressions)], n))
+}
+
+/// The compressions of openings that hold every chunk the statements read once, however many
+/// of them read it: what the parts of a bundle would need if they shared their openings
+/// (`bundle.rs`; not built), for statements of one token under the same roots.
+pub fn shared_compressions(parts: &[Statement]) -> Result<usize, Error> {
+    use std::collections::BTreeSet;
+    // per message, by a name: its length and the chunks read
+    let mut messages: BTreeMap<String, (usize, BTreeSet<usize>)> = BTreeMap::new();
+    let mut read = |name: String, bytes: usize, chunks: &mut dyn Iterator<Item = usize>| messages.entry(name).or_insert((bytes, BTreeSet::new())).1.extend(chunks);
+    let slot = |index: usize| chunks_of(32 * index, 32 * index + 32).start;
+    for st in parts {
+        st.check()?;
+        let (d, l, plan) = (&st.dims, st.layer, st.plan());
+        for (g, chunks) in &plan.r2 {
+            read(format!("R2/{}", g.name(l)), st.bytes(*g), &mut chunks.iter().map(|c| c.index));
+            read("R2 top".into(), 32 * d.r2_groups(), &mut [slot(d.r2_index(l, *g))].into_iter());
+        }
+        if let Some((w, rows)) = &plan.w {
+            let (n, k) = d.w_shape(*w);
+            for (row, chunks) in rows {
+                read(format!("W/{}/{row}", w.name(l)), 2 * k, &mut chunks.iter().map(|c| c.index));
+                if n > 1 {
+                    read(format!("W/{} rows", w.name(l)), 32 * n, &mut [slot(*row)].into_iter());
+                }
+            }
+            read("W top".into(), 32 * d.w_groups(), &mut [slot(d.w_index(l, *w))].into_iter());
+        }
+        let (r1, r0) = st.flats();
+        for (name, bytes, chunks) in [("R1", r1, &plan.r1), ("R0", r0, &plan.r0)] {
+            if let Some(bytes) = bytes {
+                read(name.into(), bytes, &mut chunks.iter().map(|c| c.index));
+            }
+        }
+    }
+    // one key per commitment, and every message's chunks with their paths
+    let mut b = Builder::default();
+    let mut keys: BTreeMap<&str, usize> = BTreeMap::new();
+    for (name, (bytes, chunks)) in &messages {
+        let tree = name.split([' ', '/']).next().unwrap();
+        let key = *keys.entry(tree).or_insert_with(|| b.key([0; 8], [0; 8]));
+        b.open(key, &Message::dummy(*bytes), chunks.iter().map(|&c| Chunk::free(c)).collect()).map_err(Error::Opening)?;
+    }
+    Ok(b.steps.len())
+}
+
+/// The prover's checks of `witness` without the traces: the number of compressions.
+pub fn precheck(st: &Statement, o: &Opened) -> Result<usize, Error> {
+    st.check()?;
+    st.op_trace(o)?.1?;
+    let (mut b, mut public) = (Builder::default(), Public::default());
+    st.open_into(&mut b, &mut public, o, 0, "")?;
+    let (open, compressions) = b.finish();
+    check_public(&open, &compressions, &public)?;
+    Ok(compressions.len())
+}
+
+/// Every public row of the openings has its public value: the keys match their commitments and
+/// the opened chunks hash to the roots.
+pub(crate) fn check_public(open: &OpenAir, compressions: &[Compression], public: &Public) -> Result<(), Error> {
+    match public.rows.iter().find(|&&(row, _)| open.steps[row].public != Some(compressions[row].cv_out())) {
+        Some((_, what)) => Err(Error::Opening(what.clone())),
+        None => Ok(()),
+    }
 }
 
 pub fn prove(f: FriChoice, config: &HidingConfig, st: &Statement, o: &Opened) -> Result<HiddenProof, Error> {

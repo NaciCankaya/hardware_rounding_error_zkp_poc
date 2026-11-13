@@ -120,10 +120,19 @@ fn rejected(st: &Statement, o: &Opened) -> bool {
     rows.iter().any(|r| !r.is_empty()) || !balanced
 }
 
+/// `ops`, or with POC_OPS=state,soft only those operations (`Op::name`): a quick run of the
+/// tests on one AIR.
+fn only(ops: Vec<Op>) -> Vec<Op> {
+    match std::env::var("POC_OPS") {
+        Ok(names) => ops.into_iter().filter(|op| names.split(',').any(|n| n == op.name())).collect(),
+        Err(_) => ops,
+    }
+}
+
 /// The operations of the tests: two elements in one block, two in one chunk, others apart.
 fn ops() -> Vec<Op> {
     let e = vec![3, 4, 40, 700, 2559];
-    vec![
+    only(vec![
         Op::Rms,
         Op::Gemm(Proj::Gate, vec![3, 700]),
         Op::Gemm(Proj::Up, vec![9727]),
@@ -153,7 +162,7 @@ fn ops() -> Vec<Op> {
         // of token 385's 25 blocks: the first processed (24: two keys, nothing before it), the
         // one after it (20: a tile's first, rescaled), the next (21), and the first tile's first
         Op::Value(7, vec![24, 20, 21, 0]),
-    ]
+    ])
 }
 
 /// The openings of `data`, committed with its own roots.
@@ -356,7 +365,7 @@ fn rope_cheats_rejected() {
 
 /// Small statements of the attention block's operations, for `column_splices`.
 fn small_ops() -> Vec<Op> {
-    vec![
+    only(vec![
         Op::Rope(Qk::Q, vec![3, 200]),
         Op::Rope(Qk::K, vec![5, 69]),
         Op::State(7, vec![6, 5]),
@@ -364,7 +373,7 @@ fn small_ops() -> Vec<Op> {
         Op::Norm(vec![7]),
         Op::Value(7, vec![24, 20]),
         Op::Score(7, vec![3, 385]),
-    ]
+    ])
 }
 
 /// Traces spliced by columns from two honest ones of the same statement on other data: the

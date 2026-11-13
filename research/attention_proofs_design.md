@@ -1,8 +1,8 @@
 # Attention-block proofs: design for approval
 
-Status, 2026-11-13: approved by Naci (limits of section 5 accepted). Step 1 of section 7 is built
-on branch `zk-attention` (based on `zk-mlp`, PR #2, plus the path fix); steps 2 to 4 are open.
-Review by Pascal is still to come.
+Status, 2026-11-13: approved by Naci (limits of section 5 accepted). Steps 1 to 4 of section 7 are
+built on branch `zk-attention` (based on `zk-mlp`, PR #2, plus the path fix); section 9 says what
+step 4 became and what is left. Review by Pascal is still to come.
 
 ## 1. Goal and statement
 
@@ -123,3 +123,31 @@ Each will be counted on the real runs before it is accepted as a limit.
 - Pascal: do you want to own the flat `R1` openings (you mentioned them for the last layer), or shall
   I build them? Any objection to several operation circuits in one proof?
 - Naci: are the limits in section 5 acceptable as a first version?
+
+## 9. Step 4 as built: bundles
+
+Measured first: an operation circuit is 2 to 440 columns wide, the opening circuit 9,168; a proof
+is about 11 MB whatever it proves, plus about 0.65 MB for every further operation circuit in it
+(its lookup columns at 114 queries). So the statements of a token share proofs, across layers too,
+not only the FA2 kinds of one layer.
+
+- **Bundle:** a list of statements (batches, as before) proven by one circuit per statement and
+  one opening circuit for all (`zk/src/bundle.rs`). The operation circuits are unchanged; each
+  gets its own range of names on the commitment bus and on RMSNorm's wire bus, added by a wrapper
+  around the constraint builder, and its openings receive under the same names. The bus equations
+  then split by statement, as in separate proofs.
+- **Who forms them:** `poc-zk`, from the challenge alone (`job::plan`): the batches in layer order,
+  each with the compressions of its openings on all challenged elements, filled into bundles up
+  to a cap of compressions and of statements. What the prover cannot prove later only leaves its
+  bundle, so the verifier forms the same bundles.
+- **Not built:** shared openings. Two statements that read one tensor each open it. Sharing needs
+  one name per tensor value whichever operation reads it (today the GEMMs, RMSNorm and the
+  pointwise circuits name values by their place in the statement). Counted on the honest run
+  (`poc-zk plan`): its 918 batches need 473,864 compressions, and 418,000 to 436,000 with shared
+  openings, depending on the bundle size: 8 to 12% fewer. The larger gain of one name per value
+  is that one circuit per kind could then serve all statements of a bundle, which removes the
+  per-statement share of a proof.
+- **Where the rows went before:** one proof per batch pads every opening circuit to a power of
+  two: 744,448 rows for those 473,864 compressions. Bundles of up to 4,096 compressions need
+  550,912 rows in 138 proofs, of up to 16,384 need 495,616 rows in 31 proofs.
+

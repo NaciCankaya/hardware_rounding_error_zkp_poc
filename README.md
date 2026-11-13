@@ -225,9 +225,10 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
   and MUFU.RSQ, SiLU (its table computed from the formula at build time and checked against the
   H100's, `data/h100_tables.sha256`), the product and the residual add. Keys, values and paths stay
   private.
-- **Batches:** one proof covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
+- **Batches:** one statement covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
   `res`, or one RMSNorm row, of one layer and token, in challenge order (`zk_caps` in the run
   config changes the caps). The verifier forms the batches itself from the challenge.
+- **Bundles:** the batches of a token share proofs (below): one proof covers a bundle of batches.
 - **Scope:** every operation takes every BF16 input as its reference computes it: the GEMMs as
   the emulator does (subnormals, ±inf, whose products count as zero, and NaN as its
   `extract_parts` decodes them, the maximum exponent's floor of -200, block results that
@@ -257,13 +258,15 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
   needs `POC_TABLES`). `prove` reports an element outside (or one whose relation does not
   hold) and gives it no proof, so it fails verification; the rest of its batch is proven. Of
   the 1,506 covered elements of the test vectors' honest run, none is outside.
-- **Files:** `prove` writes one proof per batch, `proofs/zk_<t>/<i>.bin`, and puts `{"system":
-  "zk", "batch": i}` in place of a covered element's placeholder proof; `verify` checks them with
-  `poc-zk verify` from public data only and counts the elements per proof system (`by_system`).
+- **Files:** `prove` writes one proof per bundle, `proofs/zk_<t>/<i>.bin` (i the bundle's first
+  batch), and puts `{"system": "zk", "batch": i}` in place of a covered element's placeholder
+  proof; `verify` checks them with `poc-zk verify` from public data only and counts the elements
+  per proof system (`by_system`).
 - **A known hang:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
   (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
   rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
-  each batch in a child process and starts it again after 120 s (`--timeout`), up to 3 times.
+  each bundle in a child process and starts it again after 300 s per 4,096 BLAKE3 compressions
+  (`--timeout`), up to 3 times.
 
 ```
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
@@ -274,9 +277,9 @@ cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit s
 POC_VECTORS=PACKAGE python -m pytest -s tests/test_zk_mlp.py    # on the test-vector package (POC_ZK_FULL=1: every batch)
 ```
 
-Measured on the test vectors' honest run: all 1,506 covered elements of tokens 385 and 434 in 348
-batches, proven from the package's witnesses and verified, one batch at a time on 4 cores (AMD
-Ryzen AI MAX+ 395, 11 GB):
+Measured on the test vectors' honest run, one proof per batch (before bundles): all 1,506 covered
+elements of tokens 385 and 434 in 348 batches, proven from the package's witnesses and verified,
+one batch at a time on 4 cores (AMD Ryzen AI MAX+ 395, 11 GB):
 
 | | Batches | Elements | Prove / batch (median, range) | Verify / batch | Proof |
 |---|---|---|---|---|---|
@@ -300,7 +303,7 @@ proven security for every operation at its cap.
 
 The same statement, batching and proof system cover every element of the attention block:
 
-| Element | Operation | Cap per proof |
+| Element | Operation | Cap per batch |
 |---|---|---|
 | `("rms", l, 1)` | RMSNorm on the layer's input (`res2` of the layer before, the embedding row for layer 0) | one row |
 | `("gemm", l, "q" \| "k" \| "o", n)` | K-walk and BF16 epilogue | 32, 32, 16 |
@@ -361,6 +364,46 @@ batches (7.1 GB); proving takes 28 minutes, verifying 1.7 minutes, and the run i
 bit-flip run's (`runs/b3_smoke500_cheat`) 1,961 elements, 1,751 get them, in 443 batches; the run
 is rejected, with exactly the flipped element failing ("committed as 0xbf65, the operation gives
 0xbf6d").
+
+### Bundles: batches that share a proof
+
+A proof is about 11 MB whatever it proves, because opening the BLAKE3 rows dominates it, and every
+proof pads its opening circuit to a power of two. So the batches of a token share proofs
+(`zk/src/bundle.rs`): a *bundle* is a list of batches, of any operations and layers, proven by one
+circuit per batch and one opening circuit for all of them.
+
+- **Statement:** every batch's statement holds. The operation circuits are the ones above,
+  unchanged. Each gets its own range of names on the two buses where a circuit chooses names
+  (the values it reads and writes, and RMSNorm's wires), and its openings receive under the same
+  names, so each bus equation splits into the batches' own, as in separate proofs. Without this
+  a prover could feed one operation with another's values; `zk/tests/bundle.rs` has such
+  witnesses, which are rejected.
+- **Who forms them:** `poc-zk`, from the challenge alone: the batches in the order of their
+  layers, each with the BLAKE3 compressions of its openings on all its challenged elements,
+  filled into bundles of up to 4,096 compressions and 32 batches (`zk_bundle` in the run config
+  changes the caps; `{"rows": 0, "parts": 1}` is one proof per batch). An element the prover
+  cannot prove only leaves its bundle, so the verifier forms the same bundles; a proof is
+  rejected for any other list of batches, elements or order.
+- **Not shared yet:** a tensor that two batches of a bundle read is opened twice. Sharing the
+  openings would save 8 to 12% of the compressions on the honest run (`poc-zk plan` counts
+  both); it needs one bus name per tensor value, whichever operation reads it.
+
+Measured on three layers of one token of the honest run (111 elements in 38 batches, 23,500
+compressions), one proof at a time on four threads, with other work on the node:
+
+| Caps (compressions, batches) | Proofs | Proof bytes | Largest proof | Prove | Verify | Peak memory |
+|---|---|---|---|---|---|---|
+| one proof per batch | 38 | 421 MB | 11.4 MB | 494 s | 39.9 s | 4.5 GB |
+| 4,096, 32 (the default) | 7 | 101 MB | 18.1 MB | 327 s | 4.6 s | 5.0 GB |
+| 16,384, 64 | 2 | 49 MB | 30.9 MB | 589 s | 4.9 s | 14.4 GB |
+
+Every further batch in a proof adds about 0.7 MB (its circuit's columns at the 114 queries).
+Larger bundles save bytes but not time: a proof of 16,314 compressions took 469 s. On the whole
+honest run (2,370 covered elements, 918 batches, 473,864 compressions) one proof per batch pads
+the opening circuits to 744,448 rows; the default caps give 138 proofs and 550,912 rows.
+128 bits proven security hold for bundles of up to 128 batches and 65,536 rows
+(`security` in `zk/tests/bundle.rs`).
+
 
 
 ## Results (H100, measured)
