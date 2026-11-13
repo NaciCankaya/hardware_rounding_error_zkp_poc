@@ -344,8 +344,8 @@ The same statement, batching and proof system cover every element of the attenti
 - **Still on the placeholder,** outside the attention block: the last layer's `res2`,
   `final_norm`, `lm_head`, `embed` and the layer-0 checks.
 
-Measured on the test vectors' honest run, the first batch of each operation per token, one batch
-at a time on 12 cores (Intel Xeon Platinum 8480CL):
+Measured on the test vectors' honest run, the first batch of each operation per token, one proof per
+batch, one at a time on 12 cores (Intel Xeon Platinum 8480CL):
 
 | | Elements | Prove / batch | Verify / batch | Proof |
 |---|---|---|---|---|
@@ -358,12 +358,23 @@ at a time on 12 cores (Intel Xeon Platinum 8480CL):
 | `res1` | 2 | 2.0 s | 0.25 s | 10.6 MB |
 | `score` | 2 | 2.1 s | 0.25 s | 11.2 MB |
 
-End to end through `prove` and `verify` (three batches at a time, four threads each, with other
-work on the node): of the honest run's 2,570 elements, 2,120 get zero-knowledge proofs, in 685
-batches (7.1 GB); proving takes 28 minutes, verifying 1.7 minutes, and the run is accepted. Of the
-bit-flip run's (`runs/b3_smoke500_cheat`) 1,961 elements, 1,751 get them, in 443 batches; the run
-is rejected, with exactly the flipped element failing ("committed as 0xbf65, the operation gives
-0xbf6d").
+End to end through `prove` and `verify`, with every element of the MLP and of the attention block
+proven in zero knowledge (three proofs at a time, four threads each, on the 12 cores above, with
+other work on the node; the bundles are described below):
+
+| Run | Elements: proven, placeholder | Batches | Proofs | Proof bytes | Prove | Verify | Verdict |
+|---|---|---|---|---|---|---|---|
+| honest (`runs/b3_smoke500`), one proof per batch | 2,370, 200 | 918 | 918 | 9.5 GB | 61 min | 4.1 min | accepted |
+| honest, bundles | 2,370, 200 | 918 | 138 | 2.0 GB | 34 min | 54 s | accepted |
+| bit-flip (`runs/b3_smoke500_cheat`), bundles | 1,771, 190 | 463 | 124 | 1.6 GB | 26 min | 29 s | rejected: the flipped element |
+| hidden prefix (`runs/kv_prefix_shared`), bundles | 3,511, 185 | 1,780 | 217 | 3.5 GB | 46 min | 51 s | rejected: token 20's embedding lookup |
+
+The bit-flip run fails on exactly the flipped element ("value 1234 of L5/gate is committed as
+0xbf65, the operation gives 0xbf6d"), which gets no proof; the other elements of its batch are
+proven without it. The hidden-prefix run fails on the one element that is false in it, which the
+placeholder still checks. A proof of a bundle takes 35 s (median; at most 56 s) and at most 5.2 GB.
+The prover's hang (above) hit 4 of the 479 bundle proofs and 15 of the 918 single ones; each was
+proven on a later attempt.
 
 ### Bundles: batches that share a proof
 
@@ -404,6 +415,51 @@ the opening circuits to 744,448 rows; the default caps give 138 proofs and 550,9
 128 bits proven security hold for bundles of up to 128 batches and 65,536 rows
 (`security` in `zk/tests/bundle.rs`).
 
+
+
+### How the attention circuits' constraints are tested
+
+Three kinds of tests, each for another question:
+
+- **Is the function right?** The witness generators reproduce `poc/slices.py` on every element of
+  the test-vector package (`tests/test_zk_mlp.py`). MUFU.EX2 and MUFU.RCP: the closed forms
+  against the measured tables on every input in scope (`research/`), and the circuits' tables
+  against the closed forms over all 2^23 fractions (`zk/tests/mufu.rs`). The fused multiply-add:
+  4.3 million triples against `f32::mul_add` (`zk/tests/fma.rs`).
+- **Is every constraint needed, and does a test notice when it is gone?** For each constraint
+  there is a witness that a cheating prover could give: one false value, every other column
+  fitted to it. The test checks that it breaks this constraint and nothing else, so without the
+  constraint it would pass (`zk/src/faults.rs`; the `tests` module of `state.rs`, `soft.rs`,
+  `value.rs`, `norm.rs`, `rope.rs` and `fma.rs`; `zk/tests/mufu.rs` for EX2 and RCP). Some of
+  these are real attacks: a sign "bit" of 1/2 hides a score from the running maximum, a flag of
+  1/2 makes any sum cancel to zero, an exponent of -5 with the sign bit passes 2^124 off as tiny.
+  Mutation testing confirms it: with each constraint removed in turn, a test fails.
+
+  | Circuit | Constraints removed in turn | A test fails | Implied by the others |
+  |---|---|---|---|
+  | `state.rs` | 20 | 20 | |
+  | `soft.rs` | 10 | 10 | |
+  | `norm.rs` | 9 | 9 | |
+  | `value.rs` | 5 | 5 | |
+  | `rope.rs` | 8 | 8 | |
+  | `ex2.rs` | 37 | 35 | 2: the middle case is a bit; the 7 bits of n |
+  | `rcp.rs` | 9 | 8 | 1: the 8 bits of the exponent |
+  | `fma.rs` | 50 | 45 | 5: the three modes are bits; a cap only in its mode (two) |
+  | name separation of bundles | 5 | 5 | |
+
+  A constraint in the last column follows from the others, so no witness breaks it alone; each
+  has its argument in the circuit's test, and for the multiply-add's alignment a solver checks
+  it (`research/fma_alignment_check.py`: over every exponent distance the constraints fix the
+  mode, the caps and the shift, and 11 of the 17 are needed for that).
+- **Do the pieces fit?** Tampered openings, statements the proof is not for, and the package's
+  cheat and tamper sets through the real prover and verifier (`zk/tests/poc.rs`,
+  `zk/tests/bundle.rs`, `tests/test_zk_mlp.py`).
+
+What this does not show: that the constraints are sufficient. The tests above show that each is
+needed and that the honest witness satisfies them; that nothing is missing rests on the
+reference comparisons, on the solver for the one subsystem it covers, and on review. The
+circuits taken over from the MLP (K-walk, RMSNorm, the pointwise operations, the openings) have
+their own tests; they were not mutation-tested here.
 
 
 ## Results (H100, measured)
