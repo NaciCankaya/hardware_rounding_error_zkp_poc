@@ -332,10 +332,11 @@ The same statement, batching and proof system cover every element of the attenti
   `zk/src/rcp.rs`), as MUFU.RSQ is. `research/ex2_datapath.py` and `research/rcp_datapath.py` check
   the closed forms against the measured tables on every input (0 of 4,278,190,082 non-NaN inputs
   differ for EX2, 0 of 2,113,929,217 positive normal inputs with a normal result for RCP).
-- **The fused multiply-add** (`zk/src/fma.rs`) rounds once, as the hardware does. `fma32` of
-  `poc/bf16.py` evaluates it in float64, which rounds twice where the float64 sum is not exact
-  (`double_rounding` in `zk/tests/fma.rs` has such an input); on the softmax's exponent the two
-  agree. Its operands and results must be ±0 or normal numbers.
+- **The fused multiply-add** (`zk/src/fma.rs`) rounds once, as the H100's instruction does: its
+  function and `fma32` of `poc/bf16.py` equal the hardware's results on operand triples that tell
+  one rounding from two (`tests/fma32_h100_vectors.json`; a product and sum through float64,
+  rounded to float32 afterwards, differs on a quarter of them). Its operands and results must be
+  ±0 or normal numbers.
 - **The running maximum** compares FP32 values as integers; a candidate that is infinite or NaN is
   rejected. If a tile's maximum is a zero and zeros of both signs attain it, the first is kept.
 - **The output accumulation** rejects an accumulator that is subnormal or NaN after its rescale

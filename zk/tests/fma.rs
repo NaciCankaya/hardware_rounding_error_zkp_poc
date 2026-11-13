@@ -50,7 +50,7 @@ fn native(a: u32, b: u32, c: u32) -> u32 {
     f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(c)).to_bits()
 }
 
-/// `fma32` of `poc/bf16.py`: the product and the sum in float64, rounded to float32.
+/// The product and the sum in float64, rounded to float32: two roundings.
 fn through_f64(a: u32, b: u32, c: u32) -> u32 {
     ((f32::from_bits(a) as f64 * f32::from_bits(b) as f64 + f32::from_bits(c) as f64) as f32).to_bits()
 }
@@ -113,9 +113,48 @@ fn matches_native() {
     }
 }
 
-/// `fma32` of the PoC rounds twice where the float64 sum is not exact: here the product
-/// (1 + 2^-12)^2 lies exactly between two FP32 values, and an addend of 2^-60 decides the
-/// rounding of the fused operation but vanishes in float64. The gadget is the fused one.
+/// The gadget's function is the H100's fused multiply-add on operand triples that tell one
+/// rounding from two: `tests/fma32_h100_vectors.json` of the PoC, measured with one kernel that
+/// the compiler contracts to the instruction. Half of the vectors lie on a tie that a tiny
+/// addend decides; there a sum through float64 gives another result on about half of them.
+#[test]
+fn h100_vectors() {
+    #[derive(serde::Deserialize)]
+    struct Vectors {
+        ties: usize,
+        a: Vec<u32>,
+        b: Vec<u32>,
+        c: Vec<u32>,
+        fused: Vec<u32>,
+    }
+    let v: Vectors = serde_json::from_str(include_str!("../../tests/fma32_h100_vectors.json")).unwrap();
+    assert!(v.a.len() >= 4000 && v.b.len() == v.a.len() && v.c.len() == v.a.len() && v.fused.len() == v.a.len());
+    let subnormal = |x: u32| x & 0x7F80_0000 == 0 && x & 0x7F_FFFF != 0;
+    let (mut twice, mut set) = (0, vec![]);
+    for i in 0..v.a.len() {
+        let (a, b, c, hw) = (v.a[i], v.b[i], v.c[i], v.fused[i]);
+        assert_eq!(native(a, b, c), hw);
+        assert!(i < v.ties || through_f64(a, b, c) == hw);
+        // out of the gadget's scope: a subnormal addend (some of the ties' tiny addends are)
+        match fma::fma(a, b, c) {
+            Ok(r) => {
+                assert_eq!(r, hw, "fma({a:#010x}, {b:#010x}, {c:#010x})");
+                twice += usize::from(through_f64(a, b, c) != hw);
+                set.push((a, b, c));
+            }
+            Err(_) => assert!(subnormal(c), "fma({a:#010x}, {b:#010x}, {c:#010x})"),
+        }
+    }
+    println!("{} of {} vectors in scope; {twice} of them differ through float64", set.len(), v.a.len());
+    assert!(set.len() > 3500 && twice > 500);
+    // the constraints hold on them
+    let set: Vec<(u32, u32, u32)> = set.into_iter().step_by(4).collect();
+    assert_eq!(stark::check_batch(&[FmaAir], vec![trace(&set)], &[vec![]]), (vec![vec![]], true));
+}
+
+/// A sum through float64 rounds twice where it is not exact: here the product (1 + 2^-12)^2
+/// lies exactly between two FP32 values, and an addend of 2^-60 decides the rounding of the
+/// fused operation but vanishes in float64. The gadget is the fused one.
 #[test]
 fn double_rounding() {
     let a = (1.0f32 + 2f32.powi(-12)).to_bits();

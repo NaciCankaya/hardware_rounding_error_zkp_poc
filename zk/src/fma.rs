@@ -3,10 +3,11 @@
 //! FlashAttention uses for the softmax's exponent, fma(score, c, -max · c), and for a lane sum's
 //! first add of a tile, fma(sum, rescale, p). With b = 1 it is the FP32 add of any signs.
 //!
-//! `fma32` evaluates a · b + c in float64 and rounds the result to float32. That is the fused
-//! multiply-add wherever the float64 sum is exact, which it is whenever the exact sum has at most
-//! 53 significant bits; beyond that it can round twice (`tests/fma.rs`, `double_rounding`,
-//! has such inputs). This gadget is the one-rounding operation, as the hardware computes it.
+//! One rounding, as the H100's fused multiply-add instruction: `tests/fma.rs` compares the
+//! function with the hardware's results on operand triples that tell one rounding from two
+//! (`../tests/fma32_h100_vectors.json`), and `fma32` is tested against the same. A product and
+//! sum in float64 that is then rounded to float32 rounds twice, and differs on such triples
+//! (`double_rounding`).
 //!
 //! Scope: every operand ±0 or a normal number, and a result that is ±0 or a normal number.
 //! Subnormal, infinite and NaN operands, and results that overflow or fall below 2^-126, are
