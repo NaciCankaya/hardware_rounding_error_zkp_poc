@@ -360,6 +360,42 @@ where
         .reduce(|| zero_counts(tables), add)
 }
 
+/// The lookups of `air` on `trace` that are no entry of their table: the table and the row,
+/// once per such lookup. With `stark::check_batch`, which only tells whether every bus
+/// balances, the tests of the gadgets see which range check or ROM lookup a witness breaks.
+pub fn misses<F, EF, A>(air: &A, trace: &RowMajorMatrix<F>, public: &[F]) -> Vec<(Table, usize)>
+where
+    F: PrimeField64,
+    EF: ExtensionField<F>,
+    A: Air<InteractionSymbolicBuilder<F, EF>> + for<'a> Air<DebugConstraintBuilder<'a, F>> + Sync,
+{
+    let tables = tables_of::<F, EF, A>(core::slice::from_ref(air));
+    let indices: Vec<Index> = tables.iter().map(|&t| Index::new(t)).collect();
+    let lookups = Lookups::<F>::from_air::<EF, _>(air);
+    let preprocessed = air.preprocessed_trace();
+    let height = trace.height();
+    let mut out = vec![];
+    for r in 0..height {
+        let window = |m: &RowMajorMatrix<F>| (m.row_slice(r).unwrap().to_vec(), m.row_slice((r + 1) % height).unwrap().to_vec());
+        let (main_cur, main_next) = window(trace);
+        let (pre_cur, pre_next) = preprocessed.as_ref().map_or((vec![], vec![]), window);
+        let main = VerticalPair::new(RowMajorMatrixView::new_row(&main_cur), RowMajorMatrixView::new_row(&main_next));
+        let pre = VerticalPair::new(RowMajorMatrixView::new(&pre_cur, pre_cur.len()), RowMajorMatrixView::new(&pre_next, pre_next.len()));
+        let builder = DebugConstraintBuilder::<F>::new(r, main, pre, public, F::from_bool(r == 0), F::from_bool(r + 1 == height), F::from_bool(r + 1 < height), &[]);
+        for l in lookups.iter() {
+            let Kind::Global(name) = &l.kind else { continue };
+            let Some(k) = tables.iter().position(|t| t.bus().name() == name) else { continue };
+            for (key, m) in l.elements.iter().zip(&l.multiplicities) {
+                let key: Vec<u64> = key.iter().map(|e| e.resolve(&builder).as_canonical_u64()).collect();
+                if m.resolve(&builder).as_canonical_u64() != 0 && indices[k].find(&key).is_none() {
+                    out.push((tables[k], r));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The main traces of `tables` for AIRs with their traces and public values: an entry's
 /// count is the number of lookups of it on the table's bus, over all their rows.
 pub fn table_traces<F, EF, A>(instances: &[(&A, &RowMajorMatrix<F>, &[F])], tables: &[Table]) -> Vec<RowMajorMatrix<F>>

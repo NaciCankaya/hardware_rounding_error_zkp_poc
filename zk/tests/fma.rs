@@ -7,8 +7,11 @@ use p3_lookup::InteractionBuilder;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
 use poc_zk::cols::{view, view_mut};
+use poc_zk::decode;
 use poc_zk::fma::{self, FmaCols};
-use poc_zk::stark::{self, HIDDEN_FRI, Val};
+use poc_zk::{fp32, range};
+use poc_zk::stark::{self, Challenge, HIDDEN_FRI, Val};
+use poc_zk::table::{self, Table};
 
 /// xorshift64*.
 struct Rng(u64);
@@ -192,6 +195,75 @@ where
 fn rejected(trace: RowMajorMatrix<Val>) -> bool {
     let (rows, balanced) = stark::check_batch(&[FmaAir], vec![trace], &[vec![]]);
     !rows[0].is_empty() || !balanced
+}
+
+/// What the first row of a trace breaks: how many constraints, and the tables that lack one of
+/// its lookups, once per lookup. No other row breaks anything.
+fn breaks(trace: &RowMajorMatrix<Val>) -> (usize, Vec<Table>) {
+    let failures = p3_air::check_all_constraints(&FmaAir, trace, &[], None).failures;
+    assert!(failures.iter().all(|f| f.row == 0), "{failures:?}");
+    let mut constraints: Vec<usize> = failures.iter().map(|f| f.constraint).collect();
+    constraints.dedup();
+    let misses = table::misses::<Val, Challenge, _>(&FmaAir, trace, &[]);
+    assert!(misses.iter().all(|m| m.1 == 0), "{misses:?}");
+    (constraints.len(), misses.into_iter().map(|m| m.0).collect())
+}
+
+/// A prover that fits the other columns to a false one. Each row below holds every constraint
+/// and lookup of the circuit but the one named: without that one the row would pass, with a
+/// false result.
+///   * an infinite multiplicand taken for a zero (its significand is 0, as a zero's): the
+///     result is the addend, not ±inf: an operand is finite;
+///   * `neg` = 1/2: X = (1 - 2·neg)·M is then 0 whatever the sum, an exact cancellation, and
+///     the result +0: `assert_bool(neg)`;
+///   * `small` = 2 on an exact cancellation (X = 0, no shift): harmless by itself, since any
+///     value but 1 forces z = 0: `assert_bool(small)`.
+#[test]
+fn cheats_rejected() {
+    let constraint = (1, vec![]);
+    // the honest row of the triple, changed by `f`: what it breaks
+    let cheat = |triple: (u32, u32, u32), f: &dyn Fn(&mut FmaRow<Val>)| {
+        let mut t = trace(&[triple]);
+        assert_eq!(breaks(&t), (0, vec![]));
+        f(view_mut(&mut t.values[..WIDTH]));
+        assert!(rejected(t.clone()));
+        breaks(&t)
+    };
+    let (b, c) = (1.5f32.to_bits(), 2.25f32.to_bits());
+    for sign in [0, 1 << 31] {
+        let inf = sign | 0x7F80_0000;
+        assert_eq!(
+            cheat((sign, b, c), &|r| {
+                decode::fill_operand(&mut r.f.a, inf);
+                r.a = Val::from_u32(inf);
+                assert_eq!(r.y, Val::from_u32(c));
+            }),
+            constraint
+        );
+        assert_eq!(
+            cheat((b, c, sign), &|r| {
+                decode::fill_operand(&mut r.f.c, inf);
+                r.c = Val::from_u32(inf);
+            }),
+            constraint
+        );
+    }
+    // 1.5 · 2 + 2.25 = 5.25, claimed to cancel
+    assert_eq!(
+        cheat((b, 2f32.to_bits(), c), &|r| {
+            assert_eq!(r.y, Val::from_u32(5.25f32.to_bits()));
+            r.f.neg = Val::TWO.inverse();
+            (r.f.x, r.f.nz, r.f.nz_inv, r.f.xn) = (Val::ZERO, Val::ZERO, Val::ZERO, Val::ZERO);
+            (r.f.sh, r.f.pow_sh) = (Val::ZERO, Val::ONE);
+            fp32::fill_round(&mut r.f.round, 0, 0);
+            range::fill(&mut r.f.biased_min, 0);
+            range::fill(&mut r.f.biased_max, 0);
+            (r.f.main, r.f.out, r.y) = (Val::ZERO, Val::ZERO, Val::ZERO);
+        }),
+        constraint
+    );
+    // 1.5 · 2 - 3 = 0
+    assert_eq!(cheat((b, 2f32.to_bits(), (-3f32).to_bits()), &|r| r.f.small = Val::TWO), constraint);
 }
 
 fn in_scope(set: Vec<(u32, u32, u32)>) -> Vec<(u32, u32, u32)> {
