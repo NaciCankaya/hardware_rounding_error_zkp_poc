@@ -1,4 +1,4 @@
-//! Witness generation: the integer computation of `block_fma` (Python reference),
+//! Witness generation: the integer computation of the emulator's `hw_block_fma_pre`,
 //! writing every intermediate value into one trace row.
 
 use p3_field::Field;
@@ -19,11 +19,11 @@ pub struct BlockFmaInput {
     pub b: [u16; NFMA],
 }
 
-/// Fills `row` for one block FMA, following Python `block_fma` step by step, and returns
+/// Fills `row` for one block FMA, following `hw_block_fma_pre` step by step, and returns
 /// the result. Fails only for an accumulator that is subnormal or NaN, which no block FMA
 /// produces.
 pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> Result<u32, OutOfScope> {
-    // acc = decode_fp32(acc_bits)
+    // acc = fp32_parts(acc_bits)
     let (acc_sign, acc_exp, acc_sig) = decode::fill_acc(&mut row.acc_in, input.acc)?;
 
     // prods = [product(a, b) for a, b in zip(a_bits, b_bits)]
@@ -32,15 +32,15 @@ pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> R
         prods.push(product::fill(&mut row.prods[i], input.a[i], input.b[i]));
     }
 
-    // m = max_exponent(acc, prods)
+    // m = max_exp of acc and prods
     let exps: Vec<(i64, i64)> = prods.iter().map(|&(_, e, s)| (e, s)).collect();
     let m = max_exponent::fill(&mut row.max_exponent, (acc_exp, acc_sig), &exps);
     let dist = |exp: i64, sig: i64| if sig != 0 { m - exp } else { 0 };
 
-    // aligned_acc = align_accumulator(acc, m)
+    // aligned_acc = align_fp32(acc, m)
     let aligned_acc = align::fill(&mut row.align_acc, acc_sign, acc_sig, dist(acc_exp, acc_sig), SHIFT_ACC);
 
-    // aligned = [align_product(p, m) for p in prods]
+    // aligned = [align_raw_product(p, m) for p in prods]
     let mut aligned = [0i64; NFMA];
     for (i, &(sign, exp, sig)) in prods.iter().enumerate() {
         aligned[i] = align::fill(&mut row.align_prods[i], sign, sig, dist(exp, sig), SHIFT_PROD);
@@ -49,7 +49,7 @@ pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> R
     // total = aligned_acc + sum(aligned)
     let total = aligned_acc + aligned.iter().sum::<i64>();
 
-    // acc_out = normalise_to_fp32(total, m)
+    // acc_out = fixed_to_fp32_trunc(total, m)
     Ok(normalise::fill(&mut row.normalise, total, m))
 }
 

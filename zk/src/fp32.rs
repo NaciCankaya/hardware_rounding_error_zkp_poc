@@ -1,7 +1,7 @@
-//! FP32 multiply, and add of non-negative values, rounding to nearest even with gradual
-//! underflow (IEEE-754 binary32), as numpy computes them on x86-64: the product of
-//! `bf16_mul` (`poc/slices.py`), and the multiplies and adds of RMSNorm (the emulator's
-//! `fp32_add`).
+//! FP32 multiply (`fp32_mul`), and add of non-negative values (`fp32_add`), rounding to
+//! nearest even with gradual underflow (IEEE-754 binary32), as numpy computes them on
+//! x86-64: the product of `bf16_mul` (`poc/slices.py`), and the multiplies and adds of
+//! RMSNorm (the emulator's `fp32_add`).
 //!
 //! Operands (`decode::eval_operand`): every pattern. Its value is sig · 2^(B - 150), with
 //! B = max(biased, 1) (255 for inf and NaN) and sig the 24-bit significand, with the leading
@@ -54,7 +54,7 @@
 //!
 //! Every case's bound on the exponent is range-checked in one limb: the exponents are
 //! integers in (-2^10, 2^10), so the checks hold over the integers, and the bounds of the
-//! cases exclude each other: a prover cannot choose another case than the reference's.
+//! cases exclude each other: a prover cannot choose another case than numpy's.
 //!
 //! Values are range-checked as 16-bit limbs (`range.rs`), below 2^32 (two limbs) unless
 //! stated otherwise; that is enough for no equation to wrap around modulo p.
@@ -102,13 +102,13 @@ pub struct RoundCols<T> {
     /// (sig mod 2^23) >> 1 for sig = floor(P / 2^sh), in 16-bit limbs (22 bits). **Proof
     /// helper**: pins sig to [2^23, 2^24) with the leading 1, else to [0, 2^23).
     pub half: [T; num_limbs(HALF_SIG_BITS)],
-    /// sig & 1. **Reference value** (Python `sig & 1`).
+    /// sig & 1. **Reference value** (the last kept bit).
     pub lsb: T,
-    /// P mod 2^sh, in 16-bit limbs. **Reference value** (Python `rem`).
+    /// P mod 2^sh, in 16-bit limbs. **Reference value** (the bits the rounding drops).
     pub rem: [T; num_limbs(WIDE_BITS)],
     /// 2^sh - 1 - rem. **Proof helper**: proves rem < 2^sh.
     pub rem_slack: [T; num_limbs(WIDE_BITS)],
-    /// 1 iff sig is rounded up. **Reference value** (Python's
+    /// 1 iff sig is rounded up. **Reference value** (round to nearest even:
     /// `rem > half or (rem == half and sig & 1)`).
     pub up: T,
     /// (2·rem + lsb + 2^sh - 1) mod 2^(sh+1). **Proof helper**.
@@ -169,7 +169,7 @@ pub struct MulCols<T> {
     /// The NaN operand's bits 16..22, one limb (6 bits). **Proof helper**.
     pub payload: [T; 1],
     /// P >> 24 for P = sig_a · sig_b (0 unless both operands are finite), two limbs (24
-    /// bits). **Reference value** (with `p_lo`, Python `ma * mb`).
+    /// bits). **Reference value** (with `p_lo`, `ma * mb` in `fill_mul`).
     pub p_hi: [T; 2],
     /// P mod 2^24, two limbs (24 bits).
     pub p_lo: [T; 2],
@@ -177,7 +177,7 @@ pub struct MulCols<T> {
     pub sticky: T,
     /// 1 / (P mod 2^24), or anything if it is 0. **Proof helper** for `sticky`.
     pub sticky_inv: T,
-    /// 1 iff P != 0. **Proof helper** (Python's `ma == 0 or mb == 0`).
+    /// 1 iff P != 0. **Proof helper**.
     pub nz: T,
     /// 1 iff P != 0 and the result is subnormal or 0: its last place is 2^-149. **Proof
     /// helper**.
@@ -203,11 +203,11 @@ pub struct MulCols<T> {
     /// 253 - e for a normal result that does not overflow, else 0; one limb. **Proof
     /// helper**: proves e <= 253.
     pub biased_max: [T; 1],
-    /// The result pattern. **Reference value** (Python `fp32_mul`'s return value).
+    /// The result pattern. **Reference value** (numpy's float32 product).
     pub out: T,
 }
 
-/// Python `fp32_mul(a_bits, b_bits)`. Returns the two operand patterns and the result
+/// `fp32_mul(a_bits, b_bits)`. Returns the two operand patterns and the result
 /// pattern (the column `out`).
 ///
 /// No wrap-around: P = (P >> 24) · 2^24 + P mod 2^24 < 2^48 and fin · sig_a · sig_b < 2^48;
@@ -300,7 +300,7 @@ pub struct AddCols<T> {
     /// **Proof helper**.
     pub swap: T,
     /// min(d, 26) for d = the big operand's biased exponent minus the small one's.
-    /// **Proof helper** (Python `ea - e` or `eb - e`).
+    /// **Proof helper**.
     pub shift: T,
     /// 1 iff shift = 26 <= d. **Proof helper**.
     pub capped: T,
@@ -310,7 +310,7 @@ pub struct AddCols<T> {
     pub pow: T,
     /// 1 iff the exact sum's leading bit lies one above the big operand's. **Proof helper**.
     pub carry: T,
-    /// 1 iff a or b is non-zero. **Proof helper** (Python's `mb == 0`, `ma == 0`).
+    /// 1 iff a or b is non-zero. **Proof helper**.
     pub nz: T,
     /// 1 iff the sum is subnormal: both operands below 2^-126 and P < 2^23. **Proof
     /// helper**.
@@ -321,11 +321,11 @@ pub struct AddCols<T> {
     /// biased - 255 if the sum overflows, else 254 - biased for the big operand's biased
     /// exponent + carry, 0 for a zero sum; one limb. **Proof helper**.
     pub biased_max: [T; 1],
-    /// The result pattern. **Reference value** (Python `fp32_add`'s return value).
+    /// The result pattern. **Reference value** (what the emulator's `fp32_add` returns).
     pub out: T,
 }
 
-/// Python `fp32_add(a_bits, b_bits)` for non-negative operands, none NaN. Returns the two
+/// `fp32_add(a_bits, b_bits)` for non-negative operands, none NaN. Returns the two
 /// operand patterns; the result pattern is the column `out`.
 ///
 /// No wrap-around: P = sig_big · 2^shift + sig_small < 2^24 · 2^31 + 2^24.
@@ -362,7 +362,7 @@ pub fn eval_add<AB: InteractionBuilder>(builder: &mut AB, c: &AddCols<AB::Var>) 
     let nz_b = AB::Expr::from(cb.snz) + not::<AB>(cb.fin);
     builder.assert_eq(c.nz, nz_a.clone() + nz_b.clone() - nz_a * nz_b);
 
-    // round P = (ma << (ea - e)) + (mb << (eb - e)) at d + carry, or exactly (low)
+    // round P = sig_big · 2^shift + sig_small at shift + carry, or exactly (low)
     builder.assert_bool(c.carry);
     builder.assert_bool(c.low);
     let lead = AB::Expr::from(c.nz) - c.low;

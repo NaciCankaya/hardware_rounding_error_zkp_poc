@@ -1,17 +1,13 @@
-//! Layer 0 of the reference: decoding the operands and the accumulator.
-//!
-//! Python (`decode_bf16`, `decode_fp32`): a bit pattern -> `(sign, exp, sig)`. That reference
-//! takes BF16 inputs that are ±0 or normal with `exp` in [-40, 40], and FP32 accumulators
-//! that are ±0 or normal (biased in [1, 254]); the circuits take more.
+//! Decoding the operands and the accumulator: a bit pattern -> `(sign, exp, sig)`.
 //!
 //! The GEMM covers every input, as the emulator (`emulator/tc_emulator.py`) decodes it:
 //!   * BF16, `extract_parts`: biased 0 gives exponent -126 and the significand the 7 stored
 //!     bits, without a leading 1 (0 for ±0); biased 255 gives exponent 128 and again the
 //!     stored bits (0 for ±inf, whose products therefore count as zero; 1..127 for NaN);
 //!     otherwise exponent biased - 127 and the significand with the leading 1.
-//!   * FP32 accumulator, `fp32_parts`: as Python, and ±inf (biased 255, fraction 0) with
-//!     significand 0, a zero term. A block FMA's accumulator is the K-walk's +0 or a result
-//!     of `fixed_to_fp32_trunc`, which is never subnormal or NaN; those stay rejected.
+//!   * FP32 accumulator, `fp32_parts`: as `decode_fp32`, and ±inf (biased 255, fraction 0)
+//!     with significand 0, a zero term. A block FMA's accumulator is the K-walk's +0 or a
+//!     result of `fixed_to_fp32_trunc`, which is never subnormal or NaN; those stay rejected.
 //!
 //! The product, the residual add, RMSNorm and the FP32 operands of `fp32.rs` cover every
 //! pattern too (RMSNorm rejects NaN), decoded as `extract_parts` does (`eval_operand` for
@@ -29,8 +25,8 @@
 //! FP32 accumulator, constraints: the pattern is committed as its three fields, the sign
 //! bit, the biased exponent and the stored fraction, and the pattern is their weighted sum.
 //! The fraction is range-checked exactly (16-bit limbs, `range.rs`), and the checks on the
-//! biased exponent accept exactly the patterns Python accepts and ±inf (`eval_acc`). These
-//! bounds make the fields those of the pattern: the fraction below 2^23, the biased
+//! biased exponent accept exactly the patterns `decode_fp32` accepts and ±inf (`eval_acc`).
+//! These bounds make the fields those of the pattern: the fraction below 2^23, the biased
 //! exponent below 2^8, the sign a bit.
 //!
 //! `exp` is an expression, `biased - 127` (BF16: `exp + 127` is the table's column). For a
@@ -51,8 +47,8 @@ pub const FP32_MANT_BITS: usize = 23;
 /// The differences of the biased exponent to its bounds, checked below 2^16 (one limb).
 pub const EXP_DIFF_BITS: usize = 16;
 
-/// A decoded value, as returned by Python `decode_bf16` / `decode_fp32` (the emulator's
-/// `extract_parts` / `fp32_parts`).
+/// A decoded value, as returned by `extract_parts` / `fp32_parts` (here and in the
+/// emulator).
 #[derive(Clone, Debug)]
 pub struct Decoded<E> {
     /// Sign bit.
@@ -68,29 +64,29 @@ pub struct Decoded<E> {
 /// One BF16 operand (`a[i]` or `b[i]`): an entry of the `Bf16` table (`eval_parts`).
 #[repr(C)]
 pub struct Bf16Cols<T> {
-    /// The input pattern. **Reference value** (Python `bits`).
+    /// The input pattern. **Reference value**.
     pub pattern: T,
-    /// Bit 15 of the pattern. **Reference value** (Python `sign`).
+    /// Bit 15 of the pattern. **Reference value** (`extract_parts`' `signs[i]`).
     pub sign: T,
     /// `exp + 127`: bits 7..15 of the pattern, except 1 where they are 0 (`extract_parts`'
-    /// exponent -126). **Reference value** (Python `biased`).
+    /// exponent -126). **Reference value** (`extract_parts`' `exps[i]` + 127).
     pub biased: T,
-    /// The significand (`Decoded::sig`). **Reference value** (Python `sig`, returned by
-    /// `decode_bf16`; the emulator's `sigs[i]` of `extract_parts`).
+    /// The significand (`Decoded::sig`). **Reference value** (`extract_parts`' `sigs[i]`).
     pub sig: T,
 }
 
 /// The FP32 accumulator `acc_in` (`AccCols`).
 #[repr(C)]
 pub struct Fp32Cols<T> {
-    /// Bit 31 of the input pattern. **Reference value** (Python `sign`).
+    /// Bit 31 of the input pattern. **Reference value** (`fp32_parts`' `sign`).
     pub sign: T,
-    /// Bits 23..31 of the input pattern. **Reference value** (Python `biased`).
+    /// Bits 23..31 of the input pattern. **Reference value** (`fp32_parts`' `biased`).
     pub biased: T,
-    /// Bits 0..23 of the input pattern, in 16-bit limbs. **Reference value** (Python `frac`).
+    /// Bits 0..23 of the input pattern, in 16-bit limbs. **Reference value** (`fp32_parts`'
+    /// `frac`).
     pub frac: [T; num_limbs(FP32_MANT_BITS)],
     /// 1 iff the biased exponent is non-zero, i.e. the accumulator is not ±0.
-    /// **Proof helper** (Python's `biased == 0` test).
+    /// **Proof helper** (`fp32_parts`' `biased == 0` test).
     pub nz: T,
     /// 1 / biased exponent, or anything if it is 0. **Proof helper** for `nz`.
     pub nz_inv: T,
@@ -237,7 +233,7 @@ pub fn extract_parts(bits: u16) -> (i64, i64, i64) {
     }
 }
 
-/// Python `decode_fp32`. Zero: exponent -127 (unused).
+/// The emulator's `fp32_parts` of ±0 or a normal accumulator. Zero: exponent -127 (unused).
 pub fn decode_fp32(bits: u32) -> Result<(i64, i64, i64), OutOfScope> {
     let sign = (bits >> 31) as i64;
     let biased = ((bits >> 23) & 0xFF) as i64;

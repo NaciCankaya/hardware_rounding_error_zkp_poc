@@ -1,12 +1,11 @@
-//! Step 3 of the reference: `align_product(p, max_exp)` and
-//! `align_accumulator(acc, max_exp)` (the emulator's `align_raw_product` and `align_fp32`).
+//! Step 3 of the block FMA (`air.rs`): the emulator's `align_raw_product` and `align_fp32`.
 //!
-//! Python places a term in the 27-bit window, truncating toward zero, and returns the
+//! Each places a term in the 27-bit window, truncating toward zero, and returns the
 //! signed value. With the distance `d = max_exp - exponent` from `max_exponent.rs`, every
 //! branch of both functions computes
 //!     v = floor(sig * 2^shift / 2^d),   returned as -v if sign else v,
 //! with `shift = SHIFT_CONST = 11` for a product (`raw_sig` < 2^16, whatever its leading
-//! bit: subnormal and NaN operands give products below 2^15) and `NEAB = 2` for the
+//! bit: subnormal and NaN operands give products below 2^15) and `PARAM_NEAB = 2` for the
 //! accumulator (`sig`, 0 or in [2^23, 2^24): the accumulator is never subnormal, so the
 //! emulator's fixed leading bit 23 holds), for every d in [0, 508]:
 //!   * `align_raw_product`, `shift = 11 - d`: if `shift >= 0` the left shift
@@ -40,8 +39,8 @@ use crate::product::Product;
 use crate::range::{self, checked_value, num_limbs, range_check};
 use crate::table::{DROPPED_FROM, lookup_pow2};
 
-pub const SHIFT_PROD: u64 = 11; // Python SHIFT_CONST
-pub const SHIFT_ACC: u64 = 2; // Python NEAB
+pub const SHIFT_PROD: u64 = 11; // the emulator's SHIFT_CONST
+pub const SHIFT_ACC: u64 = 2; // the emulator's PARAM_NEAB
 // v and r lie below 2^27 (the window). Checked below 2^32, two full limbs: that suffices
 // for v * 2^d + r not to wrap around. 2^d - 1 - r < 2^31 with d < 32, and the same bound
 // excludes a negative difference, which modulo p lies far above 2^32 (`range.rs`).
@@ -53,12 +52,12 @@ pub const SLACK_BITS: usize = 32;
 #[repr(C)]
 pub struct AlignCols<T> {
     /// 1 iff d >= 32: the term falls entirely below the window and v = 0. **Proof
-    /// helper** (Python: one of the early `return 0`s).
+    /// helper** (the emulator: one of the early `return 0`s).
     pub dropped: T,
     /// 2^d, or 0 if d >= 32. **Proof helper**: the divisor in the alignment equation.
     pub pow: T,
     /// |v|, the aligned and truncated magnitude, in 16-bit limbs; in [0, 2^27).
-    /// **Reference value** (Python `v` in `align_product` / `align_accumulator`).
+    /// **Reference value** (`aligned` in `align_raw_product` / `align_fp32`).
     pub v_limbs: [T; num_limbs(V_BITS)],
     /// The bits cut off by the truncation, r = sig * 2^shift - v * 2^d, in 16-bit limbs.
     /// **Proof helper**.
@@ -67,7 +66,7 @@ pub struct AlignCols<T> {
     pub slack_limbs: [T; num_limbs(SLACK_BITS)],
 }
 
-/// Python `align_product(p, max_exp)`: returns the signed aligned value.
+/// The emulator's `align_raw_product`: returns the signed aligned value.
 pub fn eval_product<AB: InteractionBuilder>(
     builder: &mut AB,
     c: &AlignCols<AB::Var>,
@@ -78,7 +77,7 @@ pub fn eval_product<AB: InteractionBuilder>(
     signed::<AB>(p.sign.clone(), v)
 }
 
-/// Python `align_accumulator(acc, max_exp)`: returns the signed aligned value.
+/// The emulator's `align_fp32`: returns the signed aligned value.
 pub fn eval_accumulator<AB: InteractionBuilder>(
     builder: &mut AB,
     c: &AlignCols<AB::Var>,

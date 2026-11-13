@@ -1,10 +1,9 @@
-//! K-walks with private operands and results: `k_walk(a_row, b_col)` of the reference,
-//! one per output element of a GEMM, followed by the epilogue
-//! `fp32_to_bf16_rne`.
+//! K-walks with private operands and results: the PoC's `dot` (`poc/emu.py`), one per
+//! output element of a GEMM, followed by the epilogue `fp32_to_bf16_rne`.
 //!
-//! Python `k_walk`: start from a zero accumulator and apply one MMA (on H100: one block
-//! FMA, `air::eval_block_fma`) per 16-wide slice of K, in K order. The state after the
-//! last MMA is the result.
+//! A K-walk, as the emulator's `tc_matmul_opt` runs it: start from a zero accumulator and
+//! apply one MMA (on H100: one block FMA, `air::eval_block_fma`) per 16-wide slice of K, in
+//! K order. The state after the last MMA is the result.
 //!
 //! A run is M rows of A against N columns of B: M·N chains (r, c), each K/16 rows, one
 //! after another. The operands and the BF16 results leave on the permutation bus `BUS`,

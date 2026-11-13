@@ -1,8 +1,7 @@
-//! Generates the SiLU table: `gen_silu_table.py` computes `silu` of the reference
-//! on every BF16 pattern from its formula, checks the table against the
-//! checksum of the one measured on the H100 (`../data/h100_tables.sha256`), and writes it
-//! to OUT_DIR, where `silu.rs` includes it. Runs `python3`, or the Python in `POC_PYTHON`;
-//! the script needs only the standard library.
+//! Generates the SiLU table: `gen_silu_table.py` computes `silu` on every BF16 pattern from
+//! its formula, checks the table against the checksum of the one measured on the H100
+//! (`../data/h100_tables.sha256`), and writes it to OUT_DIR, where `silu.rs` includes it.
+//! Runs `python3`, or the Python in `POC_PYTHON`; the script needs only the standard library.
 
 use std::path::PathBuf;
 use std::process::Command;

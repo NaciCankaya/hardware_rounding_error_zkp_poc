@@ -1,6 +1,6 @@
-//! Layer 2 of the RMSNorm reference: `mufu_rsq(v)`, the H100's MUFU.RSQ.
+//! The H100's MUFU.RSQ, as RMSNorm uses it: `rsq(v)`, this crate's model of its datapath.
 //!
-//! Python: the quadratic interpolator of Oberman and Siu (ARITH-17, 2005), with the ROM
+//! The model: the quadratic interpolator of Oberman and Siu (ARITH-17, 2005), with the ROM
 //! recovered from the H100's outputs. For a positive normal v:
 //!   * v = x0 · 4^k with x0 in [1, 4); the result is rsq(x0) · 2^-k;
 //!   * the segment s = 64·(x0 ≥ 2) + the top 6 mantissa bits selects (C0, C1, C2);
@@ -51,7 +51,8 @@ use crate::range::{self, checked_value, num_limbs, range_check};
 
 pub const ROM_BUS: LookupBus<'static> = LookupBus::new("MUFU.RSQ ROM");
 
-/// Python RSQ_SEGMENT_BITS, RSQ_XL_BITS, RSQ_SQUARER_CUT.
+/// The mantissa bits that select the segment, xl's bits, and the squarer's cut (it keeps
+/// the partial products of weight ≥ 2^19).
 pub const SEGMENT_BITS: usize = 6;
 pub const XL_BITS: usize = 17;
 pub const SQUARER_CUT: usize = 19;
@@ -59,7 +60,7 @@ pub const SEGMENTS: usize = 2 << SEGMENT_BITS;
 /// Y − 2^23 is checked below 2^24.
 pub const Y_BITS: usize = 24;
 
-/// Python RSQ_ROM: (C0, |C1|, C2) per segment, x0 in [1, 2) (0..64), then [2, 4).
+/// The ROM: (C0, |C1|, C2) per segment, x0 in [1, 2) (0..64), then [2, 4).
 pub const ROM: [(u64, u64, u64); SEGMENTS] = [
     (67108863, 65531, 754), (66590639, 64024, 725), (66084241, 62575, 698), (65589221, 61179, 672),
     (65105162, 59835, 648), (64631663, 58539, 625), (64168347, 57289, 603), (63714855, 56083, 582),
@@ -95,7 +96,7 @@ pub const ROM: [(u64, u64, u64); SEGMENTS] = [
     (34091340, 17183, 103), (33954699, 16977, 101), (33819689, 16775, 99), (33686281, 16578, 97),
 ];
 
-/// Python `rsq_square(xl) >> 17`: the kept partial products of xl^2, all of weight ≥ 2^19.
+/// sq >> 17: the kept partial products of xl^2, all of weight ≥ 2^19.
 pub fn square(xl: u64) -> u64 {
     let mut sq = 0;
     for i in 0..XL_BITS {
@@ -136,7 +137,7 @@ fn significand(odd: u64, hi: u64, xl: u64) -> u64 {
     ((c0 << 14) + c2 * square(xl) - c1 * xl - 1) >> 16
 }
 
-/// Python `mufu_rsq(v_bits)` for a positive normal v; +0 for v = +inf.
+/// MUFU.RSQ(v) for a positive normal v; +0 for v = +inf.
 pub fn rsq(v: u32) -> Result<u32, OutOfScope> {
     let (kk, odd, hi, xl) = split(v)?;
     if v == INF {
@@ -150,7 +151,7 @@ pub fn rsq(v: u32) -> Result<u32, OutOfScope> {
 /// The MUFU.RSQ of one value.
 #[repr(C)]
 pub struct RsqCols<T> {
-    /// k + 64 for v = x0 · 4^k, x0 in [1, 4). **Reference value** (Python `k`).
+    /// k + 64 for v = x0 · 4^k, x0 in [1, 4). **Reference value** (`kk` in `split`).
     pub kk: T,
     /// kk − 1 and 127 + inf − kk, one limb each. **Proof helper**: 1 ≤ kk ≤ 127, or 128
     /// for +inf.
@@ -158,28 +159,28 @@ pub struct RsqCols<T> {
     pub kk_max: [T; 1],
     /// 1 iff v = +inf. **Proof helper** (the emulator's 1/sqrt(inf) = 0 and `corr_even[0]`).
     pub inf: T,
-    /// 1 iff x0 ≥ 2. **Reference value** (Python `odd`).
+    /// 1 iff x0 ≥ 2. **Reference value** (`odd` in `split`).
     pub odd: T,
-    /// The top 6 mantissa bits, one limb. **Reference value** (Python `mant >> 17`).
+    /// The top 6 mantissa bits, one limb. **Reference value** (`mant >> XL_BITS` in `split`).
     pub hi: [T; 1],
-    /// xl's bits, least significant first. **Reference value** (Python `xl`).
+    /// xl's bits, least significant first. **Reference value** (`xl` in `split`).
     pub xl: [T; XL_BITS],
-    /// The ROM entry of the segment: C0, |C1|, C2. **Reference value** (Python `RSQ_ROM[s]`).
+    /// The ROM entry of the segment: C0, |C1|, C2. **Reference value** (`ROM[s]`).
     pub c0: T,
     pub c1: T,
     pub c2: T,
-    /// Y − 2^23 in 16-bit limbs (24 bits). **Reference value** (Python `y` before the
+    /// Y − 2^23 in 16-bit limbs (24 bits). **Reference value** (`significand`, before the
     /// special case).
     pub y: [T; num_limbs(Y_BITS)],
     /// The 16 bits below Y, one limb. **Proof helper**.
     pub rem: [T; 1],
-    /// 1 iff x0 ≠ 1. **Proof helper** (Python's `mant == 0 and not odd`).
+    /// 1 iff x0 ≠ 1. **Proof helper** (1 − `z` in `rsq`).
     pub nz: T,
     /// 1 / (mantissa + odd · 2^23), or anything if that is 0. **Proof helper** for `nz`.
     pub nz_inv: T,
 }
 
-/// Python `mufu_rsq(v_bits)`, v a positive normal number or +inf. Returns the patterns of v
+/// `rsq(v)`, v a positive normal number or +inf. Returns the patterns of v
 /// and of the result; the ROM lookup counts `count` (0 or 1).
 pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &RsqCols<AB::Var>, count: AB::Expr) -> (AB::Expr, AB::Expr) {
     // v = x0 · 4^k: biased exponent 2·kk − 1 + odd, mantissa hi·2^17 + xl; +inf: kk = 128
@@ -201,11 +202,11 @@ pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &RsqCols<AB::Var>, coun
     builder.when(c.inf).assert_eq(kk.clone(), AB::Expr::from_u64(128));
     builder.when(c.inf).assert_zero(low.clone());
 
-    // (C0, |C1|, C2) = RSQ_ROM[64·odd + hi]
+    // (C0, |C1|, C2) = ROM[64·odd + hi]
     let segment = AB::Expr::from_u64(1 << SEGMENT_BITS) * c.odd + hi;
     ROM_BUS.lookup_key(builder, [segment, c.c0.into(), c.c1.into(), c.c2.into()], Count::bounded(count, 1));
 
-    // y = (C0·2^14 + C1·xl + C2·(sq >> 17) − 1) >> 16
+    // y = (C0·2^14 − |C1|·xl + C2·(sq >> 17) − 1) >> 16
     let mut q = AB::Expr::ZERO;
     for i in 0..XL_BITS {
         if 2 * i >= SQUARER_CUT {
@@ -244,7 +245,7 @@ pub fn rom_entry(s: usize) -> [u64; 4] {
 
 // ---------------------------------------------------------------- witness
 
-/// Fills the columns for v and returns (`mufu_rsq(v)`, its segment).
+/// Fills the columns for v and returns (`rsq(v)`, its segment).
 pub fn fill<F: Field>(c: &mut RsqCols<F>, v: u32) -> Result<(u32, usize), OutOfScope> {
     let (kk, odd, hi, xl) = split(v)?;
     let s = ((odd << SEGMENT_BITS) | hi) as usize;

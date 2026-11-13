@@ -5,8 +5,8 @@
 //! One proof is one operation of a layer on a list of elements:
 //!
 //! ```text
-//! Rms          rms2      = rms_norm(res1, rms2.w)                      ("rms", l, 2)
-//! Gemm(proj)   proj[n]   = bf16(k_walk(x, proj.w[n]))                  ("gemm", l, proj, n)
+//! Rms          rms2      = rmsnorm(res1, rms2.w)                       ("rms", l, 2)
+//! Gemm(proj)   proj[n]   = bf16(dot(x, proj.w[n]))                     ("gemm", l, proj, n)
 //!                          x = rms2 for gate and up, mul for down
 //! Silu         silu[j]   = silu(gate[j])                               ("silu", l, j)
 //! Mul          mul[j]    = bf16(silu[j] · up[j])                       ("mul", l, j)

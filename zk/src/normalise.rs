@@ -1,13 +1,12 @@
-//! Step 5 of the reference: `normalise_to_fp32(total, max_exp)` (the emulator's
-//! `fixed_to_fp32_trunc`).
+//! Step 5 of the block FMA (`air.rs`): the emulator's `fixed_to_fp32_trunc`.
 //!
-//! Python converts the exact sum back to FP32 by truncation: with `msb` the index of the
+//! It converts the exact sum back to FP32 by truncation: with `msb` the index of the
 //! leading bit of `mag = |total|`, the exponent is `max_exp + msb - 25` and the
 //! significand is the top 24 bits of `mag`. A zero total gives +0.
 //! Constraints: (msb, 2^msb, 0) is looked up in the `Pow2` table (`table.rs`), so
 //! 0 <= msb < 32; `2^msb <= mag < 2^(msb+1)` pins `msb`; `mag * 2^23 = sig * 2^msb + rem`
-//! with `0 <= rem < 2^msb` gives `sig = floor(mag * 2^23 / 2^msb)`, which is Python's
-//! `mag >> (msb - 23)` or `mag << (23 - msb)`.
+//! with `0 <= rem < 2^msb` gives `sig = floor(mag * 2^23 / 2^msb)`, which is the
+//! emulator's `mag >> (msb - 23)` or `mag << (23 - msb)`.
 //!
 //! The biased exponent `biased = max_exp + msb - 25 + 127` is an integer in [-98, 389]
 //! (`max_exp` in [-200, 256], `max_exponent.rs`). The emulator has three cases for a
@@ -49,15 +48,16 @@ pub const BIASED_INF: u64 = 255;
 
 #[repr(C)]
 pub struct NormaliseCols<T> {
-    /// 1 iff total < 0. **Reference value** (Python `sign`).
+    /// 1 iff total < 0. **Reference value** (the emulator's `sign`).
     pub sign: T,
-    /// |total| in 16-bit limbs. **Reference value** (Python `mag`).
+    /// |total| in 16-bit limbs. **Reference value** (the emulator's `mag`).
     pub mag: [T; num_limbs(WIDE_BITS)],
-    /// 1 iff total != 0. **Proof helper** (Python's `if total == 0`).
+    /// 1 iff total != 0. **Proof helper** (the emulator's `if (sum == 0)`).
     pub nz: T,
     /// 1 / mag, or anything if mag = 0. **Proof helper** for `nz`.
     pub nz_inv: T,
-    /// Index of the leading bit of mag (0 if mag = 0). **Reference value** (Python `msb`).
+    /// Index of the leading bit of mag (0 if mag = 0). **Reference value** (the emulator's
+    /// `msb`).
     pub msb: T,
     /// 2^msb. **Proof helper**.
     pub pow: T,
@@ -65,8 +65,8 @@ pub struct NormaliseCols<T> {
     pub above: [T; num_limbs(WIDE_BITS)],
     /// 2^(msb+1) - 1 - mag in 16-bit limbs. **Proof helper**: proves mag < 2^(msb+1).
     pub below: [T; num_limbs(WIDE_BITS)],
-    /// The 23 fraction bits of the result, in 16-bit limbs. **Reference value** (Python
-    /// `sig & 0x7FFFFF`; the significand is 2^23 + this).
+    /// The 23 fraction bits of the result, in 16-bit limbs. **Reference value** (the
+    /// emulator's `result_sig` after `&= 0x7FFFFF`; the significand is 2^23 + this).
     pub frac: [T; num_limbs(FRAC_BITS)],
     /// The bits of mag below the 24 kept ones, rem = mag * 2^23 - sig * 2^msb, in 16-bit
     /// limbs. **Proof helper**.
@@ -88,7 +88,7 @@ pub struct NormaliseCols<T> {
     pub biased_max: [T; 1],
 }
 
-/// Python `normalise_to_fp32(total, max_exp)`: returns the FP32 bit pattern, of degree 2:
+/// The emulator's `fixed_to_fp32_trunc`: returns the FP32 bit pattern, of degree 2:
 /// +0, a normal number (biased in [1, 254]) or ±inf, below 2^32.
 ///
 /// No wrap-around: mag * 2^23 < 2^55 and sig * 2^msb + rem < 2^24 * 2^31 + 2^32 < p.

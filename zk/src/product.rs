@@ -1,7 +1,7 @@
-//! Step 1 of the reference: `product(a_bits, b_bits)` (the emulator's product loop in
-//! `hw_block_fma_pre`).
+//! Step 1 of the block FMA (`air.rs`): the product of two BF16 operands (the emulator's
+//! product loop in `hw_block_fma_pre`).
 //!
-//! Python: decode both operands, then signs XOR, exponents add, significands multiply
+//! Decode both operands, then signs XOR, exponents add, significands multiply
 //! as integers. The product is not normalised. With the emulator's `extract_parts`
 //! (`decode.rs`) every operand pattern decodes: `raw_exp` lies in [-252, 256] (-126 - 126
 //! to 128 + 128), and `raw_sig` in [2^14, 2^16) for two normal operands, below 2^15 if one
@@ -14,7 +14,8 @@ use p3_lookup::InteractionBuilder;
 use crate::decode::{self, Bf16Cols};
 use crate::gadgets::xor;
 
-/// Python `Product`: value = (-1)^sign * raw_sig * 2^(raw_exp - 14).
+/// A product, the emulator's `prod_signs[i]`, `raw_exps[i]` and `raw_sigs[i]`:
+/// value = (-1)^sign * raw_sig * 2^(raw_exp - 14).
 #[derive(Clone, Debug)]
 pub struct Product<E> {
     pub sign: E,
@@ -30,12 +31,12 @@ pub struct ProductCols<T> {
     pub a: Bf16Cols<T>,
     /// The operand `b_bits`.
     pub b: Bf16Cols<T>,
-    /// `sig_a * sig_b`. **Reference value** (Python `Product.raw_sig`). A column rather
+    /// `sig_a * sig_b`. **Reference value** (the emulator's `raw_sigs[i]`). A column rather
     /// than an expression to keep the alignment constraints at degree 3.
     pub raw_sig: T,
 }
 
-/// Python `product(a_bits, b_bits)`. Returns the two bit patterns and the product.
+/// The product of `a_bits` and `b_bits`. Returns the two bit patterns and the product.
 pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &ProductCols<AB::Var>) -> (AB::Expr, AB::Expr, Product<AB::Expr>) {
     // sa, ea, ma = extract_parts(a_bits); sb, eb, mb = extract_parts(b_bits)
     let (a_bits, a) = decode::eval_parts::<AB>(builder, &c.a);

@@ -1,10 +1,10 @@
-//! Step 2 of the reference: `max_exponent(acc, prods)`.
+//! Step 2 of the block FMA (`air.rs`): `max_exp` of the accumulator and the products.
 //!
 //! The emulator (`hw_block_fma_pre`) starts from -200 and raises it to the exponent of
 //! every non-zero product (`raw_exp`) and of the non-zero accumulator (`exp`) above it:
 //!     max_exp = max(-200, exponents of the non-zero terms).
 //! Its `if (max_exp < -200) return 0` never fires. Constraints, per term t:
-//!   * `nz_t` = 1 iff the term is non-zero (Python's `if p.raw_sig` / `if acc_sig`);
+//!   * `nz_t` = 1 iff the term is non-zero (the emulator's tests of `raw_sigs[i]` / `sig`);
 //!   * the distance `d_t = max_exp - exp_t` (0 for a zero term) lies in [0, 2^9), so
 //!     `max_exp >= exp_t`. That range comes from the lookup of d in the `Pow2` table,
 //!     which `align.rs` makes for every term (`table::lookup_pow2`);
@@ -24,8 +24,8 @@
 //! 2^-200), the result always underflows to +0 (`normalise.rs`: the biased exponent is at
 //! most -200 + 31 - 25 + 127 < 0).
 //!
-//! The distances are what alignment needs (Python: `shift = raw_exp - max_exp + 11`),
-//! so `align.rs` reads `d` from here.
+//! The distances are what alignment needs (`align_raw_product`'s `shift` is
+//! `raw_exp - max_exp + SHIFT_CONST` = 11 - d), so `align.rs` reads `d` from here.
 
 use p3_air::AirBuilder;
 use p3_field::{Field, PrimeCharacteristicRing};
@@ -47,13 +47,13 @@ pub const FLOOR_D_BITS: usize = 16;
 #[repr(C)]
 pub struct TermCols<T> {
     /// 1 iff the term is non-zero (its significand is non-zero). **Proof helper**
-    /// (Python's `if p.raw_sig` / `if acc_sig`).
+    /// (the emulator's tests of `raw_sigs[i]` / `sig`).
     pub nz: T,
     /// 1 / significand, or anything for a zero term. **Proof helper** for `nz`.
     pub nz_inv: T,
     /// Distance `d = max_exp - exponent`, 0 for a zero term, in [0, 2^9).
-    /// **Reference value**: Python's alignment shift is `11 - d` for a product and
-    /// `2 - d` for the accumulator. Its range also proves `max_exp >= exponent`.
+    /// **Reference value**: the emulator's `shift` is `11 - d` for a product and
+    /// `lsb_pos` is `2 - d` for the accumulator. Its range also proves `max_exp >= exponent`.
     pub d: T,
     /// 1 for the one term whose exponent is `max_exp`. **Proof helper**.
     pub is_max: T,
@@ -61,7 +61,7 @@ pub struct TermCols<T> {
 
 #[repr(C)]
 pub struct MaxExponentCols<T> {
-    /// The alignment reference. **Reference value** (Python `max_exp`, `m` in `block_fma`).
+    /// The alignment reference. **Reference value** (`max_exp` in `hw_block_fma_pre`).
     pub max_exp: T,
     /// 1 iff no non-zero term lies above -200: `max_exp` stays the emulator's initial -200.
     /// **Proof helper** (the selector of the floor).
@@ -72,7 +72,7 @@ pub struct MaxExponentCols<T> {
     pub prods: [TermCols<T>; NFMA],
 }
 
-/// Python `max_exponent(acc, prods)`, with the emulator's floor -200.
+/// The emulator's `max_exp` of the accumulator and the products, with its floor -200.
 pub fn eval<AB: InteractionBuilder>(
     builder: &mut AB,
     c: &MaxExponentCols<AB::Var>,

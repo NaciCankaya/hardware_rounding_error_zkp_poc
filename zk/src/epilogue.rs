@@ -1,7 +1,6 @@
-//! The epilogue of the reference: `fp32_to_bf16_rne(bits)`, the CUTLASS conversion of an
-//! FP32 result to BF16 (round to nearest, ties to even).
+//! The epilogue, `fp32_to_bf16_rne(bits)`: the CUTLASS conversion of an FP32 result to
+//! BF16 (round to nearest, ties to even), as the PoC's `f32_to_bf16` (`poc/bf16.py`):
 //!
-//! Python:
 //!     rounding_bias = 0x7FFF + ((bits >> 16) & 1)
 //!     return ((bits + rounding_bias) >> 16) & 0xFFFF
 //!
@@ -12,7 +11,7 @@
 //! `& 0xFFFF` is a no-op here: `bits` is a block FMA result, +0, a normal number or ±inf
 //! (0x7F800000 / 0xFF800000), so bits <= 0xFF800000 and hi + carry <= 0xFF80 (where
 //! hi = 0xFF80, lo = 0 and there is no carry). ±inf gives lo = 0, lsb = 0, no carry: BF16
-//! ±inf (0x7F80 / 0xFF80). The largest normal numbers round up to it, as in Python:
+//! ±inf (0x7F80 / 0xFF80). The largest normal numbers round up to it, as in `f32_to_bf16`:
 //! 0x7F7FFFFF has lsb = 1 and lo = 0xFFFF, so the carry makes hi + carry = 0x7F80. The
 //! other operations (`bf16_add.rs`, `rmsnorm.rs`, the product) convert zeros, subnormal and
 //! normal numbers and ±inf, and the product and RMSNorm NaN: the default 0xFFC00000 or (the
@@ -30,7 +29,7 @@ use crate::range::{self, checked_value};
 pub struct EpilogueCols<T> {
     /// bits >> 17, one 16-bit limb. **Proof helper**.
     pub h: [T; 1],
-    /// (bits >> 16) & 1. **Reference value** (Python `(bits >> 16) & 1`).
+    /// (bits >> 16) & 1. **Reference value** (`(u >> 16) & 1` in `f32_to_bf16`).
     pub lsb: T,
     /// bits & 0xFFFF, one 16-bit limb. **Proof helper**.
     pub lo: [T; 1],
@@ -40,7 +39,7 @@ pub struct EpilogueCols<T> {
     pub rest: [T; 1],
 }
 
-/// Python `fp32_to_bf16_rne(bits)` for an FP32 pattern `bits` < 2^32: returns the BF16
+/// `fp32_to_bf16_rne(bits)` for an FP32 pattern `bits` < 2^32: returns the BF16
 /// pattern.
 ///
 /// No wrap-around: (2h + lsb)·2^16 + lo < 2^34 and lo + rounding_bias < 2^17.
@@ -64,7 +63,7 @@ pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &EpilogueCols<AB::Var>,
 
 // ---------------------------------------------------------------- witness
 
-/// Python `fp32_to_bf16_rne`.
+/// The PoC's `f32_to_bf16` of one FP32 pattern.
 pub fn fp32_to_bf16_rne(bits: u32) -> u16 {
     let rounding_bias = 0x7FFF + ((bits >> 16) & 1);
     ((bits.wrapping_add(rounding_bias) >> 16) & 0xFFFF) as u16

@@ -128,7 +128,7 @@ pub struct Bf16AddCols<T> {
     pub biased_max: [T; 1],
     /// The finite sum as BF16.
     pub cast: EpilogueCols<T>,
-    /// The result. **Reference value** (Python `bf16_add`'s return value).
+    /// The result. **Reference value** (`bf16_add`'s return value).
     pub out: T,
 }
 

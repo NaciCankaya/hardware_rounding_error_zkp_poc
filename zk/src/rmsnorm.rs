@@ -1,7 +1,7 @@
 //! RMSNorm of one row: `rmsnorm` of `poc/slices.py`.
 //!
-//! Python: sumsq = the sum of the squares x_j^2 in the order of PyTorch's reduce_kernel
-//! (`sum_of_squares`); var = sumsq · fp32(1/H); v = var + eps; r = MUFU.RSQ(v); and
+//! It computes sumsq = the sum of the squares x_j^2 in the order of PyTorch's reduce_kernel
+//! (`tree_sum`, `poc/emu.py`); var = sumsq · fp32(1/H); v = var + eps; r = MUFU.RSQ(v); and
 //! y_j = BF16(BF16(x_j · r) · w_j). Every add and multiply is FP32, round to nearest even.
 //!
 //! Scope: every x_j and w_j that is not NaN; NaN is rejected in both (a NaN x_j would reach
@@ -78,8 +78,8 @@ use crate::mufu::{self, RsqCols};
 
 pub const BUS: PermutationCheckBus<'static> = PermutationCheckBus::new("rmsnorm wires");
 
-/// Python VEC, LANES, ROW_CHUNK and WARP_OFFSETS: reduce_kernel's vector width, the
-/// threads of the warp, the values one sweep of the warp loads, and the shuffle offsets.
+/// reduce_kernel's vector width (the emulator's `INPUT_VEC_SIZE`), the threads of the warp,
+/// the values one sweep of the warp loads, and the shuffle offsets (`warp_reduce`).
 pub const VEC: usize = 4;
 pub const LANES: usize = 32;
 pub const ROW_CHUNK: usize = LANES * VEC;
@@ -90,12 +90,12 @@ pub const NUM_CHAINS: usize = ROW_CHUNK;
 pub const NUM_COMBINES: usize = LANES * (VEC - 1) + LANES - 1;
 /// Rows besides the chain rows: the combine rows and the tail row.
 pub const EXTRA_ROWS: usize = NUM_COMBINES + 1;
-/// Python EPS: fp32(1e-6).
+/// eps: fp32(1e-6) (`Dims.eps` of `poc/slices.py`).
 pub const EPS: u32 = 0x3586_37BD;
 /// The MUFU.RSQ instance of the rows other than the tail row: rsq(1.0), unread.
 const IDLE_RSQ: u32 = 0x3F80_0000;
 
-/// Python `fp32_reciprocal(H)`, the factor of the mean.
+/// fp32(1/H), the factor of the mean (`F32(1.0 / x.size)` in `rmsnorm`).
 pub fn mean_factor(h: usize) -> u32 {
     (1.0f32 / h as f32).to_bits()
 }
@@ -134,7 +134,7 @@ pub const NUM_SCHEDULE_COLS: usize = size_of::<RmsNormScheduleCols<u8>>();
 pub struct RmsNormCols<T> {
     /// acc = fp32_add(acc, square) on a chain row, a combine row's add, or v = var + eps.
     pub add: AddCols<T>,
-    /// r = MUFU.RSQ(v), on every row. **Reference value** (Python `r`).
+    /// r = MUFU.RSQ(v), on every row. **Reference value** (`r` in `rmsnorm`).
     pub r: T,
     /// x_j, an entry of `Bf16`, not NaN.
     pub x: Bf16Cols<T>,
@@ -174,7 +174,7 @@ pub struct Role {
 }
 
 /// The roles of the H + 128 rows before the padding: the chains, wires 0 .. 128; the
-/// combine rows in Python's order, each sending the next wire; the tail row.
+/// combine rows in the emulator's order, each sending the next wire; the tail row.
 pub fn roles(h: usize) -> Vec<Role> {
     let steps = h / ROW_CHUNK;
     let mut roles = Vec::with_capacity(h + EXTRA_ROWS);
@@ -274,7 +274,7 @@ where
     builder.when(pre.tail).assert_eq(a, scaled.clone());
     builder.when(pre.tail).assert_eq(b, AB::Expr::from_u32(EPS));
 
-    // r = mufu_rsq(v), the same on every row: +0 for v = +inf
+    // r = MUFU.RSQ(v), the same on every row: +0 for v = +inf
     let (v, rsq) = mufu::eval::<AB>(builder, &row.rsq, pre.tail.into());
     builder.when(pre.tail).assert_eq(v, out);
     builder.when(pre.tail).assert_eq(row.r, rsq);

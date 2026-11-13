@@ -8,7 +8,7 @@
 /// `silu` of every BF16 pattern, as little-endian 16-bit words indexed by the pattern.
 static SILU_TABLE: &[u8; 2 << 16] = include_bytes!(concat!(env!("OUT_DIR"), "/silu_bf16.bin"));
 
-/// Python `silu(x_bits)`, for every BF16 pattern.
+/// `silu(x_bits)` of `gen_silu_table.py`, for every BF16 pattern.
 pub fn silu(x: u16) -> u16 {
     let i = 2 * x as usize;
     u16::from_le_bytes([SILU_TABLE[i], SILU_TABLE[i + 1]])
