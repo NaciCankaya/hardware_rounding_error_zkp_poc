@@ -43,7 +43,7 @@ fn run(args: &[&str], jobs: &Path) -> (i32, Vec<Value>) {
 
 fn write_jobs(dir: &Path, name: &str, batches: Vec<Value>) -> PathBuf {
     let path = dir.join(name);
-    let dims = json!({"layers": 36, "hidden": 2560, "ffn": 9728, "heads": 32, "kv_heads": 8, "kv_rows": false});
+    let dims = json!({"layers": 36, "hidden": 2560, "ffn": 9728, "heads": 32, "kv_heads": 8, "head_dim": 128, "kv_rows": false});
     std::fs::write(&path, json!({"dims": dims, "tokens": 500, "batches": batches}).to_string()).unwrap();
     path
 }

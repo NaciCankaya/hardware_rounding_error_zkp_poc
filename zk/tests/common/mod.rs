@@ -168,7 +168,14 @@ pub fn data(st: &Statement) -> Data {
     let mut r2: Vec<Vec<u16>> = tensors.iter().enumerate().map(|(i, &g)| bf16(10 + i as u64, d.r2_values(g))).collect();
     let rows: BTreeMap<usize, Vec<u16>> = st.weights().map_or(BTreeMap::new(), |(w, rows)| rows.iter().map(|&n| (n, bf16(100 + n as u64, d.w_shape(w).1))).collect());
     match &st.op {
-        Op::Rms => r2[1] = rmsnorm::trace::<Val>(&r2[0], &rows[&0]).unwrap().y,
+        Op::Rms | Op::Rms1 => r2[1] = rmsnorm::trace::<Val>(&r2[0], &rows[&0]).unwrap().y,
+        Op::QkNorm(_, e) => {
+            for &h in e {
+                let (lo, hi) = (d.head_dim * h, d.head_dim * (h + 1));
+                let y = rmsnorm::trace::<Val>(&r2[0][lo..hi], &rows[&0]).unwrap().y;
+                r2[1][lo..hi].copy_from_slice(&y);
+            }
+        }
         Op::Gemm(_, e) => {
             let a: Vec<&[u16]> = vec![r2[0].as_slice(); e.len()];
             let b: Vec<&[u16]> = e.iter().map(|n| rows[n].as_slice()).collect();
@@ -179,7 +186,7 @@ pub fn data(st: &Statement) -> Data {
         }
         Op::Silu(e) => e.iter().for_each(|&j| r2[1][j] = silu::silu(r2[0][j])),
         Op::Mul(e) => e.iter().for_each(|&j| r2[2][j] = mul(r2[0][j], r2[1][j])),
-        Op::Res(e) => e.iter().for_each(|&j| r2[2][j] = add(r2[0][j], r2[1][j])),
+        Op::Res(e) | Op::Res1(e) => e.iter().for_each(|&j| r2[2][j] = add(r2[0][j], r2[1][j])),
     }
     Data { r2, rows }
 }
@@ -217,13 +224,18 @@ pub fn with_roots(st: &Statement, c: &Committed) -> Statement {
 /// Each element's openings, as `Prover.prove` makes them: the inputs, then the output.
 pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>)> {
     let (d, l) = (st.dims, st.layer);
-    // the PoC's leaves: one value, except the rows of rms2 and rms2.w
+    // the PoC's leaves: one value, except the rows of the norms and their weights
     let r2 = |g: R2, start: usize, count: usize, leaf: usize| c.r2.open(d.r2_index(l, g), start, count, leaf);
-    let w = |w: W, start: usize| c.w.as_ref().unwrap().open(d.w_index(l, w), start, 1, 2 * d.hidden);
+    let w = |w: W, start: usize| c.w.as_ref().unwrap().open(d.w_index(l, w), start, 1, 2 * d.w_shape(w).1);
     let one = |g: R2, j: usize| r2(g, j, 1, 2);
-    let row = |g: R2| if g == R2::Rms2 { r2(g, 0, 1, 2 * d.hidden) } else { r2(g, 0, d.r2_values(g), 2) };
+    let row = |g: R2| if matches!(g, R2::Rms1 | R2::Rms2) { r2(g, 0, 1, 2 * d.hidden) } else { r2(g, 0, d.r2_values(g), 2) };
     match &st.op {
         Op::Rms => vec![(None, vec![row(R2::Res1), w(W::Rms2, 0), row(R2::Rms2)])],
+        Op::Rms1 => vec![(None, vec![row(R2::Prev), w(W::Rms1, 0), row(R2::Rms1)])],
+        Op::QkNorm(qk, e) => {
+            let ((x, y, weight), n) = (qk.io(), d.head_dim);
+            e.iter().map(|&h| (Some(h), vec![r2(x, n * h, n, 2), w(weight, 0), r2(y, h, 1, 2 * n)])).collect()
+        }
         Op::Gemm(proj, e) => {
             let (x, out) = proj.io();
             e.iter().map(|&n| (Some(n), vec![row(x), w(proj.w(), n), one(out, n)])).collect()
@@ -231,6 +243,7 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
         Op::Silu(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Gate, j), one(R2::Silu, j)])).collect(),
         Op::Mul(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Silu, j), one(R2::Up, j), one(R2::Mul, j)])).collect(),
         Op::Res(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Res1, j), one(R2::Down, j), one(R2::Res2, j)])).collect(),
+        Op::Res1(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Prev, j), one(R2::OProj, j), one(R2::Res1, j)])).collect(),
     }
 }
 

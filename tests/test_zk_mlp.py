@@ -132,6 +132,8 @@ def test_layouts(r1_kv, tmp_path):
         tok = S.Token(d, 500, t, zero, zero, r1_kv)
         specs = [("rms", l, 2) for l in (0, 35)] + [("gemm", l, p, 5) for l in (0, 35) for p in ("gate", "up", "down")]
         specs += [(k, l, 9) for l in (0, 35) for k in ("silu", "mul")] + [("res", l, 2, 9) for l in (0, 34)]
+        specs += [("rms", l, 1) for l in (0, 35)] + [("gemm", l, p, 5) for l in (0, 35) for p in ("q", "k", "o")]
+        specs += [("qk_norm", l, w, 7) for l in (0, 35) for w in ("q", "k")] + [("res", l, 1, 9) for l in (0, 1, 35)]
         batches = [{**zk._batch(tok, op, layer, ss, roots, "none.bin"), "witness": "none.json"} for op, layer, ss in zk.groups(tok, specs)]
         bad = json.loads(json.dumps(batches))
         for b in bad:

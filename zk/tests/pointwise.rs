@@ -32,7 +32,7 @@ use poc_zk::stark::{self, HIDDEN_FRI, Val};
 use serde::Deserialize;
 
 /// A model whose up, silu, mul, res1, down and res2 tensors have 64 values.
-const DIMS: Dims = Dims { layers: 2, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, kv_rows: false };
+const DIMS: Dims = Dims { layers: 2, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, head_dim: 64, kv_rows: false };
 
 // ---------------------------------------------------------------- the operations
 

@@ -64,23 +64,44 @@ pub struct Dims {
     pub ffn: usize,
     pub heads: usize,
     pub kv_heads: usize,
+    pub head_dim: usize,
     /// R2 holds the key and value rows the token reads (`r2_groups(kv_rows=True)`): the
     /// protocol variant without them in R1 (`r1_kv: False`).
     pub kv_rows: bool,
 }
 
-pub const QWEN3_4B: Dims = Dims { layers: 36, hidden: 2560, ffn: 9728, heads: 32, kv_heads: 8, kv_rows: false };
+pub const QWEN3_4B: Dims = Dims { layers: 36, hidden: 2560, ffn: 9728, heads: 32, kv_heads: 8, head_dim: 128, kv_rows: false };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proj {
     Gate,
     Up,
     Down,
+    Q,
+    K,
+    O,
 }
 
-/// A tensor of R2 in a layer's MLP.
+/// The query or the key side of QK-norm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qk {
+    Q,
+    K,
+}
+
+/// A tensor of R2 that a layer's elements read or write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum R2 {
+    /// The layer's input: res2 of the layer before, the embedding row for layer 0.
+    Prev,
+    Rms1,
+    QProj,
+    KProj,
+    QNorm,
+    KNorm,
+    QRope,
+    Fa2Out,
+    OProj,
     Res1,
     Rms2,
     Gate,
@@ -91,13 +112,20 @@ pub enum R2 {
     Res2,
 }
 
-/// A tensor of W in a layer's MLP.
+/// A tensor of W in a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum W {
+    Q,
+    K,
+    V,
+    O,
     Gate,
     Up,
     Down,
+    Rms1,
     Rms2,
+    QNorm,
+    KNorm,
 }
 
 impl Proj {
@@ -106,6 +134,9 @@ impl Proj {
             Self::Gate => W::Gate,
             Self::Up => W::Up,
             Self::Down => W::Down,
+            Self::Q => W::Q,
+            Self::K => W::K,
+            Self::O => W::O,
         }
     }
 
@@ -115,21 +146,74 @@ impl Proj {
             Self::Gate => (R2::Rms2, R2::Gate),
             Self::Up => (R2::Rms2, R2::Up),
             Self::Down => (R2::Mul, R2::Down),
+            Self::Q => (R2::Rms1, R2::QProj),
+            Self::K => (R2::Rms1, R2::KProj),
+            Self::O => (R2::Fa2Out, R2::OProj),
+        }
+    }
+}
+
+impl Qk {
+    /// The tensors of R2 with the head rows before and after the norm, and the weight.
+    pub fn io(self) -> (R2, R2, W) {
+        match self {
+            Self::Q => (R2::QProj, R2::QNorm, W::QNorm),
+            Self::K => (R2::KProj, R2::KNorm, W::KNorm),
+        }
+    }
+
+    pub fn heads(self, d: &Dims) -> usize {
+        match self {
+            Self::Q => d.heads,
+            Self::K => d.kv_heads,
         }
     }
 }
 
 impl R2 {
-    /// The name of the tensor in layer l (`slices.r2_groups`).
+    /// The name of the tensor for layer l (`slices.r2_groups`).
     pub fn name(self, l: usize) -> String {
-        format!("L{l}/{}", ["res1", "rms2", "gate", "up", "silu", "mul", "down", "res2"][self as usize])
+        let short = match self {
+            Self::Prev if l == 0 => return "embed".into(),
+            Self::Prev => return format!("L{}/res2", l - 1),
+            Self::Rms1 => "rms1",
+            Self::QProj => "q_proj",
+            Self::KProj => "k_proj",
+            Self::QNorm => "q_norm",
+            Self::KNorm => "k_norm",
+            Self::QRope => "q_rope",
+            Self::Fa2Out => "fa2_out",
+            Self::OProj => "o_proj",
+            Self::Res1 => "res1",
+            Self::Rms2 => "rms2",
+            Self::Gate => "gate",
+            Self::Up => "up",
+            Self::Silu => "silu",
+            Self::Mul => "mul",
+            Self::Down => "down",
+            Self::Res2 => "res2",
+        };
+        format!("L{l}/{short}")
     }
 }
 
 impl W {
     /// The name of the tensor in layer l (`slices.w_groups`).
     pub fn name(self, l: usize) -> String {
-        format!("L{l}/{}", ["gate.w", "up.w", "down.w", "rms2.w"][self as usize])
+        let short = match self {
+            Self::Q => "q.w",
+            Self::K => "k.w",
+            Self::V => "v.w",
+            Self::O => "o.w",
+            Self::Gate => "gate.w",
+            Self::Up => "up.w",
+            Self::Down => "down.w",
+            Self::Rms1 => "rms1.w",
+            Self::Rms2 => "rms2.w",
+            Self::QNorm => "q_norm.w",
+            Self::KNorm => "k_norm.w",
+        };
+        format!("L{l}/{short}")
     }
 }
 
@@ -139,8 +223,29 @@ impl Dims {
         11 * self.layers + 2
     }
 
+    pub fn q_dim(&self) -> usize {
+        self.heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+
     pub fn w_index(&self, layer: usize, w: W) -> usize {
-        11 * layer + [4, 5, 6, 8][w as usize]
+        let i = match w {
+            W::Q => 0,
+            W::K => 1,
+            W::V => 2,
+            W::O => 3,
+            W::Gate => 4,
+            W::Up => 5,
+            W::Down => 6,
+            W::Rms1 => 7,
+            W::Rms2 => 8,
+            W::QNorm => 9,
+            W::KNorm => 10,
+        };
+        11 * layer + i
     }
 
     /// (rows, values per row) of a tensor of W.
@@ -148,7 +253,11 @@ impl Dims {
         match w {
             W::Gate | W::Up => (self.ffn, self.hidden),
             W::Down => (self.hidden, self.ffn),
-            W::Rms2 => (1, self.hidden),
+            W::Q => (self.q_dim(), self.hidden),
+            W::K | W::V => (self.kv_dim(), self.hidden),
+            W::O => (self.hidden, self.q_dim()),
+            W::Rms1 | W::Rms2 => (1, self.hidden),
+            W::QNorm | W::KNorm => (1, self.head_dim),
         }
     }
 
@@ -169,14 +278,37 @@ impl Dims {
     }
 
     pub fn r2_index(&self, layer: usize, g: R2) -> usize {
-        1 + self.r2_kv() + self.r2_per_layer() * layer + 4 * self.heads + 8 + g as usize
+        let first = 1 + self.r2_kv() + self.r2_per_layer() * layer;
+        let after = first + 6 + 4 * self.heads; // the tensors after the heads' FA2 groups
+        match g {
+            R2::Prev if layer == 0 => 0,
+            R2::Prev => self.r2_index(layer - 1, R2::Res2),
+            R2::Rms1 => first,
+            R2::QProj => first + 1,
+            R2::KProj => first + 2,
+            R2::QNorm => first + 3,
+            R2::KNorm => first + 4,
+            R2::QRope => first + 5,
+            R2::Fa2Out => after,
+            R2::OProj => after + 1,
+            R2::Res1 => after + 2,
+            R2::Rms2 => after + 3,
+            R2::Gate => after + 4,
+            R2::Up => after + 5,
+            R2::Silu => after + 6,
+            R2::Mul => after + 7,
+            R2::Down => after + 8,
+            R2::Res2 => after + 9,
+        }
     }
 
     /// The values of a tensor of R2.
     pub fn r2_values(&self, g: R2) -> usize {
         match g {
             R2::Gate | R2::Up | R2::Silu | R2::Mul => self.ffn,
-            R2::Res1 | R2::Rms2 | R2::Down | R2::Res2 => self.hidden,
+            R2::Prev | R2::Rms1 | R2::OProj | R2::Res1 | R2::Rms2 | R2::Down | R2::Res2 => self.hidden,
+            R2::QProj | R2::QNorm | R2::QRope | R2::Fa2Out => self.q_dim(),
+            R2::KProj | R2::KNorm => self.kv_dim(),
         }
     }
 }
@@ -184,11 +316,19 @@ impl Dims {
 /// An operation and its elements, which are distinct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
+    /// ("rms", l, 2)
     Rms,
+    /// ("rms", l, 1)
+    Rms1,
     Gemm(Proj, Vec<usize>),
     Silu(Vec<usize>),
     Mul(Vec<usize>),
+    /// ("res", l, 2, j)
     Res(Vec<usize>),
+    /// ("res", l, 1, j)
+    Res1(Vec<usize>),
+    /// ("qk_norm", l, which, head): one head row per statement.
+    QkNorm(Qk, Vec<usize>),
 }
 
 impl Op {
@@ -196,20 +336,27 @@ impl Op {
     pub fn parse(name: &str, elements: Vec<usize>) -> Result<Self, Error> {
         Ok(match name {
             "rms" if elements.is_empty() => Self::Rms,
+            "rms1" if elements.is_empty() => Self::Rms1,
             "gate" => Self::Gemm(Proj::Gate, elements),
             "up" => Self::Gemm(Proj::Up, elements),
             "down" => Self::Gemm(Proj::Down, elements),
+            "q" => Self::Gemm(Proj::Q, elements),
+            "k" => Self::Gemm(Proj::K, elements),
+            "o" => Self::Gemm(Proj::O, elements),
             "silu" => Self::Silu(elements),
             "mul" => Self::Mul(elements),
             "res" => Self::Res(elements),
+            "res1" => Self::Res1(elements),
+            "qnorm" => Self::QkNorm(Qk::Q, elements),
+            "knorm" => Self::QkNorm(Qk::K, elements),
             _ => return Err(Error::Statement(format!("no operation {name} on elements {elements:?}"))),
         })
     }
 
     pub fn elements(&self) -> &[usize] {
         match self {
-            Self::Rms => &[],
-            Self::Gemm(_, e) | Self::Silu(e) | Self::Mul(e) | Self::Res(e) => e,
+            Self::Rms | Self::Rms1 => &[],
+            Self::Gemm(_, e) | Self::Silu(e) | Self::Mul(e) | Self::Res(e) | Self::Res1(e) | Self::QkNorm(_, e) => e,
         }
     }
 
@@ -217,11 +364,19 @@ impl Op {
     pub fn with_elements(&self, elements: Vec<usize>) -> Self {
         match self {
             Self::Rms => Self::Rms,
+            Self::Rms1 => Self::Rms1,
             Self::Gemm(p, _) => Self::Gemm(*p, elements),
             Self::Silu(_) => Self::Silu(elements),
             Self::Mul(_) => Self::Mul(elements),
             Self::Res(_) => Self::Res(elements),
+            Self::Res1(_) => Self::Res1(elements),
+            Self::QkNorm(qk, _) => Self::QkNorm(*qk, elements),
         }
+    }
+
+    /// The operation has no elements: one whole row.
+    pub fn whole(&self) -> bool {
+        matches!(self, Self::Rms | Self::Rms1)
     }
 }
 
@@ -325,10 +480,12 @@ fn words(values: usize, stream: usize, copies: usize) -> Vec<Chunk> {
     chunks_of(0, 2 * values).map(|c| Chunk { copies, stream, base: 256 * c, ..Chunk::free(c) }).collect()
 }
 
-/// Every chunk of `values` BF16 values, value j received as value j of `stream`.
-fn each(values: usize, stream: usize) -> Vec<Chunk> {
-    let chunk = |c: usize| (CHUNK_VALUES * c..values.min(CHUNK_VALUES * (c + 1))).map(|j| (j % CHUNK_VALUES, stream, j)).collect();
-    chunks_of(0, 2 * values).map(|c| Chunk { values: chunk(c), ..Chunk::free(c) }).collect()
+/// The chunks with the BF16 values [start, start + count) of a tensor, value j received as value
+/// j - start of `stream`.
+fn each(start: usize, count: usize, stream: usize) -> Vec<Chunk> {
+    let end = start + count;
+    let chunk = |c: usize| (start.max(CHUNK_VALUES * c)..end.min(CHUNK_VALUES * (c + 1))).map(|j| (j % CHUNK_VALUES, stream, j - start)).collect();
+    chunks_of(2 * start, 2 * end).map(|c| Chunk { values: chunk(c), ..Chunk::free(c) }).collect()
 }
 
 /// The chunks with the values `elements`, element c received as value c of `stream`.
@@ -373,10 +530,11 @@ impl Statement {
     fn elements(&self) -> (&[usize], usize) {
         let d = &self.dims;
         match &self.op {
-            Op::Rms => (&[], 0),
+            Op::Rms | Op::Rms1 => (&[], 0),
             Op::Gemm(proj, e) => (e, d.r2_values(proj.io().1)),
             Op::Silu(e) | Op::Mul(e) => (e, d.ffn),
-            Op::Res(e) => (e, d.hidden),
+            Op::Res(e) | Op::Res1(e) => (e, d.hidden),
+            Op::QkNorm(qk, e) => (e, qk.heads(d)),
         }
     }
 
@@ -385,7 +543,7 @@ impl Statement {
         let mut sorted = e.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        if self.layer >= self.dims.layers || sorted.len() != e.len() || e.iter().any(|&j| j >= n) || (e.is_empty() && self.op != Op::Rms) {
+        if self.layer >= self.dims.layers || sorted.len() != e.len() || e.iter().any(|&j| j >= n) || (e.is_empty() && !self.op.whole()) {
             return Err(Error::Statement(format!("layer {} or elements {e:?} out of range, repeated or empty", self.layer)));
         }
         match &self.op {
@@ -393,11 +551,21 @@ impl Statement {
             Op::Gemm(..) => {
                 Shape::new(self.dims.w_shape(self.op_w().unwrap()).1, 1, e.len())?;
             }
-            Op::Rms if self.tokens < RMS_MIN_TOKENS => {
+            Op::Rms | Op::Rms1 if self.tokens < RMS_MIN_TOKENS => {
                 return Err(Error::OutOfScope(format!("RMSNorm's sum over {} tokens takes another reduction tree", self.tokens)));
             }
-            Op::Rms => {
+            Op::Rms | Op::Rms1 => {
                 HiddenRmsNormAir::new(self.dims.hidden)?;
+            }
+            Op::QkNorm(qk, e) => {
+                if e.len() != 1 {
+                    return Err(Error::Statement(format!("QK-norm takes one head row per statement, not {}", e.len())));
+                }
+                let rows = self.tokens * qk.heads(&self.dims);
+                if rows < RMS_MIN_TOKENS {
+                    return Err(Error::OutOfScope(format!("QK-norm's sum over {rows} head rows takes another reduction tree")));
+                }
+                HiddenRmsNormAir::new(self.dims.head_dim)?;
             }
             _ => {}
         }
@@ -407,7 +575,9 @@ impl Statement {
     fn op_w(&self) -> Option<W> {
         match &self.op {
             Op::Rms => Some(W::Rms2),
+            Op::Rms1 => Some(W::Rms1),
             Op::Gemm(proj, _) => Some(proj.w()),
+            Op::QkNorm(qk, _) => Some(qk.io().2),
             _ => None,
         }
     }
@@ -417,10 +587,21 @@ impl Statement {
     fn plan(&self) -> Plan {
         let d = &self.dims;
         match &self.op {
-            Op::Rms => Plan {
-                r2: vec![(R2::Res1, each(d.hidden, STREAM_X)), (R2::Rms2, each(d.hidden, STREAM_Y))],
-                w: Some((W::Rms2, vec![(0, each(d.hidden, STREAM_W))])),
-            },
+            Op::Rms | Op::Rms1 => {
+                let (x, y, w) = if self.op == Op::Rms { (R2::Res1, R2::Rms2, W::Rms2) } else { (R2::Prev, R2::Rms1, W::Rms1) };
+                Plan {
+                    r2: vec![(x, each(0, d.hidden, STREAM_X)), (y, each(0, d.hidden, STREAM_Y))],
+                    w: Some((w, vec![(0, each(0, d.hidden, STREAM_W))])),
+                }
+            }
+            Op::QkNorm(qk, e) => {
+                let (x, y, w) = qk.io();
+                let (n, start) = (d.head_dim, d.head_dim * e.first().copied().unwrap_or(0));
+                Plan {
+                    r2: vec![(x, each(start, n, STREAM_X)), (y, each(start, n, STREAM_Y))],
+                    w: Some((w, vec![(0, each(0, n, STREAM_W))])),
+                }
+            }
             Op::Gemm(proj, e) => {
                 let (x, out) = proj.io();
                 let k = d.r2_values(x);
@@ -432,6 +613,7 @@ impl Statement {
             Op::Silu(e) => Plan { r2: vec![(R2::Gate, picks(e, 0)), (R2::Silu, picks(e, 1))], w: None },
             Op::Mul(e) => Plan { r2: vec![(R2::Silu, picks(e, 0)), (R2::Up, picks(e, 1)), (R2::Mul, picks(e, 2))], w: None },
             Op::Res(e) => Plan { r2: vec![(R2::Res1, picks(e, 0)), (R2::Down, picks(e, 1)), (R2::Res2, picks(e, 2))], w: None },
+            Op::Res1(e) => Plan { r2: vec![(R2::Prev, picks(e, 0)), (R2::OProj, picks(e, 1)), (R2::Res1, picks(e, 2))], w: None },
         }
     }
 
@@ -501,11 +683,12 @@ impl Statement {
     fn op_air(&self) -> PocAir {
         let d = &self.dims;
         match &self.op {
-            Op::Rms => PocAir::Rms(HiddenRmsNormAir { h: d.hidden }),
+            Op::Rms | Op::Rms1 => PocAir::Rms(HiddenRmsNormAir { h: d.hidden }),
+            Op::QkNorm(..) => PocAir::Rms(HiddenRmsNormAir { h: d.head_dim }),
             Op::Gemm(proj, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.r2_values(proj.io().0), m: 1, n: e.len() } }),
             Op::Silu(e) => PocAir::Point(PointAir { kind: Kind::Silu, n: e.len() }),
             Op::Mul(e) => PocAir::Point(PointAir { kind: Kind::Mul, n: e.len() }),
-            Op::Res(e) => PocAir::Point(PointAir { kind: Kind::Add, n: e.len() }),
+            Op::Res(e) | Op::Res1(e) => PocAir::Point(PointAir { kind: Kind::Add, n: e.len() }),
         }
     }
 
@@ -533,10 +716,13 @@ impl Statement {
         // the output tensor, and (index, committed, computed) of every output
         let out = tensors.len() - 1;
         let (trace, outputs): (_, Vec<(usize, u16, u16)>) = match (&self.op, self.op_air()) {
-            (Op::Rms, _) => {
-                let (x, y) = (all(0)?, all(1)?);
+            (Op::Rms | Op::Rms1 | Op::QkNorm(..), PocAir::Rms(air)) => {
+                // one row of air.h values: the whole tensor, or head e of it
+                let start = if let Op::QkNorm(_, e) = &self.op { air.h * e[0] } else { 0 };
+                let row = |t: usize| (start..start + air.h).map(|j| at(t, j)).collect::<Result<Vec<u16>, Error>>();
+                let (x, y) = (row(0)?, row(1)?);
                 let wit = rmsnorm::trace::<Val>(&x, &rows(0)?)?;
-                (wit.trace, (0..y.len()).map(|j| (j, y[j], wit.y[j])).collect())
+                (wit.trace, (0..y.len()).map(|j| (start + j, y[j], wit.y[j])).collect())
             }
             (Op::Gemm(_, e), PocAir::KWalk(air)) => {
                 let x = all(0)?;
@@ -547,7 +733,7 @@ impl Statement {
                 let outputs = e.iter().zip(&results).map(|(&n, &r)| Ok((n, at(out, n)?, fp32_to_bf16_rne(r))));
                 (trace, outputs.collect::<Result<_, Error>>()?)
             }
-            (Op::Silu(e) | Op::Mul(e) | Op::Res(e), PocAir::Point(air)) => {
+            (Op::Silu(e) | Op::Mul(e) | Op::Res(e) | Op::Res1(e), PocAir::Point(air)) => {
                 let inputs: Vec<(u16, u16)> = e.iter().map(|&j| Ok((at(0, j)?, if out > 1 { at(1, j)? } else { 0 }))).collect::<Result<_, Error>>()?;
                 let (trace, results) = air.trace::<Val>(&inputs)?;
                 let outputs = e.iter().zip(&results).map(|(&j, &r)| Ok((j, at(out, j)?, r)));
@@ -570,7 +756,7 @@ impl Statement {
     /// RMSNorm statement, which has no elements, or for openings that are not complete.
     pub fn exclusions(&self, o: &Opened) -> Result<Vec<(usize, Error)>, Error> {
         self.check()?;
-        if self.op == Op::Rms {
+        if self.op.whole() {
             return self.op_trace(o)?.1.map(|()| vec![]);
         }
         let mut out = vec![];

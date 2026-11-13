@@ -7,7 +7,7 @@ use std::time::Instant;
 use common::*;
 use poc_zk::b3tree::{self, cv_bytes, cv_of};
 use poc_zk::job;
-use poc_zk::poc::{self, Dims, Error, Kind, Op, Opened, PointAir, Proj, QWEN3_4B, R2, Statement, W};
+use poc_zk::poc::{self, Dims, Error, Kind, Op, Opened, PointAir, Proj, QWEN3_4B, Qk, R2, Statement, W};
 use poc_zk::stark::{self, HIDDEN_FRI, Val};
 use serde_json::{Value, json};
 
@@ -89,12 +89,14 @@ fn index_formulas() {
         let (r2, w) = layouts(&d);
         assert_eq!((r2.len(), w.len()), (d.r2_groups(), d.w_groups()));
         for l in 0..d.layers {
-            for g in [R2::Res1, R2::Rms2, R2::Gate, R2::Up, R2::Silu, R2::Mul, R2::Down, R2::Res2] {
+            use R2::*;
+            for g in [Prev, Rms1, QProj, KProj, QNorm, KNorm, QRope, Fa2Out, OProj, Res1, Rms2, Gate, Up, Silu, Mul, Down, Res2] {
                 if g != R2::Res2 || l + 1 < d.layers {
                     assert_eq!(r2[d.r2_index(l, g)], g.name(l));
                 }
             }
-            for t in [W::Gate, W::Up, W::Down, W::Rms2] {
+            assert_eq!(R2::Prev.name(l), if l == 0 { "embed".to_string() } else { format!("L{}/res2", l - 1) });
+            for t in [W::Q, W::K, W::V, W::O, W::Gate, W::Up, W::Down, W::Rms1, W::Rms2, W::QNorm, W::KNorm] {
                 assert_eq!(w[d.w_index(l, t)], t.name(l));
             }
         }
@@ -123,7 +125,14 @@ fn ops() -> Vec<Op> {
         Op::Gemm(Proj::Down, vec![5, 6]),
         Op::Silu(e.clone()),
         Op::Mul(e.clone()),
-        Op::Res(e),
+        Op::Res(e.clone()),
+        Op::Rms1,
+        Op::Gemm(Proj::Q, vec![3, 4095]),
+        Op::Gemm(Proj::K, vec![1023]),
+        Op::Gemm(Proj::O, vec![5, 6]),
+        Op::Res1(e),
+        Op::QkNorm(Qk::Q, vec![5]),
+        Op::QkNorm(Qk::K, vec![7]),
     ]
 }
 
@@ -141,7 +150,10 @@ fn constraints_and_tampering() {
         assert!(poc::witness(&st, &o).is_ok(), "{op:?}");
 
         // another value of an input or of the output on an element
-        let j = op.elements().last().copied().unwrap_or(17);
+        let j = match &op {
+            Op::QkNorm(_, e) => st.dims.head_dim * e[0] + 17,
+            _ => op.elements().last().copied().unwrap_or(17),
+        };
         for t in 0..data.r2.len() {
             let mut bad = data.clone();
             let j = j % bad.r2[t].len();
@@ -177,6 +189,9 @@ fn constraints_and_tampering() {
         other.push(Statement {
             op: match &op {
                 Op::Rms => Op::Rms,
+                Op::Rms1 => Op::Rms1,
+                Op::Res1(e) => Op::Res1(e.iter().map(|n| n ^ 1).collect()),
+                Op::QkNorm(qk, e) => Op::QkNorm(*qk, e.iter().map(|n| n ^ 1).collect()),
                 Op::Gemm(Proj::Gate, e) => Op::Gemm(Proj::Up, e.clone()),
                 Op::Gemm(p, e) => Op::Gemm(*p, e.iter().map(|n| n ^ 1).collect()),
                 Op::Silu(e) => Op::Silu(e.iter().map(|n| n ^ 1).collect()),
@@ -311,6 +326,13 @@ fn security() {
         Op::Mul(spread(64, d.ffn)),
         Op::Res(spread(64, d.hidden)),
         Op::Res(spread(1, d.hidden)),
+        Op::Rms1,
+        Op::Gemm(Proj::Q, spread(32, d.q_dim())),
+        Op::Gemm(Proj::K, spread(32, d.kv_dim())),
+        Op::Gemm(Proj::O, spread(16, d.hidden)),
+        Op::Res1(spread(64, d.hidden)),
+        Op::QkNorm(Qk::Q, vec![31]),
+        Op::QkNorm(Qk::K, vec![0]),
     ] {
         let st = Statement { dims: d, tokens: 500, layer: 0, op, w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: [0; 8] };
         let (airs, heights) = st.airs().unwrap();
@@ -329,6 +351,13 @@ fn poc_name(op: &Op) -> &'static str {
         Op::Silu(_) => "silu",
         Op::Mul(_) => "mul",
         Op::Res(_) => "res",
+        Op::Rms1 => "rms1",
+        Op::Gemm(Proj::Q, _) => "q",
+        Op::Gemm(Proj::K, _) => "k",
+        Op::Gemm(Proj::O, _) => "o",
+        Op::Res1(_) => "res1",
+        Op::QkNorm(Qk::Q, _) => "qnorm",
+        Op::QkNorm(Qk::K, _) => "knorm",
     }
 }
 
@@ -347,6 +376,13 @@ fn bench() {
         "silu" => Op::Silu(spread(d.ffn)),
         "mul" => Op::Mul(spread(d.ffn)),
         "res" => Op::Res(spread(d.hidden)),
+        "rms1" => Op::Rms1,
+        "q" => Op::Gemm(Proj::Q, spread(d.q_dim())),
+        "k" => Op::Gemm(Proj::K, spread(d.kv_dim())),
+        "o" => Op::Gemm(Proj::O, spread(d.hidden)),
+        "res1" => Op::Res1(spread(d.hidden)),
+        "qnorm" => Op::QkNorm(Qk::Q, vec![n % d.heads]),
+        "knorm" => Op::QkNorm(Qk::K, vec![n % d.kv_heads]),
         other => panic!("POC_OP={other}"),
     };
     run(op);

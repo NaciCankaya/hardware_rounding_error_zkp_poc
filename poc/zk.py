@@ -1,11 +1,12 @@
-"""Zero-knowledge proofs of the MLP elements (zk/, the `poc-zk` binary), in place of the placeholder.
+"""Zero-knowledge proofs of sampled elements (zk/, the `poc-zk` binary), in place of the placeholder.
 
-Covered: ("rms", l, 2), ("gemm", l, "gate" | "up" | "down", n), ("silu", l, j), ("mul", l, j) and
-("res", l, 2, j) except in the last layer (its output is R1's `hidden`).  Every other element keeps
-the placeholder (poc/placeholder.py).
+Covered, of the MLP: ("rms", l, 2), ("gemm", l, "gate" | "up" | "down", n), ("silu", l, j), ("mul", l, j)
+and ("res", l, 2, j) except in the last layer (its output is R1's `hidden`).  Of the attention block:
+("rms", l, 1), ("gemm", l, "q" | "k" | "o", n), ("qk_norm", l, "q" | "k", head) and ("res", l, 1, j).
+Every other element keeps the placeholder (poc/placeholder.py).
 
 One proof covers a *batch*: covered elements of one operation in one layer of one token, in challenge
-order, at most CAPS[operation] of them (an RMSNorm row is one batch).  The verifier forms the batches
+order, at most CAPS[operation] of them (an RMSNorm row or a QK-norm head row is one batch).  The verifier forms the batches
 itself from the challenge (`groups`); the prover has no say.  A proof opens every input and output
 inside the circuit, from the W and R2 roots and key commitments, and reveals nothing else.
 
@@ -29,18 +30,23 @@ import time
 
 from . import config
 
-CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64}
+CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64,
+        "rms1": 1, "q": 32, "k": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64}
 
 
 def operation(tok, spec):
     """(operation, layer) of a covered element, else None."""
     k = spec[0]
-    if k == "rms" and spec[2] == 2:
-        return "rms", spec[1]
-    if k == "gemm" and spec[2] in ("gate", "up", "down"):
+    if k == "rms":
+        return ("rms1" if spec[2] == 1 else "rms"), spec[1]
+    if k == "gemm" and spec[2] in ("gate", "up", "down", "q", "k", "o"):
         return spec[2], spec[1]
     if k in ("silu", "mul"):
         return k, spec[1]
+    if k == "qk_norm":
+        return spec[2] + "norm", spec[1]
+    if k == "res" and spec[2] == 1:
+        return "res1", spec[1]
     if k == "res" and spec[2] == 2 and spec[1] < tok.d.layers - 1:
         return "res", spec[1]
     return None
@@ -70,7 +76,7 @@ def _index(spec):
 def _dims(tok):
     d = tok.d
     return {"layers": d.layers, "hidden": d.hidden, "ffn": d.ffn, "heads": d.heads, "kv_heads": d.kv_heads,
-            "kv_rows": not tok.r1_kv}
+            "head_dim": d.head_dim, "kv_rows": not tok.r1_kv}
 
 
 def _batch(tok, op, layer, specs, roots, proof):

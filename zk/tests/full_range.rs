@@ -32,7 +32,7 @@ use poc_zk::witness::{self, BlockFmaInput};
 use serde::Deserialize;
 
 /// A model whose gate projection has K = 64 and 64 rows.
-const DIMS: Dims = Dims { layers: 1, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, kv_rows: false };
+const DIMS: Dims = Dims { layers: 1, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, head_dim: 64, kv_rows: false };
 
 #[derive(Deserialize)]
 struct Vectors {
