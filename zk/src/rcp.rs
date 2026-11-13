@@ -13,7 +13,7 @@
 //!
 //! Scope: a positive normal v below 2^126 (biased exponent 1..252), whose result is a normal
 //! number. Zero, subnormal, negative, infinite and NaN values are rejected, and the largest
-//! ones, whose results the hardware flushes to zero where the emulator does not.
+//! ones (above 2^126), whose results the hardware flushes to zero.
 //!
 //! Constraints (`eval`): the pattern is biased·2^23 + seg·2^16 + xl, with biased in [1, 252]
 //! (two one-limb checks), seg a 7-bit limb and xl 16 bits; (seg, C0, C1, C2) is an entry of

@@ -15,8 +15,8 @@
 //!   * |x| < 2^-23 gives 1; x ≥ 128 (and +inf) +inf; a result below 2^-126 (and -inf) +0:
 //!     subnormal results are flushed to zero.
 //!
-//! NaN is out of scope: the emulator and the hardware differ on it (the hardware returns
-//! 0x7FFFFFFF).
+//! NaN is out of scope: the hardware returns 0x7FFFFFFF for every NaN, and so does the emulator;
+//! the circuit rejects it.
 //!
 //! Constraints (`eval`), three cases by the biased exponent, which range checks on one limb
 //! each tell apart: tiny (≤ 103), mid (104..133), big (≥ 134).

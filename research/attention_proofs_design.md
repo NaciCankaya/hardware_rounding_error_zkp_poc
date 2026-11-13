@@ -89,7 +89,7 @@ that exceeds the row cap is split by head. Real numbers come from measuring each
 
 ## 5. Out of scope (rejected, the element fails)
 
-- NaN in any input. For EX2 the emulator and the hardware differ on NaN (the hardware returns 0x7FFFFFFF).
+- NaN in any input (the hardware's special functions return 0x7FFFFFFF for every NaN).
 - A softmax sum of zero or NaN (the reference then uses 1.0 instead of RCP); cannot occur for a real row,
   whose largest score contributes about 1.
 - A subnormal accumulator entering a block FMA (possible only after a rescale by a tiny factor).

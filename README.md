@@ -237,7 +237,7 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
   at 2^-149 or to ±0, or overflow to ±inf, BF16 results that round to inf, exact cancellation
   to +0, signed zeros, ±inf, and NaN: an invalid operation gives 0xFFC0, a NaN operand itself
   with its quiet bit set); RMSNorm's sum and MUFU.RSQ over every exponent, a sum that
-  overflows to +inf included (MUFU.RSQ(+inf) is +0 in the emulator); SiLU by its table.
+  overflows to +inf included (MUFU.RSQ(+inf) is +0, on the H100 as in the emulator); SiLU by its table.
   Rejected, and nothing else:
   1. two NaN operands of the product or the residual add: numpy returns the second for
      scalars, as `poc/slices.py` calls them, and the first for arrays of length 1;
