@@ -1,8 +1,8 @@
-# Attention-block proofs: design for approval
+# Attention-block proofs: design
 
-Status, 2026-11-13: approved by Naci (limits of section 5 accepted). Steps 1 to 4 of section 7 are
-built on branch `zk-attention` (based on `zk-mlp`, PR #2, plus the path fix); section 9 says what
-step 4 became and what is left. Review by Pascal is still to come.
+Status, 2026-11-13: approved, with the limits of section 5 accepted as a first version. Steps 1 to 4
+of section 7 are built (based on the MLP's proofs, PR #2); section 9 says what step 4 became and
+what is left. The circuits are still to be reviewed.
 
 ## 1. Goal and statement
 
@@ -42,7 +42,7 @@ New shared components:
 
 ## 3. EX2 and RCP (done: closed forms, verified)
 
-Both are the interpolator Pascal recovered for RSQ, with their own ROMs:
+Both are the interpolator recovered for MUFU.RSQ (`zk/src/mufu.rs`), with their own ROMs:
 `floor((C0·2^13 ± C1·xl + C2·sq + bias) / 2^15)`, `sq` from the same truncated squarer.
 
 | | ROM | Input handling | Check against the measured table |
@@ -114,7 +114,7 @@ Each will be counted on the real runs before it is accepted as a limit.
    tampered openings must fail.
 6. STARK configuration and security calculation unchanged; a test asserts 128 bits at every cap.
 7. Every step ends with a run through the real prover and verifier (honest, bit-flip, hidden-prefix).
-8. Review by Pascal before merge. Tests are evidence, not proof.
+8. Review of the circuits before merge. Tests are evidence, not proof.
 
 ## 7. Order of work
 
@@ -124,11 +124,12 @@ Each will be counted on the real runs before it is accepted as a limit.
 3. `rope`, `fa2_state`, `fa2_soft`, `fa2_value`, `fa2_norm`.
 4. One proof per token and layer; measurements.
 
-## 8. Questions
+## 8. Decisions
 
-- Pascal: do you want to own the flat `R1` openings (you mentioned them for the last layer), or shall
-  I build them? Any objection to several operation circuits in one proof?
-- Naci: are the limits in section 5 acceptable as a first version?
+- The flat `R1` and `R0` openings are built here, with the elements that need them.
+- Several operation circuits in one proof: built as bundles (section 9).
+- The limits of section 5 stand for this version: values a real model run does not produce are
+  rejected, and the element fails.
 
 ## 9. Step 4 as built: bundles
 
