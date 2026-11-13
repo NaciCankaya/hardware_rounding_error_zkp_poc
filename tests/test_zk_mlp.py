@@ -198,11 +198,13 @@ def test_honest(honest, out_of_scope, tmp_path):
             if b["proven"]:
                 rows.append((b["op"], b["proven"], b["seconds"], b["proof_bytes"], dt / len(summary["batches"])))
         shutil.rmtree(os.path.join(run, "proofs", f"zk_{t}"))     # about 11 MB per batch
-    print(f"\n{'op':<6} {'batches':>7} {'elements':>9} {'prove s/batch':>14} {'verify s/batch':>15} {'proof MB':>9}")
+    print(f"\n{'op':<6} {'batches':>7} {'elements':>9} {'prove s/batch (median, range)':>30} {'verify s/batch':>15} {'proof MB':>9}")
     for op in zk.CAPS:
         r = [x for x in rows if x[0] == op]
         if r:
-            print(f"{op:<6} {len(r):>7} {sum(x[1] for x in r):>9} {np.mean([x[2] for x in r]):>14.2f} "
+            secs = [x[2] for x in r]
+            print(f"{op:<6} {len(r):>7} {sum(x[1] for x in r):>9} "
+                  f"{f'{np.median(secs):.1f} ({min(secs):.1f}-{max(secs):.1f})':>30} "
                   f"{np.mean([x[4] for x in r]):>15.2f} {np.mean([x[3] for x in r]) / 1e6:>9.1f}")
 
 

@@ -280,16 +280,15 @@ Ryzen AI MAX+ 395, 11 GB):
 
 | | Batches | Elements | Prove / batch (median, range) | Verify / batch | Proof |
 |---|---|---|---|---|---|
-| `rms` | 20 | 20 | 2.2 s | 0.21 s | 10.9 MB |
-| `gate` | 72 | 476 | 2.5 s (1.7–3.6) | 0.21 s | 11.2 MB |
-| `up` | 72 | 449 | 2.5 s (1.9–3.5) | 0.21 s | 11.2 MB |
-| `down` | 85 | 432 | 5.3 s (2.4–6.0) | 0.21 s | 11.2 MB |
-| `silu` | 38 | 50 | 1.3 s | 0.21 s | 10.3 MB |
-| `mul` | 35 | 50 | 1.3 s | 0.20 s | 10.4 MB |
-| `res` | 26 | 29 | 1.7 s | 0.21 s | 10.5 MB |
+| `rms` | 20 | 20 | 2.5 s (2.4–2.6) | 0.19 s | 11.0 MB |
+| `gate` | 72 | 476 | 2.8 s (1.9–4.4) | 0.19 s | 11.2 MB |
+| `up` | 72 | 449 | 2.8 s (2.1–3.7) | 0.19 s | 11.2 MB |
+| `down` | 85 | 432 | 5.5 s (2.6–6.4) | 0.19 s | 11.2 MB |
+| `silu` | 38 | 50 | 1.2 s (1.2–1.3) | 0.19 s | 10.3 MB |
+| `mul` | 35 | 50 | 1.9 s (1.9–2.0) | 0.19 s | 10.6 MB |
+| `res` | 26 | 29 | 1.9 s (1.9–2.0) | 0.19 s | 10.6 MB |
 
-Proving all of them took 16 minutes, at 4.3 GB peak memory (the table and this total were
-measured before the operations took every BF16 input). At the caps (synthetic data, one run each
+Proving all of them took 18 minutes, at 4.5 GB peak memory. At the caps (synthetic data, one run each
 of `cargo test --release --test poc bench -- --ignored` with `POC_OP` and `POC_N`): 32 `gate`
 elements 6.1 s at 4.5 GB peak memory, 8 `down` 6.1 s at 4.5 GB, 64 `silu` 1.8 s at 1.5 GB, 64
 `mul` 2.4 s at 1.9 GB, 64 `res` 2.1 s at 1.6 GB, an RMSNorm row 2.5 s at 1.8 GB; each verifies in
