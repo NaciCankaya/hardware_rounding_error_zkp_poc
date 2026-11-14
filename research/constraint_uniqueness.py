@@ -27,24 +27,34 @@ value being the right one; that is what the comparisons with the reference are f
 (BLAKE3), whose soundness is the hash's.
 
 How.  All arithmetic is over integers, with a multiple of the prime per equation that the columns' ranges bound.
-Before the solver runs, values that a single constraint, a table lookup with a known key or a decomposition into
-digits fixes are propagated.  Products of unknowns are written as case distinctions over a factor with few values (a
-bit, or a column that a small table fixes, such as 2^shift); a column that only one constraint mentions, linearly, is
-a hint (an inverse) and is eliminated exactly.  Intermediate values are pinned one by one, each by a proof of its
-own, and the propagation goes on from there:
-  * the result of one gadget that a large table decodes as the operand of the next: the system without that lookup
-    (but with its columns' ranges) fixes it;
-  * in a large row, a column that a part of the system fixes: the part starts with the constraints that mention the
-    column and grows by the constraints that the solver's other witness breaks;
-  * a column that links many lookups (the block FMA's maximum exponent): every other value the lookups allow it is
-    refuted by propagation.
-Every step only uses consequences of the constraints, so "unique" and "fixed" are proofs for the row.  "unknown" and
-"UNSUPPORTED" mean that the solver or this encoding did not get through, not that another output exists; "OTHER" is
-another output, with the witness.  `--without` leaves constraints out: the check must then find another output
-wherever the constraint is needed.
+
+Propagation, before any solver: a value that a single constraint fixes, a table lookup with a known key, and a
+decomposition into digits (a_1 d_1 + ... + a_n d_n = C with bounded digits in mixed radix; a digit is a limb, a bit, a
+table's key, or the complement of one, and linear constraints give further bounds: x + y = c bounds both, and
+x = a_1 x_1 + ... + C is at most the sum's top).  This alone fixes the rows of the simpler circuits.
+
+For the solver, products of unknowns are case distinctions over a factor with few values (a bit, a column that a
+small table fixes such as 2^shift, or a column tied linearly to one of those); a column that only one constraint
+mentions, linearly, is a hint (an inverse) and is eliminated exactly.  Intermediate values are pinned one by one, each
+by a proof of its own, and the propagation goes on from there:
+  * a value that waits (a large table decodes it as the operand of the next gadget, or it is multiplied with another
+    unknown): in a small system by the system without what waits for it, in a large one by a part of the system,
+    which starts with the constraints that mention the column and grows by those that the solver's other witness
+    breaks (with the honest values outside the part);
+  * in a large row (more than 100 unknown columns, or a smaller one that the solver did not get through at once
+    in 8 seconds): the column that links many lookups (the block FMA's maximum exponent), if the propagation
+    refutes every other value the lookups allow it; a bit whose other value the propagation refutes, and what
+    the propagation fixes to the same value for both values of a bit; and sweeps over all columns by such parts;
+  * at last the outputs' own columns, by parts.
+What is left is solved for the outputs, with the constraints that share a column with them, directly or over others.
+Every step only uses consequences of the constraints, so "unique" and "fixed" (no solver call for the outputs was
+needed) are proofs for the row.  "unknown" and "UNSUPPORTED" mean that the solver or this encoding did not get
+through, not that another output exists; "OTHER" is another output, with the witness.  `--without` leaves
+constraints out: the check must then find another output wherever the constraint is needed.  `--verbose` prints the
+steps of every row.
 
     POC_ZK_EXPORT=/tmp/x cargo test --release export      (in zk/; writes /tmp/x/*.json)
-    python research/constraint_uniqueness.py /tmp/x [--jobs N] [--only NAME] [--limit ROWS | --kinds N | --rows R,..]
+    python research/constraint_uniqueness.py /tmp/x [--jobs N] [--only NAME] [--limit ROWS | --kinds N | --rows R,..] [--verbose]
 
 needs z3-solver.
 """
@@ -306,6 +316,40 @@ def propagate(air, r, known):
                 if s and s[1] == 1 and s[2] == 0:
                     top = 1 << 16 if air.tables[bus] is None else air.top(bus, j)
                     bound[s[0]] = min(top, bound.get(s[0], top))
+        for bus, fields, count in lookups:
+            s = single(fields[0])
+            if air.tables[bus] is None and const(count) is not None and s and s[2] == 0 and s[0] in bound and 1 < s[1] < 1 << 16:
+                bound[s[0]] = min(bound[s[0]], ((1 << 16) - 1) // s[1] + 1)      # a limb's top bits: 2^k x < 2^16
+        for p in cons:
+            keys = sorted(p)
+            if len(keys) == 2 and len(keys[0]) == 1 and keys[1] == (keys[0][0],) * 2 and (p[keys[0]] + p[keys[1]]) % Q == 0:
+                bound[keys[0][0]] = 2                          # x (x - 1) = 0: a bit
+        # bounds that linear constraints give (all without wrap-around: the sums stay below Q / 2)
+        for _ in range(3):
+            for p in cons:
+                if any(len(m) > 1 for m in p):
+                    continue
+                co = {m[0]: center(c) for m, c in p.items() if m}
+                c0 = center(p.get((), 0))
+                free = [x for x in co if x not in bound]
+                if co and not free:
+                    # a_1 x_1 + ... + a_n x_n = C with every a_i > 0: a_i x_i <= C
+                    sign = 1 if next(iter(co.values())) > 0 else -1
+                    if all(sign * a > 0 for a in co.values()) and sum(abs(a) * (bound[x] - 1) for x, a in co.items()) < Q // 2:
+                        if -sign * c0 < 0:
+                            raise ValueError("a constraint fails on the inputs alone")
+                        for x, a in co.items():
+                            bound[x] = min(bound[x], -sign * c0 // abs(a) + 1)
+                elif len(free) == 1 and abs(co[free[0]]) == 1:
+                    # x = a_1 x_1 + ... + a_n x_n + C: x lies between the sum's least and largest value, if
+                    # the least is not negative
+                    x = free[0]
+                    rest = {y: -co[x] * a for y, a in co.items() if y != x}
+                    least = -co[x] * c0 + sum(a * (bound[y] - 1) for y, a in rest.items() if a < 0)
+                    top = -co[x] * c0 + sum(a * (bound[y] - 1) for y, a in rest.items() if a > 0)
+                    if least >= 0 and top < Q // 2:
+                        bound[x] = top + 1
+        new.update({x: 0 for x, top in bound.items() if top == 1})       # below 1: 0
         for p in cons:
             if const(p) not in (None, 0):
                 raise ValueError("a constraint fails on the inputs alone")
@@ -313,22 +357,21 @@ def propagate(air, r, known):
             if s:
                 new[s[0]] = (-s[2] * pow(s[1], -1, Q)) % Q
                 continue
-            # digits: a_1 x_1 + ... + a_n x_n = C with 0 <= x_i < B_i and a_(i+1) >= a_i B_i, without wrap-around
+            # digits: a_1 d_1 + ... + a_n d_n = C with 0 <= d_i < B_i and a_(i+1) >= a_i B_i, without wrap-around,
+            # where d_i is the column x_i, or B_i - 1 - x_i for a column with a negative coefficient
             xs = [m for m in p if m]
             if len(xs) < 2 or any(len(m) != 1 or m[0] not in bound for m in xs):
                 continue
-            sign = 1 if center(p[xs[0]]) > 0 else -1
-            digits = sorted((sign * center(p[m]), m[0]) for m in xs)
-            if digits[0][0] <= 0:
-                continue
-            radix = all(a2 >= a1 * bound[x1] for (a1, x1), (a2, _) in zip(digits, digits[1:]))
+            digits = sorted((abs(center(p[m])), m[0], center(p[m]) < 0) for m in xs)
+            radix = all(a2 >= a1 * bound[x1] for (a1, x1, _), (a2, _, _) in zip(digits, digits[1:]))
             if not radix or digits[-1][0] * bound[digits[-1][1]] >= Q:
                 continue
-            rest = (-sign * p.get((), 0)) % Q
-            for a, x in reversed(digits):
-                new[x], rest = divmod(rest, a)
-                if new[x] >= bound[x]:
+            rest = (-p.get((), 0) + sum(a * (bound[x] - 1) for a, x, flipped in digits if flipped)) % Q
+            for a, x, flipped in reversed(digits):
+                d, rest = divmod(rest, a)
+                if d >= bound[x]:
                     raise ValueError("a constraint fails on the inputs alone")
+                new[x] = bound[x] - 1 - d if flipped else d
             if rest:
                 raise ValueError("a constraint fails on the inputs alone")
         for bus, fields, count in lookups:
@@ -364,9 +407,15 @@ def check(args):
 
 
 def check_row(air, r, timeout):
+    """A small system is solved at once; if the solver does not get through in 8 seconds, as a large one."""
+    verdict, note = attempt(air, r, timeout, None)
+    return attempt(air, r, timeout, True) if verdict == "unknown" else (verdict, note)
+
+
+def attempt(air, r, timeout, large):
     honest = air.rows[r]
     known = {i: honest[i] for i in air.inputs}
-    pinned = rounds = 0
+    pinned, rounds, hopeless, at_once = 0, 0, set(), large is None
     cons, lookups, _ = system(air, r, {})
     if any(value(p, honest) for p in cons) or not all(member(air, look, honest) for look in lookups):
         return "BROKEN", "the honest row does not satisfy the exported system"
@@ -383,30 +432,65 @@ def check_row(air, r, timeout):
         if not outs and not open_outputs:
             return "fixed", f"pinned {pinned}" if pinned else ""
         problem = Problem(air, cons, lookups, outs, timeout)
-        if rounds < 8 and len(problem.unknowns()) > 100:
-            # a large system: a column that links many table lookups (a maximum of exponents) is pinned if
-            # the propagation refutes every other value the lookups allow it; else the columns that a small
-            # part of the system fixes are (what follows from a part follows from all)
-            rounds += 1
-            new = problem.probe(r, known, honest) or problem.local(honest)
-            if new:
-                known.update(new)
-                pinned += len(new)
-                continue
-        # an intermediate value that a large table decodes, or that is multiplied with another unknown: it is
-        # pinned if the constraints before it fix it (checked without what waits for it), and the search goes on
-        waiting = problem.waiting()
-        if not waiting:
-            break
-        problem.encode(final=False)
-        new = {x: honest[x] for x in waiting if problem.differs([(problem.var(x), honest[x])]) == unsat}
-        if not new:
-            if problem.pending:
-                raise Unsupported(f"a lookup in {problem.pending[0][0]!r} whose key the constraints before it do not fix")
-            break
-        known.update(new)
-        pinned += len(new)
+        if large is None:
+            large = len(problem.unknowns()) > 100
+        waiting = [x for x in problem.waiting() if x not in hopeless]
+        say(f"row {r}: {len(known)} columns known, {len(problem.unknowns())} unknown in {len(cons)} constraints, {len(problem.pending)} lookups and {len(waiting)} columns wait")
 
+        def by_all():
+            """The columns that wait, by the system without what waits for them."""
+            whole = Problem(air, cons, lookups, outs, min(timeout, 60))
+            whole.encode(final=False)
+            got = {x: honest[x] for x in waiting if whole.differs([(whole.var(x), honest[x])]) == unsat}
+            hopeless.update(x for x in waiting if x not in got)
+            return got
+
+        def by_parts(columns):
+            """Each column by a part of the system that fixes it."""
+            got = {}
+            for x in columns:
+                got.update(problem.local(honest, only=x))
+            return got
+
+        # Intermediate values are pinned, each by a proof of its own, and the propagation goes on from there:
+        # a column that waits (a large table decodes it, or it is multiplied with another unknown) and, in a
+        # large row, the block FMA's maximum exponent (every other value its lookups allow is refuted by
+        # propagation), a bit whose other value the propagation refutes, any column that a part of the system
+        # fixes, and at last the outputs' own columns.
+        new = {}
+        if large:
+            if rounds < 24:
+                rounds += 1
+                new = problem.probe(r, known, honest) or problem.branch(r, known, honest) or problem.local(honest)
+            new = new or by_parts(waiting) or by_parts(sorted({x for p, _ in outs for m in p for x in m} | set(open_outputs)))
+            if not new and waiting:
+                new = by_all()
+        elif waiting:
+            new = by_all() or (by_parts(waiting) if problem.pending else {})
+        if new:
+            say(f"row {r}: pinned {sorted(new)}")
+            known.update(new)
+            pinned += len(new)
+            continue
+        if problem.pending:
+            raise Unsupported(f"a lookup in {problem.pending[0][0]!r} whose key the constraints before it do not fix")
+        break
+
+    # what is left: the constraints that share a column, directly or over others, with an output (the others
+    # hold for the honest row whatever the outputs are)
+    reach, grown = {x for p, _ in outs for m in p for x in m} | set(open_outputs), True
+    groups = [{x for m in p for x in m} for p in cons] + [{x for p in fields + [count] for m in p for x in m} for _, fields, count in lookups]
+    while grown:
+        grown = False
+        for g in groups:
+            if g & reach and not g <= reach:
+                reach |= g
+                grown = True
+    near = [k for k, g in enumerate(groups) if g & reach]
+    if at_once and not large:
+        timeout = min(timeout, 8)
+    problem = Problem(air, [cons[k] for k in near if k < len(cons)], [lookups[k - len(cons)] for k in near if k >= len(cons)], outs, timeout, set(problem.hints.values()))
+    say(f"row {r}: the outputs' system: {len(problem.cons)} of {len(cons)} constraints, {len(problem.unknowns())} unknown columns")
     problem.encode(final=True)
     results = [(problem.reduced(p), v) for p, v in outs] + [(problem.var(o), honest[o]) for o in open_outputs]
     first = problem.agrees(results)
@@ -468,6 +552,20 @@ class Problem:
                 if s:
                     values = {((e[j] - s[2]) * pow(s[1], -1, Q)) % Q for e in entries}
                     self.dom[s[0]] = self.dom[s[0]] & values if s[0] in self.dom else values
+        # a column tied to one of few values by a x + b y + c = 0 has few values itself (a product of two bits
+        # that is a column, with one of them known)
+        grown = True
+        while grown:
+            grown = False
+            for p in cons:
+                xs = [m for m in p if m]
+                if len(xs) != 2 or any(len(m) != 1 for m in xs):
+                    continue
+                for (x,), (y,) in (xs, xs[::-1]):
+                    if x not in self.dom and 0 < len(self.dom.get(y, ())) <= EXPAND:
+                        inverse = pow(p[(x,)], -1, Q)
+                        self.dom[x] = {(-p.get((), 0) - p[(y,)] * v) * inverse % Q for v in self.dom[y]}
+                        grown = True
         self.hints = {}
         for x, ks in uses.items():
             if len(ks) == 1 and x not in in_msg and x not in air.outputs and x not in self.dom and (hints is None or x in hints):
@@ -505,15 +603,37 @@ class Problem:
                 look_var.setdefault(x, set()).add(j)
         skipped = {k for k, p in enumerate(self.cons) if any(len([x for x in self.wide(m) if x != self.hints.get(k)]) > 1 for m in p)}
         waits = {j for j, look in enumerate(self.lookups) if look in self.pending}
+
+        def in_table(j, row):
+            """A lookup that waits for its key counts with its columns' ranges only, as the part encodes it."""
+            if j not in waits:
+                return member(self.air, self.lookups[j], row)
+            bus, fields, _ = self.lookups[j]
+            return all(value(p, row) < self.air.top(bus, i) for i, p in enumerate(fields) if single(p))
+        costs = {}
+
+        def cost(k):
+            """The cases of a constraint for the solver: per product, the values of its factors with few values."""
+            if k not in costs:
+                costs[k] = 0
+                for m in self.cons[k]:
+                    cases = 1
+                    for y in self.few(m):
+                        cases *= len(self.dom[y])
+                    costs[k] += cases
+            return costs[k]
+
         pins, start = {}, time.time()
         for x in ([only] if only is not None else self.unknowns()):
             if only is None and (x in self.hints.values() or len(by_var.get(x, ())) > 12 or time.time() - start > 120):
                 continue
-            cons, looks = set(by_var.get(x, ())) - skipped, set(look_var.get(x, ())) - waits
+            # a part for one column also takes the products of two unknowns: it is small enough for them
+            left_out = skipped if only is None else set()
+            cons, looks = set(by_var.get(x, ())) - left_out, set(look_var.get(x, ()))
             for _ in range(6 if only is None else 150):
                 # a hint of the part is one of the whole system: a column that only one constraint of all mentions
                 part = Problem(self.air, [self.cons[k] for k in sorted(cons)], [self.lookups[j] for j in sorted(looks)], [], 2 if only is None else 20, set(self.hints.values()))
-                part.encode(final=False)
+                part.encode(final=False, products=only is not None)
                 verdict = part.differs([(part.var(x), honest[x])])
                 if verdict == unsat:
                     pins[x] = honest[x]
@@ -522,12 +642,36 @@ class Problem:
                 row, model = list(honest), part.solver.model()
                 for y, v in part.zv.items():
                     row[y] = model.eval(v, model_completion=True).as_long()
-                more_c = [k for k in range(len(self.cons)) if k not in cons and k not in skipped and not self.holds(k, row)]
-                more_l = [j for j in range(len(self.lookups)) if j not in looks and j not in waits and not member(self.air, self.lookups[j], row)]
+                more_c = [k for k in range(len(self.cons)) if k not in cons and k not in left_out and not self.holds(k, row)]
+                more_l = [j for j in range(len(self.lookups)) if j not in looks and not in_table(j, row)]
                 if not more_c and not more_l:
                     break                                      # another value that the whole system admits
-                cons.update(more_c[:6])
+                # the cheapest first: a constraint of thousands of cases (an interpolator's sum of products
+                # of bits and table entries) joins only when nothing else is broken
+                more_c.sort(key=cost)
+                cons.update([k for k in more_c if cost(k) <= 2000][:6] or more_c[:1])
                 looks.update(more_l[:6])
+        return pins
+
+    def branch(self, r, known, honest):
+        """The bits of which the propagation refutes the other value; and, for a bit with both values left, the
+        columns that the propagation fixes to the same value either way."""
+        pins = {}
+        for x in self.unknowns():
+            if len(self.dom.get(x, ())) != 2 or x in pins:
+                continue
+            ways = []
+            for v in sorted(self.dom[x]):
+                way = {**known, **pins, x: v}
+                try:
+                    propagate(self.air, r, way)
+                    ways.append(way)
+                except ValueError:
+                    pass
+            if len(ways) == 1 and ways[0][x] == honest[x]:
+                pins[x] = honest[x]
+            elif len(ways) == 2:
+                pins.update({y: v for y, v in ways[0].items() if y not in known and y != x and ways[1].get(y) == v})
         return pins
 
     def probe(self, r, known, honest):
@@ -636,16 +780,16 @@ class Problem:
         self.solver.add(v >= 0, v < Q, e == v + self.multiple(lo - Q + 1, hi))
         return v
 
-    def encode(self, final):
-        """The system; before the final one without the lookups that wait and the products of two unknowns
-        (fewer constraints: what follows from them follows from all)."""
+    def encode(self, final, products=False):
+        """The system; before the final one without the lookups that wait and, unless `products`, without the
+        products of two unknowns (fewer constraints: what follows from them follows from all)."""
         air = self.air
         self.solver = Solver()
         self.solver.set("timeout", self.timeout * 1000)
         self.zv, self.flags, self.fresh = {}, set(), itertools.count()
         for k, p in enumerate(self.cons):
             hint = self.hints.get(k)
-            if not final and any(len([x for x in self.wide(m) if x != hint]) > 1 for m in p):
+            if not final and not products and any(len([x for x in self.wide(m) if x != hint]) > 1 for m in p):
                 continue
             if hint is not None:                               # A h + B = 0 for some h: A != 0, or A = B = 0
                 a = {tuple(x for x in m if x != hint): c for m, c in p.items() if hint in m}
@@ -693,6 +837,15 @@ class Problem:
 
 
 AIRS = {}
+START = time.time()
+
+
+def say(text):
+    """Progress, with --verbose."""
+    if os.environ.get("UNIQUENESS_VERBOSE"):
+        print(f"    [{time.time() - START:.0f} s] {text}", flush=True)
+
+
 DROP = {"constraints": set(), "lookups": set()}                # --without: the self-test of this check
 
 
@@ -736,9 +889,12 @@ def main():
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--kinds", type=int, default=0, help="rows of every kind of row (by the selectors) instead of --limit")
     ap.add_argument("--rows", default="", help="these rows instead of a sample, e.g. 0,128,255")
+    ap.add_argument("--verbose", action="store_true", help="the steps of every row")
     ap.add_argument("--without", default="", help="constraints (by place in eval) and lookups (L and place) to leave out, "
                     "e.g. 30,L7: the check must then find another output where the constraint is needed")
     a = ap.parse_args()
+    if a.verbose:
+        os.environ["UNIQUENESS_VERBOSE"] = "1"
     for k in filter(None, a.without.split(",")):
         DROP["lookups" if k[0] == "L" else "constraints"].add(int(k.lstrip("L")))
     paths = sorted(p for p in glob.glob(os.path.join(a.dir, "*.json")) if not a.only or a.only in os.path.basename(p))

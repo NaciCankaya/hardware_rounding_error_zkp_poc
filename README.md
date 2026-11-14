@@ -484,7 +484,10 @@ witness in the circuits themselves:
   hands on. The schedule of an operation's rows is preprocessed, so with every row's outputs
   fixed by its inputs the trace's are.
 - The check's own test: with `--without` a constraint is left out, and the check must find
-  another output where the constraint is needed (it does: e.g. each constraint of the rounding).
+  another output where the constraint is needed. It does for each constraint of the rounding and
+  ten of its eleven range lookups (without the eleventh, of a limb whose top bits are looked up
+  as well, the outputs stay fixed on these rows), and for the constraint the residual add was
+  missing (below): without it, the four forged rows are back.
 
 **It found a missing constraint** in the residual add (`bf16_add.rs`): its flag "the exact sum is
 not 0" was tied to the sum in one direction only. A zero sum taken as non-zero and subnormal has
@@ -499,24 +502,25 @@ test of the forged witness.
 | `epilogue.rs` | 298 | all |
 | `decode.rs`: FP32 operand, accumulator | 300, 259 | all |
 | `fma.rs` | 423 | all |
-| SiLU, product, the two residual adds (`PointAir`) | 5 each: every row with an element | all |
-| RoPE of q and of k (`rope.rs`) | 4 and 3: every row with an element | all |
-| GEMM: gate, up, down, q, k, o, v, and the scores (`hidden.rs`, `air.rs`) | 4 to 10 per operation: a chain's first, second, inner and last row, padding | all |
-| RMSNorm: rms, and q's and k's norm (`rmsnorm.rs` with MUFU.RSQ) | one row of each kind: 15, 5, 5 | all |
-| state per tile (`state.rs`, with the multiply-add and MUFU.EX2) | 8 of its 9 kinds of rows | all |
-| value per block (`value.rs`) | 6 of its 7 kinds | all |
-| norm per head (`norm.rs`, with MUFU.RCP) | 2 of its 7 kinds | all |
-| soft per key (`soft.rs`, with two multiply-adds and MUFU.EX2) | none finished | |
+| `ex2.rs`, `rcp.rs` | 419, 406 | all |
+| SiLU, product, the two residual adds (`PointAir`) | 4 each | all |
+| RoPE of q and of k (`rope.rs`) | 4, 4 | all |
+| GEMM: gate, up, down, q, k, o, v, and the scores (`hidden.rs`, `air.rs`) | 10, 6, 10, 10, 6, 8, 7, 7 | all |
+| RMSNorm: both of a layer, and q's and k's norm (`rmsnorm.rs` with MUFU.RSQ) | 15, 15, 5, 5 | all |
+| state, soft, norm, value (`state.rs`, `soft.rs`, `norm.rs`, `value.rs`) | 9, 7, 7, 7 | all |
 
-Every row that got a verdict has its outputs fixed. The rows missing in the last four lines are
-rows the solver had not finished when the node's time ran out (10 to 25 minutes per row there, on
-a shared node); none of them returned another output.
+A gadget's rows are all the rows of its `export` test. An operation's rows are one of every
+*kind* of row of its test statement (`--kinds 1`): a kind is a setting of the selectors of the
+preprocessed schedule, the row's own and those of the row before (a chain's first row, one
+inside, its last, RMSNorm's tail row with MUFU.RSQ, padding). That is 3,735 rows of gadgets and
+158 rows of operations. No row returned another output, and none was left without a verdict.
 
-A *kind* of row is a setting of the selectors of an operation's preprocessed schedule, its own
-and the row's before: a chain's first row, one inside, its last, RMSNorm's tail row, padding.
-A row of the GEMM has 386 columns, 16 products and 17 aligned terms; the solver gets through it
-because the check first pins the intermediate values that parts of the system fix (the
-accumulator's fields, the maximum exponent), each by a proof of its own.
+Most rows need no search: the values follow one from another (a constraint with one unknown, a
+lookup with a known key, a number's digits). Where they do not, the check pins intermediate
+values by proofs of their own before it asks about the outputs: an operand that a table decodes,
+a bit whose other value leads to a contradiction, a column that a part of the system fixes. A
+row of the GEMM (386 columns, 16 products, 17 aligned terms) takes about 20 seconds, the slowest
+rows (of the value circuit) up to 400; the whole table takes about half an hour on 12 cores.
 
 Limits, in the order of their weight:
 
@@ -527,11 +531,8 @@ Limits, in the order of their weight:
   output or a committed value, under the name the schedule gives it) is by the preprocessed
   schedule and the bus; the check of a first row takes a value that every row repeats (RMSNorm's
   r) from the row after it.
-- MUFU.EX2 and MUFU.RCP are checked inside the rows of operations that use them (state and
-  norm). As gadgets on their own, with the pattern as the only input, the solver did not get
-  through them in the time given (no verdict; not another output).
-- The openings (BLAKE3) are not checked: their soundness is the hash's, and the hash circuit is
-  Plonky3's.
+- The openings are not checked: Plonky3's BLAKE3 circuit and `blake3_open.rs` around it (the
+  chaining of compressions, the tree, the keys).
 - It says nothing about the honest value being the right one. That is what the comparisons with
   the reference and the hardware are for.
 
