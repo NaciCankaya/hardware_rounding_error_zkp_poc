@@ -87,3 +87,129 @@ pub fn fill<F: Field>(c: &mut EpilogueCols<F>, bits: u32) -> u16 {
     range::fill(&mut c.rest, (sum & 0xFFFF) as i64);
     fp32_to_bf16_rne(bits)
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`): `over` fills the
+    //! conversion as its constraints derive it, from the pattern and from what a prover claims in
+    //! place of a derived value. With no claim it is `fill`.
+
+    use super::*;
+    use crate::faults::{Broken, Only, bit, breaks, cells, f, int, limbs, probe, trace, verdicts};
+    use crate::stark::Val;
+
+    const ZERO: Val = Val::ZERO;
+    const ONE: Val = Val::ONE;
+
+    /// (out, hi, lo) = the conversion of bits and its halves.
+    #[repr(C)]
+    struct Row<T> {
+        bits: T,
+        out: T,
+        hi: T,
+        lo: T,
+        c: EpilogueCols<T>,
+    }
+
+    fn row_eval<AB: InteractionBuilder>(builder: &mut AB, r: &Row<AB::Var>) {
+        let (out, hi, lo) = eval_split::<AB>(builder, &r.c, r.bits.into());
+        builder.assert_eq(out, r.out);
+        builder.assert_eq(hi, r.hi);
+        builder.assert_eq(lo, r.lo);
+    }
+
+    probe!(Probe, Row, row_eval);
+
+    /// What a prover claims of a conversion in place of a derived value.
+    #[derive(Clone, Copy, Default)]
+    pub struct Over {
+        /// bits >> 16 as (h, lsb); the low half follows.
+        pub hi: Option<(Val, Val)>,
+        pub lo: Option<Val>,
+        pub carry: Option<Val>,
+        pub rest: Option<Val>,
+    }
+
+    /// Fills the conversion of `bits` as the constraints derive it; returns (the BF16 pattern,
+    /// hi, lo).
+    pub fn over(c: &mut EpilogueCols<Val>, bits: Val, o: &Over) -> (Val, Val, Val) {
+        let whole = u64::try_from(int(bits)).unwrap_or(0);
+        let (h, lsb) = o.hi.unwrap_or((f(whole >> 17), f((whole >> 16) & 1)));
+        let hi = h.double() + lsb;
+        let lo = o.lo.unwrap_or(bits - hi * f(1 << 16));
+        let sum = lo + f(0x7FFF) + lsb;
+        let carry = o.carry.unwrap_or(bit(int(sum) >= 1 << 16));
+        let rest = o.rest.unwrap_or(sum - f(1 << 16) * carry);
+        (c.h, c.lsb, c.lo, c.carry, c.rest) = (limbs(h), lsb, limbs(lo), carry, limbs(rest));
+        (hi + carry, hi, lo)
+    }
+
+    fn cheat(bits: u32, o: Over) -> Broken {
+        breaks(
+            &Probe,
+            &trace(|r: &mut Row<Val>, cheat| {
+                let (bits, o) = if cheat { (bits, o) } else { (0, Over::default()) };
+                r.bits = f(u64::from(bits));
+                (r.out, r.hi, r.lo) = over(&mut r.c, r.bits, &o);
+            }),
+        )
+    }
+
+    #[test]
+    fn mirror_is_fill() {
+        for bits in [0u32, 0x3F82_8000, 0x3F83_8000, 0x3F82_1234, 0x3F82_9234, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0xFFC0_0000, 0x0000_8001, 0x8000_7FFF, 0x0001_8000] {
+            let (mut out, mut out_mirror) = (0, ZERO);
+            let honest = cells(|c: &mut EpilogueCols<Val>| out = fill(c, bits));
+            let mirror = cells(|c: &mut EpilogueCols<Val>| out_mirror = over(c, f(u64::from(bits)), &Over::default()).0);
+            assert_eq!((honest, f(u64::from(out))), (mirror, out_mirror), "{bits:#010x}");
+            assert!(cheat(bits, Over::default()).nothing());
+        }
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        use Only::*;
+        let d = Over::default();
+        // ties: lo = 0x8000 under the even hi 0x3F82 and under the odd 0x3F83
+        let (even, odd, below, above) = (0x3F82_8000u32, 0x3F83_8000u32, 0x3F82_1234u32, 0x3F82_9234u32);
+        // h = (bits - lo) / 2^17 in the field for lo = (bits + 2) mod 2^16: about 2^48
+        let wrapped = (f(u64::from(even)) - f(0x8002)) * f(1 << 17).inverse();
+        let found = vec![
+            // a "bit" of 2 with one less in h: the same hi, and the tie under it rounds up
+            ("lsb is a bit", Constraint, cheat(even, Over { hi: Some((f(0x3F82 >> 1) - ONE, Val::TWO)), ..d })),
+            ("the range of h", Range(1), cheat(even, Over { hi: Some((wrapped, ZERO)), ..d })),
+            // the hi below with 2^16 more in lo: the tie under the odd hi rounds down
+            ("the range of lo", Range(1), cheat(odd, Over { hi: Some((f(0x3F82 >> 1), ZERO)), ..d })),
+            ("bits = hi · 2^16 + lo", Constraint, cheat(even, Over { lo: Some(f(0x8001)), ..d })),
+            ("carry is a bit", Constraint, cheat(even, Over { carry: Some(Val::TWO.inverse()), ..d })),
+            // rounded up below half, and down above it
+            ("the range of rest, up", Range(1), cheat(below, Over { carry: Some(ONE), ..d })),
+            ("the range of rest, down", Range(1), cheat(above, Over { carry: Some(ZERO), ..d })),
+            ("the rest", Constraint, cheat(below, Over { rest: Some(f(0x1234 + 0x7FFF + 1)), ..d })),
+        ];
+        // every constraint of `eval_split`; the probe's own three follow them
+        assert_eq!(verdicts(&found, 0), (0..4).collect());
+    }
+
+    /// The honest rows of the uniqueness check (`export.rs`).
+    #[test]
+    fn export() {
+        use crate::cols::view;
+        use crate::export::{columns, export, fp32_patterns};
+
+        let idx = columns::<Row<usize>>();
+        let r: &Row<usize> = view(&idx);
+        let lows = [0u32, 1, 0x7FFE, 0x7FFF, 0x8000, 0x8001, 0xFFFF];
+        let patterns = fp32_patterns(300, 3).into_iter().enumerate().map(|(i, p)| if i % 2 == 0 { p } else { p & 0xFFFF_0000 | lows[i % lows.len()] });
+        let rows: Vec<Vec<Val>> = patterns
+            .filter(|&bits| bits < 0xFFFF_8000)
+            .map(|bits| {
+                cells(|r: &mut Row<Val>| {
+                    r.bits = f(u64::from(bits));
+                    (r.out, r.hi, r.lo) = over(&mut r.c, r.bits, &Over::default());
+                })
+            })
+            .collect();
+        export("epilogue", &Probe, &[], &[r.bits], &[r.out, r.hi, r.lo], &rows);
+    }
+}

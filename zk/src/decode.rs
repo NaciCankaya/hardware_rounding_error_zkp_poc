@@ -306,3 +306,219 @@ pub fn fill_acc<F: Field>(c: &mut AccCols<F>, bits: u32) -> Result<(i64, i64, i6
     c.inf = F::from_bool(inf);
     Ok(decoded)
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`): a row is filled as the
+    //! constraints derive it, from the pattern and from what a prover claims in place of a
+    //! derived value. A constraint without such a witness follows from the others.
+
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::faults::{Broken, Only, bit, breaks, cells, f, flag, limbs, probe, trace, verdicts};
+    use crate::stark::Val;
+    use crate::table::Table;
+
+    const ZERO: Val = Val::ZERO;
+    const ONE: Val = Val::ONE;
+
+    // ------------------------------------------------------------ an FP32 operand
+
+    #[repr(C)]
+    struct OperandRow<T> {
+        bits: T,
+        sig: T,
+        c: OperandCols<T>,
+    }
+
+    fn operand_eval<AB: InteractionBuilder>(builder: &mut AB, r: &OperandRow<AB::Var>) {
+        let (bits, value) = eval_operand::<AB>(builder, &r.c);
+        builder.assert_eq(bits, r.bits);
+        builder.assert_eq(value.sig, r.sig);
+    }
+
+    probe!(OperandProbe, OperandRow, operand_eval);
+
+    #[derive(Clone, Copy, Default)]
+    struct OperandOver {
+        /// The pattern's high half; the low one follows.
+        hi: Option<u16>,
+        /// (sign, exp + 127, sig) of the high half.
+        parts: Option<[Val; 3]>,
+        fin: Option<Val>,
+        snz: Option<Val>,
+    }
+
+    fn operand_over(r: &mut OperandRow<Val>, bits: u32, o: &OperandOver) {
+        let entry = parts_entry(o.hi.unwrap_or((bits >> 16) as u16)).map(f);
+        let [sign, biased, top] = o.parts.unwrap_or([entry[1], entry[2], entry[3]]);
+        let lo = f(u64::from(bits)) - entry[0] * f(1 << 16);
+        let sig = top * f(1 << 16) + lo;
+        (r.c.hi.pattern, r.c.hi.sign, r.c.hi.biased, r.c.hi.sig, r.c.lo) = (entry[0], sign, biased, top, limbs(lo));
+        (r.c.class.fin, r.c.class.fin_inv) = flag(f(255) - biased, o.fin);
+        (r.c.class.snz, r.c.class.snz_inv) = flag(sig, o.snz);
+        (r.bits, r.sig) = (f(u64::from(bits)), sig);
+    }
+
+    fn operand_cheat(bits: u32, o: OperandOver) -> Broken {
+        breaks(
+            &OperandProbe,
+            &trace(|r: &mut OperandRow<Val>, cheat| {
+                let (bits, o) = if cheat { (bits, o) } else { (0, OperandOver::default()) };
+                operand_over(r, bits, &o);
+            }),
+        )
+    }
+
+    #[test]
+    fn operand_mirror_is_fill() {
+        for bits in [0u32, 0x8000_0000, 0x3FC1_2345, 0x0000_1234, 0x0081_2345, 0x7F80_0000, 0xFF80_0000, 0x7FA1_2345, 0x7F7F_FFFF] {
+            let honest = cells(|r: &mut OperandRow<Val>| {
+                fill_operand(&mut r.c, bits);
+            });
+            let mirror = cells(|r: &mut OperandRow<Val>| operand_over(r, bits, &OperandOver::default()));
+            assert_eq!(honest[2..], mirror[2..], "{bits:#010x}");
+            assert!(operand_cheat(bits, OperandOver::default()).nothing());
+        }
+    }
+
+    #[test]
+    fn every_constraint_of_an_operand_is_needed() {
+        use Only::*;
+        let d = OperandOver::default();
+        let [_, sign, biased, top] = parts_entry(0x3FC1).map(f);
+        let found = vec![
+            // a normal number without its leading 1
+            ("the parts of the high half", Lookup(Table::Bf16), operand_cheat(0x3FC1_2345, OperandOver { parts: Some([sign, biased, top - f(0x80)]), ..d })),
+            // 0x3F80_1234 as the high half below and 2^16 more in the low one: the same
+            // pattern, another value
+            ("the range of the low half", Range(1), operand_cheat(0x3F80_1234, OperandOver { hi: Some(0x3F7F), ..d })),
+            ("finite", Constraint, operand_cheat(0x3FC1_2345, OperandOver { fin: Some(ZERO), ..d })),
+            ("not finite", Constraint, operand_cheat(0x7F80_0000, OperandOver { fin: Some(ONE), ..d })),
+            ("sig is not 0", Constraint, operand_cheat(0x3FC1_2345, OperandOver { snz: Some(ZERO), ..d })),
+            ("sig is 0", Constraint, operand_cheat(0, OperandOver { snz: Some(ONE), ..d })),
+        ];
+        // of each flag's three constraints (`gadgets::is_nonzero`) the first, that it is a
+        // bit, follows from the two others: x = 0 gives the flag 0, x != 0 gives 1
+        assert_eq!(verdicts(&found, 0), BTreeSet::from([1, 2, 4, 5]));
+    }
+
+    // ------------------------------------------------------------ the accumulator
+
+    #[repr(C)]
+    struct AccRow<T> {
+        bits: T,
+        sig: T,
+        c: AccCols<T>,
+    }
+
+    fn acc_eval<AB: InteractionBuilder>(builder: &mut AB, r: &AccRow<AB::Var>) {
+        let (bits, value) = eval_acc::<AB>(builder, &r.c);
+        builder.assert_eq(bits, r.bits);
+        builder.assert_eq(value.sig, r.sig);
+    }
+
+    probe!(AccProbe, AccRow, acc_eval);
+
+    #[derive(Clone, Copy, Default)]
+    struct AccOver {
+        /// (sign, biased, frac) of the pattern.
+        fields: Option<[Val; 3]>,
+        nz: Option<Val>,
+        inf: Option<Val>,
+        above_min: Option<Val>,
+        below_max: Option<Val>,
+    }
+
+    fn acc_over(r: &mut AccRow<Val>, bits: u32, o: &AccOver) {
+        let [sign, biased, frac] = o.fields.unwrap_or([bits >> 31, (bits >> 23) & 0xFF, bits & 0x7F_FFFF].map(|v| f(u64::from(v))));
+        let (nz, nz_inv) = flag(biased, o.nz);
+        let inf = o.inf.unwrap_or(bit(bits & 0x7FFF_FFFF == 0x7F80_0000));
+        let normal = nz - inf;
+        let c = &mut r.c.fp32;
+        (c.sign, c.biased, c.frac, c.nz, c.nz_inv) = (sign, biased, limbs(frac), nz, nz_inv);
+        c.above_min = limbs(o.above_min.unwrap_or((biased - ONE) * normal));
+        c.below_max = limbs(o.below_max.unwrap_or((f(254) - biased) * normal));
+        r.c.inf = inf;
+        (r.bits, r.sig) = (f(u64::from(bits)), f(1 << FP32_MANT_BITS) * normal + frac);
+    }
+
+    fn acc_cheat(bits: u32, o: AccOver) -> Broken {
+        breaks(
+            &AccProbe,
+            &trace(|r: &mut AccRow<Val>, cheat| {
+                let (bits, o) = if cheat { (bits, o) } else { (0, AccOver::default()) };
+                acc_over(r, bits, &o);
+            }),
+        )
+    }
+
+    #[test]
+    fn acc_mirror_is_fill() {
+        for bits in [0u32, 0x8000_0000, 0x3FC1_2345, 0x4423_4567, 0x0080_0000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000] {
+            let honest = cells(|r: &mut AccRow<Val>| {
+                fill_acc(&mut r.c, bits).unwrap();
+            });
+            let mirror = cells(|r: &mut AccRow<Val>| acc_over(r, bits, &AccOver::default()));
+            assert_eq!(honest[2..], mirror[2..], "{bits:#010x}");
+            assert!(acc_cheat(bits, AccOver::default()).nothing());
+        }
+    }
+
+    #[test]
+    fn every_constraint_of_the_accumulator_is_needed() {
+        use Only::*;
+        let d = AccOver::default();
+        let frac = f(0x23_4567);
+        let was = |bits: u32, col: fn(&AccCols<Val>) -> Val| {
+            let row = cells(|r: &mut AccRow<Val>| acc_over(r, bits, &d));
+            Some(col(&crate::cols::view::<Val, AccRow<Val>>(&row).c) + ONE)
+        };
+        let found = vec![
+            // 0x4423_4567 with a sign "bit" of 1/2 and the exponent 128 lower: a term of weight 0
+            ("sign is a bit", Constraint, acc_cheat(0x4423_4567, AccOver { fields: Some([Val::TWO.inverse(), f(8), frac]), ..d })),
+            // the exponent below with 2^23 more in the fraction
+            ("the range of the fraction", Range(1), acc_cheat(0x4423_4567, AccOver { fields: Some([ZERO, f(135), frac + f(1 << 23)]), ..d })),
+            // a power of two as a zero
+            ("a zero's exponent", Constraint, acc_cheat(0x4400_0000, AccOver { nz: Some(ZERO), ..d })),
+            // out of scope: a subnormal accumulator
+            ("a zero's fraction", Constraint, acc_cheat(0x0000_1234, d)),
+            // a power of two as inf, a term of weight 0; and a NaN as inf (out of scope)
+            ("inf's exponent", Constraint, acc_cheat(0x4400_0000, AccOver { inf: Some(ONE), ..d })),
+            ("inf's fraction", Constraint, acc_cheat(0x7FA1_2345, AccOver { inf: Some(ONE), ..d })),
+            // +inf as the sign 1 and the exponent -1: -2^-128
+            ("biased >= 1", Range(1), acc_cheat(0x7F80_0000, AccOver { fields: Some([ONE, -ONE, ZERO]), inf: Some(ZERO), ..d })),
+            ("the low bound's slack", Constraint, acc_cheat(0x4423_4567, AccOver { above_min: was(0x4423_4567, |c| c.fp32.above_min[0]), ..d })),
+            // +inf as a normal number: 2^128
+            ("biased <= 254", Range(1), acc_cheat(0x7F80_0000, AccOver { inf: Some(ZERO), ..d })),
+            ("the high bound's slack", Constraint, acc_cheat(0x4423_4567, AccOver { below_max: was(0x4423_4567, |c| c.fp32.below_max[0]), ..d })),
+        ];
+        // `eval_acc`'s constraints by their place. These follow from the rest:
+        //   1 (nz is a bit): from the two others of `is_nonzero`.
+        //   3 (nz only for biased != 0): with nz = 1 at biased 0, inf is 0 (it needs biased 255)
+        //     and the low bound's slack -1.
+        //   5 (inf is a bit): inf != 0 gives biased = 255, and the two bounds' slacks
+        //     254 · (1 - inf) and inf - 1 are both in range only for inf = 1.
+        assert_eq!(verdicts(&found, 0), BTreeSet::from([0, 2, 4, 6, 7, 8, 9]));
+    }
+
+    /// The honest rows of the uniqueness check (`export.rs`).
+    #[test]
+    fn export() {
+        use crate::cols::view;
+        use crate::export::{columns, export, fp32_patterns};
+
+        let patterns = fp32_patterns(300, 4);
+        let idx = columns::<OperandRow<usize>>();
+        let r: &OperandRow<usize> = view(&idx);
+        let rows: Vec<Vec<Val>> = patterns.iter().map(|&bits| cells(|r: &mut OperandRow<Val>| operand_over(r, bits, &OperandOver::default()))).collect();
+        export("decode_operand", &OperandProbe, &[], &[r.c.hi.pattern, r.c.lo[0]], &[r.bits, r.sig, r.c.hi.sign, r.c.hi.biased, r.c.class.fin, r.c.class.snz], &rows);
+
+        // the accumulator: the pattern given, its fields sought
+        let idx = columns::<AccRow<usize>>();
+        let r: &AccRow<usize> = view(&idx);
+        let rows: Vec<Vec<Val>> = patterns.iter().filter(|&&bits| fp32_parts(bits).is_ok()).map(|&bits| cells(|r: &mut AccRow<Val>| acc_over(r, bits, &AccOver::default()))).collect();
+        export("decode_acc", &AccProbe, &[], &[r.bits], &[r.sig, r.c.fp32.sign, r.c.fp32.biased, r.c.fp32.nz, r.c.inf], &rows);
+    }
+}

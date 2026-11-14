@@ -37,7 +37,8 @@
 //! (N − 2^18 · lead) · 2^5, the pattern (biased · lead) · 2^23 + fraction. These cases
 //! exclude each other: for `lead` z is the leading bit's and the exponent at least 1, for
 //! `low` z lies below it and the exponent is 1. The exponent is at most biased_big + 1,
-//! i.e. 255. A zero sum is +0, or −0 for two negative zeros.
+//! i.e. 255. A zero sum (`nz` = 0, which holds exactly for P = 0) is +0, or −0 for two
+//! negative zeros.
 //!
 //! No wrap-around: shift and z are entries of `Pow2` below 32, so −2^8 < P < 2^39, and N
 //! is checked to be in [0, 2^19). P · 2^z = N modulo p ~ 2^64 holds over the integers:
@@ -54,7 +55,8 @@ use p3_lookup::InteractionBuilder;
 
 use crate::decode::{self, Bf16Cols, ClassCols, OutOfScope};
 use crate::epilogue::{self, EpilogueCols};
-use crate::gadgets::{not, xor};
+use crate::gadgets::fill::nonzero;
+use crate::gadgets::{is_nonzero, not, xor};
 use crate::range::{self, checked_value, range_check};
 use crate::table::lookup_pow2;
 
@@ -112,8 +114,10 @@ pub struct Bf16AddCols<T> {
     /// z and 2^z: P · 2^z = N. **Proof helpers**.
     pub z: T,
     pub pz: T,
-    /// 1 iff P != 0.
+    /// 1 iff P != 0. **Proof helper**.
     pub nz: T,
+    /// 1 / P, or anything if P = 0. **Proof helper** for `nz`.
+    pub p_inv: T,
     /// 1 iff the FP32 sum is subnormal: N < 2^18 at biased exponent 1. **Proof helper**.
     pub low: T,
     /// N − 2^18 · lead (0 for P = 0), 18 bits: the FP32 fraction is this · 2^5.
@@ -187,11 +191,12 @@ where
     builder.assert_eq(c.p, AB::Expr::from(c.big_sig) * c.pow + (AB::Expr::ONE - AB::Expr::from(c.sub) * AB::Expr::TWO) * small_sig);
 
     // N = P · 2^z in [2^18, 2^19) (lead), below 2^18 at biased 1 (low), or P = 0
-    builder.assert_bool(c.nz);
+    // nz = 1 iff P != 0, in both directions: a zero sum taken as non-zero would be a subnormal
+    // number of fraction 0 with the big operand's sign, -0 for +0 + -0 or x - x
+    is_nonzero::<AB>(builder, c.p.into(), c.nz, c.p_inv);
     builder.assert_bool(c.low);
     let lead = AB::Expr::from(c.nz) - c.low;
     builder.assert_bool(lead.clone());
-    builder.when(not::<AB>(c.nz)).assert_zero(c.p);
     lookup_pow2::<AB>(builder, c.z.into(), c.pz.into(), AB::Expr::ZERO);
     let frac = checked_value::<AB>(builder, &c.frac, LEAD);
     builder.assert_eq(AB::Expr::from(c.p) * c.pz, AB::Expr::from_u64(1 << LEAD) * lead.clone() + frac.clone());
@@ -274,7 +279,7 @@ pub fn fill<F: Field>(c: &mut Bf16AddCols<F>, a: u16, b: u16) -> Result<u16, Out
     c.pow = F::from_u64(1 << shift);
     c.p = F::from_i64(p);
     (c.z, c.pz) = (F::from_i64(z), F::from_u64(1 << z));
-    c.nz = F::from_bool(nz);
+    (c.nz, c.p_inv) = nonzero(p);
     c.low = F::from_bool(low);
     range::fill(&mut c.frac, frac);
     c.of = F::from_bool(of);
@@ -309,4 +314,286 @@ pub fn fill<F: Field>(c: &mut Bf16AddCols<F>, a: u16, b: u16) -> Result<u16, Out
     };
     c.out = F::from_u16(out);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`): `over` fills an add as
+    //! its constraints derive it, from the operands and from what a prover claims in place of a
+    //! derived value. With no claim it is `fill`. A constraint without such a witness follows
+    //! from the others.
+
+    use std::collections::BTreeSet;
+
+    use p3_field::PrimeField64;
+
+    use super::*;
+    use crate::cols::view;
+    use crate::epilogue::tests as cast;
+    use crate::faults::{Broken, Only, bit, breaks, cells, f, fi, flag, int, limbs, pow2, probe, trace, verdicts};
+    use crate::stark::Val;
+    use crate::table::Table;
+
+    const ZERO: Val = Val::ZERO;
+    const ONE: Val = Val::ONE;
+
+    fn add_eval<AB: InteractionBuilder>(builder: &mut AB, c: &Bf16AddCols<AB::Var>)
+    where
+        AB::F: Field,
+    {
+        eval::<AB>(builder, c);
+    }
+
+    probe!(Probe, Bf16AddCols, add_eval);
+
+    /// What a prover claims of an add in place of a derived value.
+    #[derive(Clone, Copy, Default)]
+    struct Over {
+        inf_a: Option<Val>,
+        inf_b: Option<Val>,
+        invalid: Option<Val>,
+        quiet: Option<Val>,
+        payload: Option<Val>,
+        swap: Option<Val>,
+        big_sign: Option<Val>,
+        big_biased: Option<Val>,
+        big_sig: Option<Val>,
+        sub: Option<Val>,
+        capped: Option<Val>,
+        shift: Option<Val>,
+        cap_slack: Option<Val>,
+        pow: Option<Val>,
+        p: Option<Val>,
+        nz: Option<Val>,
+        low: Option<Val>,
+        z: Option<Val>,
+        pz: Option<Val>,
+        frac: Option<Val>,
+        of: Option<Val>,
+        biased_min: Option<Val>,
+        biased_max: Option<Val>,
+        cast: cast::Over,
+        out: Option<Val>,
+    }
+
+    fn over(c: &mut Bf16AddCols<Val>, a: u16, b: u16, o: &Over) {
+        decode::fill_parts(&mut c.a, a);
+        decode::fill_parts(&mut c.b, b);
+        let ((sa, ba, ma), (sb, bb, mb)) = ((c.a.sign, c.a.biased, c.a.sig), (c.b.sign, c.b.biased, c.b.sig));
+        decode::fill_class(&mut c.a_class, int(ba) as i64, int(ma) as i64);
+        decode::fill_class(&mut c.b_class, int(bb) as i64, int(mb) as i64);
+        let (fa, snz_a, fb, snz_b) = (c.a_class.fin, c.a_class.snz, c.b_class.fin, c.b_class.snz);
+
+        // the special operands
+        let inf_a = o.inf_a.unwrap_or((ONE - fa) * (ONE - snz_a));
+        let inf_b = o.inf_b.unwrap_or((ONE - fb) * (ONE - snz_b));
+        let (nan_a, nan_b) = (ONE - fa - inf_a, ONE - fb - inf_b);
+        let sub = o.sub.unwrap_or(sa + sb - (sa * sb).double());
+        let invalid = o.invalid.unwrap_or(inf_a * inf_b * sub);
+        let mant = if nan_a != ZERO { ma } else if nan_b != ZERO { mb } else { ZERO };
+        let quiet = o.quiet.unwrap_or(f(mant.as_canonical_u64() >> PAYLOAD_BITS));
+        let payload = o.payload.unwrap_or(mant - f(1 << PAYLOAD_BITS) * quiet);
+
+        // the finite path: the big operand, the shift and P
+        let (biased_a, biased_b) = (ba - f(254) * (ONE - fa), bb - f(254) * (ONE - fb));
+        let (sig_a, sig_b) = (ma * fa, mb * fb);
+        let swap = o.swap.unwrap_or(bit((int(biased_b), int(sig_b)) > (int(biased_a), int(sig_a))));
+        let pick = |x: Val, y: Val| x + (y - x) * swap;
+        let big_sign = o.big_sign.unwrap_or(pick(sa, sb));
+        let big_biased = o.big_biased.unwrap_or(pick(biased_a, biased_b));
+        let big_sig = o.big_sig.unwrap_or(pick(sig_a, sig_b));
+        let d = big_biased.double() - biased_a - biased_b;
+        let capped = o.capped.unwrap_or(bit(int(d) >= SHIFT_CAP as i128));
+        let shift = o.shift.unwrap_or(if capped == ZERO { d } else { f(SHIFT_CAP as u64) });
+        let cap_slack = o.cap_slack.unwrap_or((d - f(SHIFT_CAP as u64)) * capped);
+        let pow = o.pow.unwrap_or(pow2(shift));
+        let p = o.p.unwrap_or(big_sig * pow + (ONE - sub.double()) * (sig_a + sig_b - big_sig));
+
+        // the normalisation: z is the leading bit's, or less where the exponent would be below 1
+        let (nz, p_inv) = flag(p, o.nz);
+        let exponent = |z: i128| int(big_biased) - int(shift) + LEAD as i128 - 7 - z;
+        let z_lead = if int(p) > 0 { LEAD as i128 - i128::from(int(p).ilog2()) } else { 0 };
+        let is_low = p != ZERO && exponent(z_lead) < 1;
+        let low = o.low.unwrap_or(bit(is_low));
+        let z = o.z.unwrap_or(fi(if is_low { exponent(0) - 1 } else { z_lead }));
+        let pz = o.pz.unwrap_or(pow2(z));
+        let lead = nz - low;
+        let frac = o.frac.unwrap_or(p * pz - f(1 << LEAD) * lead);
+        let biased = big_biased - shift + f(LEAD as u64 - 7) - z;
+
+        // the exponent's bounds, the FP32 sum and the result
+        let of = o.of.unwrap_or(bit(lead == ONE && int(biased) >= BIASED_INF as i128));
+        let kept = lead - of;
+        let biased_min = o.biased_min.unwrap_or(kept * (biased - ONE) + of * (biased - f(BIASED_INF)));
+        let biased_max = o.biased_max.unwrap_or(kept * (f(BIASED_INF - 1) - biased));
+        let sign = nz * big_sign + (ONE - nz) * sa * sb;
+        let bits = sign * f(1 << 31) + (kept * biased + of * f(BIASED_INF)) * f(1 << 23) + (ONE - of) * frac * f(1 << (23 - LEAD));
+        let finite = cast::over(&mut c.cast, bits, &o.cast).0;
+        let quieted = |bits: u16| f(u64::from(bits)) + (ONE - quiet) * f(u64::from(QUIET));
+        let out = o.out.unwrap_or(if fa * fb != ZERO {
+            finite
+        } else if nan_a != ZERO {
+            quieted(a)
+        } else if nan_b != ZERO {
+            quieted(b)
+        } else if invalid != ZERO {
+            f(u64::from(DEFAULT_NAN))
+        } else if inf_a != ZERO {
+            f(u64::from(a))
+        } else {
+            f(u64::from(b))
+        });
+
+        (c.inf_a, c.inf_b, c.invalid, c.quiet, c.payload) = (inf_a, inf_b, invalid, quiet, limbs(payload));
+        (c.swap, c.big_sign, c.big_biased, c.big_sig, c.sub) = (swap, big_sign, big_biased, big_sig, sub);
+        (c.shift, c.capped, c.cap_slack, c.pow, c.p) = (shift, capped, limbs(cap_slack), pow, p);
+        (c.z, c.pz, c.nz, c.p_inv, c.low, c.frac) = (z, pz, nz, p_inv, low, limbs(frac));
+        (c.of, c.biased_min, c.biased_max, c.out) = (of, limbs(biased_min), limbs(biased_max), out);
+    }
+
+    fn cheat((a, b): (u16, u16), o: Over) -> Broken {
+        breaks(
+            &Probe,
+            &trace(|c: &mut Bf16AddCols<Val>, cheat| {
+                let (a, b, o) = if cheat { (a, b, o) } else { (0, 0, Over::default()) };
+                over(c, a, b, &o);
+            }),
+        )
+    }
+
+    /// One more than the honest add's value of a column.
+    fn more((a, b): (u16, u16), col: fn(&Bf16AddCols<Val>) -> Val) -> Option<Val> {
+        Some(col(view(&cells(|c: &mut Bf16AddCols<Val>| over(c, a, b, &Over::default())))) + ONE)
+    }
+
+    // Operand pairs, by the distance d of their exponents and the FP32 sum's biased exponent.
+    /// d = 1, exponent 129.
+    const SUM: (u16, u16) = (0x3FC1, 0x4023);
+    /// Opposite signs, exponent 127.
+    const DIFF: (u16, u16) = (0x3FC1, 0xC023);
+    /// d = 0, exponent 128.
+    const EVEN: (u16, u16) = (0x3F81, 0x3F83);
+    const SAME: (u16, u16) = (0x3FC1, 0x3FC1);
+    /// d = 10, the cap itself, and d = 11.
+    const AT_10: (u16, u16) = (0x3FC1, 0x44A3);
+    const FAR: (u16, u16) = (0x3FC1, 0x4523);
+    /// Subnormal sums.
+    const LOW: (u16, u16) = (0x0041, 0x0023);
+    const TINY: (u16, u16) = (0x0001, 0x0002);
+    const TOO_BIG: (u16, u16) = (0x7F7F, 0x7F7F);
+    const INF: (u16, u16) = (0x7F80, 0x3FC1);
+    const INVALID: (u16, u16) = (0x7F80, 0xFF80);
+    /// A signalling NaN (stored fraction 0x21) and a quiet one (0x61).
+    const SNAN: (u16, u16) = (0x7FA1, 0x3FC1);
+    const QNAN: (u16, u16) = (0x7FE1, 0x3FC1);
+
+    fn swapped((a, b): (u16, u16)) -> (u16, u16) {
+        (b, a)
+    }
+
+    #[test]
+    fn mirror_is_fill() {
+        let pairs = [SUM, DIFF, EVEN, SAME, AT_10, FAR, LOW, TINY, TOO_BIG, INF, INVALID, SNAN, QNAN, (0, 0), (0x8000, 0x8000), (0, 0x8000), (0x3FC1, 0xBFC1), (0x7F80, 0x7F80), (0x0001, 0x8001), (0x0080, 0x8001), (0x7F7F, 0xFF7F), (0x3F80, 0xBF7F)];
+        for (a, b) in pairs.into_iter().flat_map(|p| [p, swapped(p)]) {
+            let honest = cells(|c: &mut Bf16AddCols<Val>| {
+                fill(c, a, b).unwrap();
+            });
+            let mirror = cells(|c: &mut Bf16AddCols<Val>| over(c, a, b, &Over::default()));
+            assert_eq!(honest, mirror, "{a:#06x} + {b:#06x}");
+            assert!(cheat((a, b), Over::default()).nothing(), "{a:#06x} + {b:#06x}");
+        }
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        use Only::*;
+        let d = Over::default();
+        let half = Val::TWO.inverse();
+        let found = vec![
+            // the special operands: inf as a NaN (the sum a NaN), two NaNs, inf + x as invalid
+            ("a is inf", Constraint, cheat(INF, Over { inf_a: Some(ZERO), ..d })),
+            ("b is inf", Constraint, cheat(swapped(INF), Over { inf_b: Some(ZERO), ..d })),
+            ("not two NaNs", Constraint, cheat((0x7FA1, 0x7FA1), d)),
+            ("invalid", Constraint, cheat(INF, Over { invalid: Some(ONE), ..d })),
+            ("quiet is a bit", Constraint, cheat(SNAN, Over { quiet: Some(half), ..d })),
+            ("a's quiet bit", Constraint, cheat(SNAN, Over { quiet: Some(ONE), payload: Some(f(0x21)), ..d })),
+            ("b's quiet bit", Constraint, cheat(swapped(SNAN), Over { quiet: Some(ONE), payload: Some(f(0x21)), ..d })),
+            ("the range of the payload", Range(1), cheat(QNAN, Over { quiet: Some(ZERO), ..d })),
+            // the big operand: the sum with the small one's sign, at twice the exponent
+            // difference, with one unit moved between the significands
+            ("swap is a bit", Constraint, cheat(SAME, Over { swap: Some(half), ..d })),
+            ("the big operand's sign", Constraint, cheat(DIFF, Over { big_sign: Some(ZERO), ..d })),
+            ("the big operand's exponent", Constraint, cheat(SUM, Over { big_biased: more(SUM, |c| c.big_biased), ..d })),
+            ("the big operand's significand", Constraint, cheat(SUM, Over { big_sig: more(SUM, |c| c.big_sig), ..d })),
+            // the shift
+            ("capped is a bit", Constraint, cheat(AT_10, Over { capped: Some(half), ..d })),
+            ("the shift", Constraint, cheat(SUM, Over { shift: Some(f(2)), ..d })),
+            ("the cap's shift", Constraint, cheat(FAR, Over { shift: Some(f(9)), ..d })),
+            // capped at d = 1: the small operand 2^9 times too small
+            ("capped only from 10", Range(1), cheat(SUM, Over { capped: Some(ONE), ..d })),
+            ("the cap's slack", Constraint, cheat(FAR, Over { cap_slack: more(FAR, |c| c.cap_slack[0]), ..d })),
+            // the small operand as the big one, d = -1 with 2^d "=" 1
+            ("2^shift", Lookup(Table::Pow2), cheat(SUM, Over { swap: Some(ZERO), pow: Some(ONE), ..d })),
+            // P: a sum as a difference
+            ("sub", Constraint, cheat(SUM, Over { sub: Some(ONE), ..d })),
+            ("P", Constraint, cheat(SUM, Over { p: more(SUM, |c| c.p), ..d })),
+            // the normalisation: a sum as a zero with a fraction (a subnormal number), a
+            // subnormal sum doubled, N one place below and above its leading bit
+            ("P is not 0", Constraint, cheat(SUM, Over { nz: Some(ZERO), z: Some(ZERO), ..d })),
+            // +0 + -0 and x - x as non-zero, subnormal with fraction 0: the big operand's sign,
+            // -0. Found by the uniqueness check (`research/constraint_uniqueness.py`); the
+            // constraint was missing.
+            ("P is 0", Constraint, cheat((0x0000, 0x8000), Over { swap: Some(ONE), nz: Some(ONE), low: Some(ONE), z: Some(f(11)), ..d })),
+            ("P is 0, x - x", Constraint, cheat((0x0001, 0x8001), Over { swap: Some(ONE), nz: Some(ONE), low: Some(ONE), z: Some(f(11)), ..d })),
+            ("2^z", Lookup(Table::Pow2), cheat(TINY, Over { pz: Some(f(1 << 12)), ..d })),
+            ("N >= 2^18", Range(1), cheat(SUM, Over { z: Some(f(8)), ..d })),
+            ("N < 2^19", Range(1), cheat(SUM, Over { z: Some(f(10)), ..d })),
+            ("N", Constraint, cheat(SUM, Over { frac: more(SUM, |c| c.frac[0]), ..d })),
+            // a normal sum as a subnormal one
+            ("low only at the lowest exponent", Constraint, cheat(SUM, Over { low: Some(ONE), z: Some(f(8)), ..d })),
+            // the exponent's bounds: of = 1/2 (the mean of the sum and inf), a finite sum as
+            // inf, a subnormal sum with the exponent 0 and a leading 1, an overflow as a NaN
+            ("of is a bit", Constraint, cheat(EVEN, Over { of: Some(half), ..d })),
+            ("the bound of an overflow", Range(1), cheat(SUM, Over { of: Some(ONE), ..d })),
+            ("the lowest exponent", Range(1), cheat(LOW, Over { low: Some(ZERO), z: Some(f(12)), ..d })),
+            ("the low bound's slack", Constraint, cheat(SUM, Over { biased_min: more(SUM, |c| c.biased_min[0]), ..d })),
+            ("the highest exponent", Range(1), cheat(TOO_BIG, Over { of: Some(ZERO), ..d })),
+            ("the high bound's slack", Constraint, cheat(SUM, Over { biased_max: more(SUM, |c| c.biased_max[0]), ..d })),
+            // the result of each case
+            ("the finite sum", Constraint, cheat(SUM, Over { out: more(SUM, |c| c.out), ..d })),
+            ("a NaN a", Constraint, cheat(SNAN, Over { out: more(SNAN, |c| c.out), ..d })),
+            ("a NaN b", Constraint, cheat(swapped(SNAN), Over { out: more(swapped(SNAN), |c| c.out), ..d })),
+            ("the invalid sum", Constraint, cheat(INVALID, Over { out: more(INVALID, |c| c.out), ..d })),
+            ("an infinite a", Constraint, cheat(INF, Over { out: more(INF, |c| c.out), ..d })),
+            ("an infinite b", Constraint, cheat(swapped(INF), Over { out: more(swapped(INF), |c| c.out), ..d })),
+        ];
+        // `eval`'s constraints by their place: 0..12 are the operands' classes (`decode.rs`)
+        // and 40..44 the conversion's (`epilogue.rs`). Of the others, these follow from the
+        // rest:
+        //   29 (nz is a bit): from the two others of `is_nonzero`.
+        //   32, 33 (low and lead = nz - low are bits): each gives the other but for one case,
+        //     where nz = 0 and so P = 0: lead = 1 needs N >= 2^18, and lead = -1 a fraction of
+        //     2^18.
+        //   37 (of only with a leading 1): otherwise the low bound's slack is -254.
+        let needed: Vec<usize> = (12..29).chain([30, 31, 34, 35, 36, 38, 39]).chain(44..50).collect();
+        assert_eq!(verdicts(&found, 0), BTreeSet::from_iter(needed));
+    }
+
+    /// The honest rows of the uniqueness check (`export.rs`).
+    #[test]
+    fn export() {
+        use crate::export::{columns, export, fp32_patterns};
+
+        let idx = columns::<Bf16AddCols<usize>>();
+        let c: &Bf16AddCols<usize> = view(&idx);
+        let patterns: Vec<u16> = fp32_patterns(1200, 5).into_iter().map(|p| (p >> 16) as u16).collect();
+        let named = [SUM, DIFF, EVEN, SAME, AT_10, FAR, LOW, TINY, TOO_BIG, INF, INVALID, SNAN, QNAN, (0, 0), (0x8000, 0x8000), (0, 0x8000), (0x3FC1, 0xBFC1), (0x7F80, 0x7F80), (0x0001, 0x8001), (0x0080, 0x8001), (0x7F7F, 0xFF7F), (0x3F80, 0xBF7F)];
+        let mut rows = vec![];
+        for (a, b) in named.into_iter().flat_map(|p| [p, swapped(p)]).chain(patterns.chunks(2).map(|p| (p[0], p[1]))) {
+            let mut ok = false;
+            let row = cells(|c: &mut Bf16AddCols<Val>| ok = fill(c, a, b).is_ok());
+            rows.extend(ok.then_some(row));
+        }
+        export("bf16_add", &Probe, &[], &[c.a.pattern, c.b.pattern], &[c.out], &rows);
+    }
 }

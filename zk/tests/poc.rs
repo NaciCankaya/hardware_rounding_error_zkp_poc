@@ -364,6 +364,33 @@ fn rope_cheats_rejected() {
 }
 
 /// Small statements of the attention block's operations, for `column_splices`.
+/// The operations' honest traces for the uniqueness check (`export.rs`): on the bus of
+/// committed values, which streams (and which of their values) an operation writes.
+#[test]
+fn export() {
+    if std::env::var("POC_ZK_EXPORT").is_err() {
+        return;
+    }
+    for (i, op) in ops().into_iter().enumerate() {
+        let (st, _, o) = setup(20, op.clone());
+        let ([air, _], _) = st.airs().unwrap();
+        let [trace, _] = poc::traces(&st, &o).unwrap();
+        let n = st.dims.head_dim;
+        let all = |stream: usize| (vec![stream], None);
+        let (streams, ranges): (Vec<usize>, Option<Vec<(usize, usize)>>) = match &op {
+            Op::Rms | Op::Rms1 | Op::QkNorm(..) => all(poc_zk::rmsnorm::STREAM_Y),
+            Op::Gemm(_, e) | Op::GemmV(e) | Op::Score(_, e) => all(1 + e.len()),
+            Op::Rope(..) | Op::Silu(_) => all(1),
+            Op::Mul(_) | Op::Res(_) | Op::Res1(_) => all(2),
+            Op::Norm(_) => all(0),
+            Op::State(_, e) => (vec![1], Some(e.iter().map(|&t| (4 * t, 4 * t + 4)).collect())),
+            Op::Soft(_, e) => (vec![2], Some(e.iter().map(|&k| (3 * k, 3 * k + 3)).collect())),
+            Op::Value(_, e) => (vec![0], Some(e.iter().map(|&b| (2 * n * b, 2 * n * (b + 1))).collect())),
+        };
+        poc_zk::export::export_trace(&format!("op_{i:02}_{}", op.name()), &air, &trace, "commitment data words", &streams, ranges.as_deref());
+    }
+}
+
 fn small_ops() -> Vec<Op> {
     only(vec![
         Op::Rope(Qk::Q, vec![3, 200]),

@@ -152,6 +152,24 @@ where
     }
 }
 
+/// The honest rows of the uniqueness check (`export.rs`): the pattern x given, y sought.
+#[test]
+fn export() {
+    use poc_zk::export::{columns, export, fp32_patterns};
+
+    let patterns = fp32_patterns(4000, 7);
+    for (name, air, named) in [("ex2", FnAir::Ex2, &EX2_XS[..]), ("rcp", FnAir::Rcp, &RCP_XS[..])] {
+        let in_scope = |&x: &u32| if air == FnAir::Ex2 { ex2::ex2(x).is_ok() } else { rcp::rcp(x).is_ok() };
+        let xs: Vec<u32> = named.iter().copied().chain(patterns.iter().copied().filter(in_scope).take(400)).collect();
+        let (trace, w) = (air.trace(&xs), air.width());
+        let rows: Vec<Vec<Val>> = trace.values.chunks(w).take(xs.len()).map(|r| r.to_vec()).collect();
+        // x and y are the first two columns of both rows
+        let idx = columns::<Ex2Row<usize>>();
+        let r: &Ex2Row<usize> = view(&idx);
+        export(name, &air, &[], &[r.x], &[r.y], &rows);
+    }
+}
+
 /// Whether the AIR rejects the trace: a row breaks a constraint, or a lookup is no table entry.
 fn rejected(air: FnAir, trace: RowMajorMatrix<Val>) -> bool {
     let (rows, balanced) = stark::check_batch(&[air], vec![trace], &[vec![]]);
