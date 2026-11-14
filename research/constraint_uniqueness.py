@@ -9,32 +9,42 @@ and differs from it in an output.  "unique" means there is none: for these input
 
 Inputs and outputs of a row:
   * a gadget on its own (the `export` tests of `fp32.rs`, `bf16_add.rs`, ...): the columns the test names;
-  * an operation's AIR (`zk/tests/poc.rs`): the inputs are the values it reads from the commitments (its messages on
-    the bus of committed values under the names of its input tensors), what it receives on other buses, and what the
-    row before hands it (the constraints between rows, with the row before as in the honest trace); the outputs are
-    the values it writes to the commitments, what it sends on other buses, and what it hands to the next row.  The
-    schedule of an operation's rows is preprocessed, so a prover cannot move a message to another row; with every row's
-    outputs fixed by its inputs, the trace's are, row after row.
+  * an operation's AIR (`zk/tests/poc.rs`): the inputs are the values it reads from the commitments, what it receives
+    on other buses, and what the row before hands it (the constraints between rows, with the row before as in the
+    honest trace); the outputs are the values it writes to the commitments, what it sends on other buses, and what
+    it hands to the next row.  On the bus of committed values an AIR sends what it reads and what it writes alike;
+    the export names the streams (and indices) of the operation's outputs, and a message of the AIR writes if every
+    value it sends over the trace is one of them.  The schedule of an operation's rows is preprocessed, so a prover
+    cannot move a message to another row; with every row's outputs fixed by its inputs, the trace's are, row after
+    row.  The first row has no row before it: a column that every row hands on unchanged (RMSNorm's r, fixed on
+    its tail row) is given to it by the row after.
 
 What it shows and what not.  Per row the answer is exact over the field (every equation is modulo the Goldilocks
 prime, every column a field element, a lookup is membership in its table).  It is a statement about the rows checked,
 not about all inputs: the gadgets' rows are chosen to cover their cases, the operations' rows are those of the test
-statements.  It says nothing about the honest value being the right one; that is what the comparisons with the
-reference are for.  Not covered: the openings (BLAKE3), whose soundness is the hash's.
+statements (`--kinds 1`: one row of every kind, by the selectors of the schedule).  It says nothing about the honest
+value being the right one; that is what the comparisons with the reference are for.  Not covered: the openings
+(BLAKE3), whose soundness is the hash's.
 
 How.  All arithmetic is over integers, with a multiple of the prime per equation that the columns' ranges bound.
 Before the solver runs, values that a single constraint, a table lookup with a known key or a decomposition into
 digits fixes are propagated.  Products of unknowns are written as case distinctions over a factor with few values (a
 bit, or a column that a small table fixes, such as 2^shift); a column that only one constraint mentions, linearly, is
-a hint (an inverse) and is eliminated exactly.  An intermediate value that a large table decodes (the result of one
-gadget as the operand of the next) is pinned first: the solver shows that the system without that lookup fixes it,
-then the lookup has a known key.  Every step only uses consequences of the constraints, so "unique" is a proof for
-the row; "unknown" and "UNSUPPORTED" mean the solver or this encoding did not get through (rows of several hundred
-unknown columns: the GEMM's block FMA with its 17 aligned terms, RMSNorm's rows), not that another output exists.
-`--without` leaves constraints out: the check must then find another output wherever the constraint is needed.
+a hint (an inverse) and is eliminated exactly.  Intermediate values are pinned one by one, each by a proof of its
+own, and the propagation goes on from there:
+  * the result of one gadget that a large table decodes as the operand of the next: the system without that lookup
+    (but with its columns' ranges) fixes it;
+  * in a large row, a column that a part of the system fixes: the part starts with the constraints that mention the
+    column and grows by the constraints that the solver's other witness breaks;
+  * a column that links many lookups (the block FMA's maximum exponent): every other value the lookups allow it is
+    refuted by propagation.
+Every step only uses consequences of the constraints, so "unique" and "fixed" are proofs for the row.  "unknown" and
+"UNSUPPORTED" mean that the solver or this encoding did not get through, not that another output exists; "OTHER" is
+another output, with the witness.  `--without` leaves constraints out: the check must then find another output
+wherever the constraint is needed.
 
     POC_ZK_EXPORT=/tmp/x cargo test --release export      (in zk/; writes /tmp/x/*.json)
-    python research/constraint_uniqueness.py /tmp/x [--jobs N] [--only NAME] [--limit ROWS] [--timeout S]
+    python research/constraint_uniqueness.py /tmp/x [--jobs N] [--only NAME] [--limit ROWS | --kinds N | --rows R,..]
 
 needs z3-solver.
 """
@@ -122,7 +132,7 @@ class Air:
         self.height = len(self.rows)
         self.constraints = [c for k, c in enumerate(d["constraints"]) if k not in DROP["constraints"]]
         self.messages = [m for k, m in enumerate(self.messages) if k not in DROP["lookups"]]
-        self.tables, self.by_key, self.tops = {}, {}, {}
+        self.tables, self.by_key, self.tops, self.writes = {}, {}, {}, {}
         for bus, t in d["tables"].items():
             w, e = t["width"], t["entries"]
             self.tables[bus] = [tuple(e[i:i + w]) for i in range(0, len(e), w)] if e else None      # None: 0..2^16
@@ -150,6 +160,11 @@ class Air:
                 for entry in entries:
                     index.setdefault(entry[0], []).append(entry)
                 self.by_key[bus] = index
+
+    def repeats(self, c):
+        """Whether a constraint reads next.x - x for one column x (times selectors)."""
+        cols = {(self.nodes[i][0], self.nodes[i][1]) for i in self.reach([c]) if self.nodes[i][0] in ("v", "n")}
+        return len(cols) == 2 and len({i for _, i in cols}) == 1
 
     def reach(self, roots):
         seen, stack = set(), list(roots)
@@ -216,13 +231,22 @@ class Air:
                 entries = [e for e in entries if e[j] == c]
         return entries
 
-    def committed_output(self, bus, fields, honest):
-        """Whether a message on the commitments' bus names an output of the operation."""
+    def committed_output(self, k):
+        """Whether message k of the AIR, on the commitments' bus, writes an output of the operation: it does if
+        every value it sends over the trace is one of the outputs (a message that reads what another element of
+        the statement wrote also reads values that are no outputs here)."""
         s = self.spec
-        if not s or bus != s["bus"]:
+        if not s or self.messages[k]["bus"] != s["bus"]:
             return None
-        stream, index = value(fields[0], honest), value(fields[1], honest)
-        return stream in s["streams"] and (s["ranges"] is None or any(lo <= index < hi for lo, hi in s["ranges"]))
+        if k not in self.writes:
+            m = self.messages[k]
+            order, names = self.reach(m["fields"][:2] + [m["count"]]), []
+            for r in range(self.height):
+                p = self.polys(order, r, "own", {})
+                if value(p[m["count"]], self.rows[r]):
+                    names.append((value(p[m["fields"][0]], self.rows[r]), value(p[m["fields"][1]], self.rows[r])))
+            self.writes[k] = bool(names) and all(stream in s["streams"] and (s["ranges"] is None or any(lo <= index < hi for lo, hi in s["ranges"])) for stream, index in names)
+        return self.writes[k]
 
 
 class Unsupported(Exception):
@@ -236,8 +260,15 @@ def system(air, r, known):
     prev = air.polys(air.prev_order, r, "prev", known) if air.linked else {}
     cons = [own[c] for c in air.constraints if not air.next[c]] + [prev[c] for c in air.linked]
     outs = [(own[c], 0) for c in air.linked]                   # what the row hands to the next one
+    if r == 0:
+        # the first row has no row before it: a column that every row hands on unchanged (next.c = c, a value
+        # fixed on another row, like RMSNorm's r) is given to it by the next row
+        for c in air.linked:
+            s = single(own[c])
+            if s and air.repeats(c):
+                cons.append(own[c])
     lookups = []
-    for m in air.messages:
+    for k, m in enumerate(air.messages):
         bus, fields, count = m["bus"], [own[f] for f in m["fields"]], own[m["count"]]
         if const(count) == 0:
             continue
@@ -249,7 +280,7 @@ def system(air, r, known):
             raise Unsupported(f"the count of a message on {bus!r} depends on the witness")
         if all(const(p) is not None for p in fields):
             continue
-        is_out = air.committed_output(bus, fields, honest)
+        is_out = air.committed_output(k)
         if is_out is None:
             is_out = const(count) <= Q // 2                    # a send; a receive is an input
         pairs = [(p, value(p, honest)) for p in fields if const(p) is None]
@@ -352,12 +383,12 @@ def check_row(air, r, timeout):
         if not outs and not open_outputs:
             return "fixed", f"pinned {pinned}" if pinned else ""
         problem = Problem(air, cons, lookups, outs, timeout)
-        if rounds < 4 and len(problem.unknowns()) > 100:
-            # a large system: columns that a small part of it fixes are pinned (what follows from a part
-            # follows from all), then a column that links many table lookups (a maximum of exponents), if
-            # the propagation refutes every other value the lookups allow it
+        if rounds < 8 and len(problem.unknowns()) > 100:
+            # a large system: a column that links many table lookups (a maximum of exponents) is pinned if
+            # the propagation refutes every other value the lookups allow it; else the columns that a small
+            # part of the system fixes are (what follows from a part follows from all)
             rounds += 1
-            new = problem.local(honest) or problem.probe(r, known, honest)
+            new = problem.probe(r, known, honest) or problem.local(honest)
             if new:
                 known.update(new)
                 pinned += len(new)
@@ -665,6 +696,23 @@ AIRS = {}
 DROP = {"constraints": set(), "lookups": set()}                # --without: the self-test of this check
 
 
+def kinds(air, per_kind):
+    """`per_kind` rows of every kind of row: rows that differ in a selector (a preprocessed column of bits) of
+    theirs or of the row before, the first and the last of each kind."""
+    selectors = [c for c in range(len(air.pre[0])) if all(row[c] in (0, 1) for row in air.pre)] if air.pre else []
+    groups = {}
+    for r in range(air.height):
+        key = tuple(air.pre[r][c] for c in selectors) + tuple(air.pre[r - 1][c] for c in selectors)
+        groups.setdefault(key, []).append(r)
+    rows = set()
+    for members in groups.values():
+        step = max(1, (len(members) - 1) // max(1, per_kind - 1))
+        rows.update(members[::step][:per_kind] if per_kind > 1 else members[:1])
+        if per_kind > 1:
+            rows.add(members[-1])
+    return sorted(rows)
+
+
 def sample(air, limit):
     """The rows to check: all, or `limit` of those that send or receive a value, spread over the trace."""
     if not limit or air.height <= limit:
@@ -686,6 +734,8 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--kinds", type=int, default=0, help="rows of every kind of row (by the selectors) instead of --limit")
+    ap.add_argument("--rows", default="", help="these rows instead of a sample, e.g. 0,128,255")
     ap.add_argument("--without", default="", help="constraints (by place in eval) and lookups (L and place) to leave out, "
                     "e.g. 30,L7: the check must then find another output where the constraint is needed")
     a = ap.parse_args()
@@ -696,15 +746,14 @@ def main():
     for path in paths:
         t = time.time()
         AIRS[path] = air = Air(path)
-        rows = sample(air, a.limit)
-        with multiprocessing.Pool(a.jobs) as pool:
-            results = pool.map(check, [(path, r, a.timeout) for r in rows], chunksize=1)
+        rows = [int(r) for r in a.rows.split(",")] if a.rows else kinds(air, a.kinds) if a.kinds else sample(air, a.limit)
         tally, slowest = {}, 0
-        for r, verdict, note, seconds in results:
-            tally[verdict] = tally.get(verdict, 0) + 1
-            slowest = max(slowest, seconds)
-            if verdict not in ("unique", "fixed") or note:
-                print(f"  {air.name} row {r}: {verdict} {note[:600]}", flush=True)
+        with multiprocessing.Pool(a.jobs) as pool:
+            for r, verdict, note, seconds in pool.imap_unordered(check, [(path, r, a.timeout) for r in rows], chunksize=1):
+                tally[verdict] = tally.get(verdict, 0) + 1
+                slowest = max(slowest, seconds)
+                if verdict not in ("unique", "fixed") or note or a.kinds or a.rows:
+                    print(f"  {air.name} row {r}: {verdict} {note[:600]}  ({seconds:.0f} s)", flush=True)
         bad += sum(n for v, n in tally.items() if v not in ("unique", "fixed"))
         print(f"{air.name}: {len(rows)} of {air.height} rows, {len(air.constraints)} constraints, {len(air.messages)} messages: "
               + ", ".join(f"{n} {v}" for v, n in sorted(tally.items())) + f"  ({time.time() - t:.0f} s, a row at most {slowest:.0f} s)", flush=True)
