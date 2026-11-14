@@ -504,12 +504,12 @@ test of the forged witness.
 | GEMM: gate, up, down, q, k, o, v, and the scores (`hidden.rs`, `air.rs`) | 4 to 10 per operation: a chain's first, second, inner and last row, padding | all |
 | RMSNorm: rms, and q's and k's norm (`rmsnorm.rs` with MUFU.RSQ) | one row of each kind: 15, 5, 5 | all |
 | state per tile (`state.rs`, with the multiply-add and MUFU.EX2) | 8 of its 9 kinds of rows | all |
-| value per block (`value.rs`) | 3 of its 7 kinds | all |
+| value per block (`value.rs`) | 6 of its 7 kinds | all |
 | norm per head (`norm.rs`, with MUFU.RCP) | 2 of its 7 kinds | all |
 | soft per key (`soft.rs`, with two multiply-adds and MUFU.EX2) | none finished | |
 
 Every row that got a verdict has its outputs fixed. The rows missing in the last four lines are
-rows the solver had not finished when the node's time ran out (10 to 20 minutes per row there, on
+rows the solver had not finished when the node's time ran out (10 to 25 minutes per row there, on
 a shared node); none of them returned another output.
 
 A *kind* of row is a setting of the selectors of an operation's preprocessed schedule, its own
