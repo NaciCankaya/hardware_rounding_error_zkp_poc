@@ -6,7 +6,7 @@ use p3_field::Field;
 use crate::air::*;
 use crate::align::{self, SHIFT_ACC, SHIFT_PROD};
 use crate::cols::view_mut;
-use crate::decode::{self, OutOfScope};
+use crate::decode;
 use crate::max_exponent;
 use crate::normalise;
 use crate::product;
@@ -20,11 +20,10 @@ pub struct BlockFmaInput {
 }
 
 /// Fills `row` for one block FMA, following `hw_block_fma_pre` step by step, and returns
-/// the result. Fails only for an accumulator that is subnormal or NaN, which no block FMA
-/// produces.
-pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> Result<u32, OutOfScope> {
+/// the result.
+pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> u32 {
     // acc = fp32_parts(acc_bits)
-    let (acc_sign, acc_exp, acc_sig) = decode::fill_acc(&mut row.acc_in, input.acc)?;
+    let (acc_sign, acc_exp, acc_sig) = decode::fill_acc(&mut row.acc_in, input.acc);
 
     // prods = [product(a, b) for a, b in zip(a_bits, b_bits)]
     let mut prods = Vec::with_capacity(NFMA);
@@ -50,15 +49,15 @@ pub fn fill_row<F: Field>(row: &mut BlockFmaCols<F>, input: &BlockFmaInput) -> R
     let total = aligned_acc + aligned.iter().sum::<i64>();
 
     // acc_out = fixed_to_fp32_trunc(total, m)
-    Ok(normalise::fill(&mut row.normalise, total, m))
+    normalise::fill(&mut row.normalise, total, m)
 }
 
 /// One row as a vector of field elements, and the result.
-pub fn row<F: Field>(input: &BlockFmaInput) -> Result<(Vec<F>, u32), OutOfScope> {
+pub fn row<F: Field>(input: &BlockFmaInput) -> (Vec<F>, u32) {
     let mut v = F::zero_vec(NUM_COLS);
     let r: &mut BlockFmaCols<F> = view_mut(&mut v);
-    let acc_out = fill_row(r, input)?;
-    Ok((v, acc_out))
+    let acc_out = fill_row(r, input);
+    (v, acc_out)
 }
 
 /// The padding row: a block FMA of zeros (+0 accumulator, +0 operands, result +0).

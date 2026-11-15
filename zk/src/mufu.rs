@@ -28,8 +28,11 @@
 //!     inf = 1 forces kk = 128, odd = 0 and a zero mantissa. That is every positive normal
 //!     pattern (inf = 0) and +inf (inf = 1, the pattern 255·2^23), each in one way: the two
 //!     sets are disjoint, so the prover cannot choose inf.
-//!   * (64·odd + hi, C0, |C1|, C2) is looked up on the bus `ROM_BUS`. Its table is the
-//!     ROM, which the RMSNorm AIR holds in preprocessed columns (`eval_rom`).
+//!   * (64·odd + hi, C0, |C1|, C2) is looked up `count` times on the bus `ROM_BUS`. Its table
+//!     is the ROM, which the RMSNorm AIR holds in preprocessed columns (`eval_rom`). With
+//!     `count` = 0 the lookup is off and C0, |C1|, C2, and so Y and the result, are
+//!     unconstrained: a caller may read the result only where `count` = 1 (RMSNorm: its
+//!     tail row).
 //!   * Y and the remainder: C0·2^14 − |C1|·xl + C2·q − 1 = Y·2^16 + rem, with
 //!     q = (sq >> 17) a degree-2 sum of bit products, Y − 2^23 < 2^24 (two limbs) and
 //!     rem < 2^16 (a limb). This is the floor.
@@ -39,6 +42,10 @@
 //!
 //! No wrap-around: the sum lies in (−2^34, 2^41), Y·2^16 + rem in [0, 2^41); v and the
 //! result are below 2^31.
+//!
+//! MUFU.RCP (`mufu_rcp.rs`) and MUFU.EX2 (`mufu_ex2.rs`) use the same squarer (`square`,
+//! `eval_square`, with their own shift), the same floor (`eval_floor`) and a ROM of the same
+//! shape (`eval_rom_of`).
 
 use p3_air::AirBuilder;
 use p3_field::{Field, PrimeCharacteristicRing};
@@ -96,8 +103,12 @@ pub const ROM: [(u64, u64, u64); SEGMENTS] = [
     (34091340, 17183, 103), (33954699, 16977, 101), (33819689, 16775, 99), (33686281, 16578, 97),
 ];
 
-/// sq >> 17: the kept partial products of xl^2, all of weight ≥ 2^19.
-pub fn square(xl: u64) -> u64 {
+/// MUFU.RSQ's sq >> 17.
+pub const SQUARER_SHIFT: usize = 17;
+
+/// sq >> shift (shift <= 19): the kept partial products of xl^2 (xl < 2^17), all of weight
+/// ≥ 2^19.
+pub fn square(xl: u64, shift: usize) -> u64 {
     let mut sq = 0;
     for i in 0..XL_BITS {
         if (xl >> i) & 1 == 0 {
@@ -112,7 +123,31 @@ pub fn square(xl: u64) -> u64 {
             }
         }
     }
-    sq >> 17
+    sq >> shift
+}
+
+/// `square(xl, shift)` of xl's bits (least significant first): a degree-2 sum of bit products,
+/// each of weight 2^(w − shift) >= 1, so no floor is lost.
+pub fn eval_square<AB: AirBuilder>(xl: &[AB::Expr; XL_BITS], shift: usize) -> AB::Expr {
+    let mut q = AB::Expr::ZERO;
+    for i in 0..XL_BITS {
+        if 2 * i >= SQUARER_CUT {
+            q += xl[i].clone() * AB::Expr::from_u64(1 << (2 * i - shift));
+        }
+        for j in (i + 1).max(SQUARER_CUT.saturating_sub(i + 1))..XL_BITS {
+            q += xl[i].clone() * xl[j].clone() * AB::Expr::from_u64(1 << (i + j + 1 - shift));
+        }
+    }
+    q
+}
+
+/// The interpolator's floor: sum = Y·2^16 + rem with Y − 2^23 < 2^24 (two limbs) and
+/// rem < 2^16 (a limb). Returns Y.
+pub fn eval_floor<AB: InteractionBuilder>(builder: &mut AB, sum: AB::Expr, y: &[AB::Var; num_limbs(Y_BITS)], rem: &[AB::Var; 1]) -> AB::Expr {
+    let y = checked_value::<AB>(builder, y, Y_BITS) + AB::Expr::from_u64(1 << 23);
+    let rem = checked_value::<AB>(builder, rem, 16);
+    builder.assert_eq(sum, y.clone() * AB::Expr::from_u64(1 << 16) + rem);
+    y
 }
 
 /// The pattern of +inf.
@@ -134,7 +169,7 @@ fn split(v: u32) -> Result<(i64, u64, u64, u64), OutOfScope> {
 /// Y for (odd, hi, xl), before the special case of x0 = 1.
 fn significand(odd: u64, hi: u64, xl: u64) -> u64 {
     let (c0, c1, c2) = ROM[((odd << SEGMENT_BITS) | hi) as usize];
-    ((c0 << 14) + c2 * square(xl) - c1 * xl - 1) >> 16
+    ((c0 << 14) + c2 * square(xl, SQUARER_SHIFT) - c1 * xl - 1) >> 16
 }
 
 /// MUFU.RSQ(v) for a positive normal v; +0 for v = +inf.
@@ -181,7 +216,8 @@ pub struct RsqCols<T> {
 }
 
 /// `rsq(v)`, v a positive normal number or +inf. Returns the patterns of v
-/// and of the result; the ROM lookup counts `count` (0 or 1).
+/// and of the result; the ROM lookup counts `count` (0 or 1), and the result is unconstrained
+/// where it is 0.
 pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &RsqCols<AB::Var>, count: AB::Expr) -> (AB::Expr, AB::Expr) {
     // v = x0 · 4^k: biased exponent 2·kk − 1 + odd, mantissa hi·2^17 + xl; +inf: kk = 128
     builder.assert_bool(c.odd);
@@ -207,20 +243,10 @@ pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &RsqCols<AB::Var>, coun
     ROM_BUS.lookup_key(builder, [segment, c.c0.into(), c.c1.into(), c.c2.into()], Count::bounded(count, 1));
 
     // y = (C0·2^14 − |C1|·xl + C2·(sq >> 17) − 1) >> 16
-    let mut q = AB::Expr::ZERO;
-    for i in 0..XL_BITS {
-        if 2 * i >= SQUARER_CUT {
-            q += AB::Expr::from(c.xl[i]) * AB::Expr::from_u64(1 << (2 * i - 17));
-        }
-        for j in (i + 1).max(SQUARER_CUT.saturating_sub(i + 1))..XL_BITS {
-            q += AB::Expr::from(c.xl[i]) * c.xl[j] * AB::Expr::from_u64(1 << (i + j + 1 - 17));
-        }
-    }
+    let q = eval_square::<AB>(&c.xl.map(Into::into), SQUARER_SHIFT);
     let sum = AB::Expr::from(c.c0) * AB::Expr::from_u64(1 << 14) - AB::Expr::from(c.c1) * xl + AB::Expr::from(c.c2) * q
         - AB::Expr::ONE;
-    let y = checked_value::<AB>(builder, &c.y, Y_BITS) + AB::Expr::from_u64(1 << 23);
-    let rem = checked_value::<AB>(builder, &c.rem, 16);
-    builder.assert_eq(sum, y.clone() * AB::Expr::from_u64(1 << 16) + rem);
+    let y = eval_floor::<AB>(builder, sum, &c.y, &c.rem);
 
     // x0 = 1: exactly 1
     is_nonzero::<AB>(builder, low, c.nz, c.nz_inv);
@@ -230,11 +256,33 @@ pub fn eval<AB: InteractionBuilder>(builder: &mut AB, c: &RsqCols<AB::Var>, coun
     (v, not::<AB>(c.inf) * out)
 }
 
+/// Preprocessed columns that hold a MUFU ROM in the first rows of a trace, one entry each.
+#[repr(C)]
+pub struct RomCols<T> {
+    /// 1 on the ROM's rows.
+    pub rom: T,
+    /// Row s's entry (s, C0, C1, C2) of the ROM (`rom_entry`), 0 after the ROM.
+    pub entry: [T; 4],
+}
+
+impl<F: PrimeCharacteristicRing> RomCols<F> {
+    /// Row t's columns of the ROM of `segments` entries `entry(s)`.
+    pub fn of(t: usize, segments: usize, entry: fn(usize) -> [u64; 4]) -> Self {
+        let rom = t < segments;
+        Self { rom: F::from_bool(rom), entry: if rom { entry(t).map(F::from_u64) } else { [F::ZERO; 4] } }
+    }
+}
+
 /// The ROM as a table: on a row with `rom` = 1, the entry (s, C0, |C1|, C2) of preprocessed
 /// columns, looked up `count` times; `count` is 0 elsewhere.
-pub fn eval_rom<AB: InteractionBuilder>(builder: &mut AB, rom: AB::Var, entry: [AB::Var; 4], count: AB::Var) {
-    builder.assert_zero((AB::Expr::ONE - rom) * count);
-    ROM_BUS.table_entry(builder, entry, count);
+pub fn eval_rom<AB: InteractionBuilder>(builder: &mut AB, rom: &RomCols<AB::Var>, count: AB::Var) {
+    eval_rom_of::<AB>(builder, ROM_BUS, rom, count);
+}
+
+/// A MUFU ROM on `bus` as a table, as `eval_rom`.
+pub fn eval_rom_of<AB: InteractionBuilder>(builder: &mut AB, bus: LookupBus<'static>, rom: &RomCols<AB::Var>, count: AB::Var) {
+    builder.assert_zero((AB::Expr::ONE - rom.rom) * count);
+    bus.table_entry(builder, rom.entry, count);
 }
 
 /// The ROM's entry s: (s, C0, |C1|, C2).
@@ -245,12 +293,18 @@ pub fn rom_entry(s: usize) -> [u64; 4] {
 
 // ---------------------------------------------------------------- witness
 
+/// Fills the columns of `eval_floor` for the interpolator's sum.
+pub fn fill_floor<F: Field>(y: &mut [F; num_limbs(Y_BITS)], rem: &mut [F; 1], sum: u64) {
+    range::fill(y, ((sum >> 16) - (1 << 23)) as i64);
+    range::fill(rem, (sum & 0xFFFF) as i64);
+}
+
 /// Fills the columns for v and returns (`rsq(v)`, its segment).
 pub fn fill<F: Field>(c: &mut RsqCols<F>, v: u32) -> Result<(u32, usize), OutOfScope> {
     let (kk, odd, hi, xl) = split(v)?;
     let s = ((odd << SEGMENT_BITS) | hi) as usize;
     let (c0, c1, c2) = ROM[s];
-    let sum = (c0 << 14) + c2 * square(xl) - c1 * xl - 1;
+    let sum = (c0 << 14) + c2 * square(xl, SQUARER_SHIFT) - c1 * xl - 1;
     c.kk = F::from_i64(kk);
     let inf = i64::from(v == INF);
     range::fill(&mut c.kk_min, kk - 1);
@@ -262,8 +316,7 @@ pub fn fill<F: Field>(c: &mut RsqCols<F>, v: u32) -> Result<(u32, usize), OutOfS
         *b = F::from_u64((xl >> i) & 1);
     }
     (c.c0, c.c1, c.c2) = (F::from_u64(c0), F::from_u64(c1), F::from_u64(c2));
-    range::fill(&mut c.y, ((sum >> 16) - (1 << 23)) as i64);
-    range::fill(&mut c.rem, (sum & 0xFFFF) as i64);
+    fill_floor(&mut c.y, &mut c.rem, sum);
     (c.nz, c.nz_inv) = nonzero(((odd << 23) | (hi << XL_BITS) | xl) as i64);
     Ok((rsq(v)?, s))
 }

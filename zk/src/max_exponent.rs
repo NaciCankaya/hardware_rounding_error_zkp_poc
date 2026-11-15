@@ -16,7 +16,7 @@
 //! If every term is zero, the floor is selected and the sum is 0 (result +0).
 //!
 //! Ranges: a product's exponent lies in [-252, 256] (`product.rs`), a non-zero
-//! accumulator's in [-126, 127], so `max_exp` in [-200, 256], an integer, and every
+//! accumulator's in [-126, 128], so `max_exp` in [-200, 256], an integer, and every
 //! distance is at most 256 + 252 = 508 < 2^9. The equation of d holds over the integers:
 //! both sides lie far below p in absolute value.
 //!

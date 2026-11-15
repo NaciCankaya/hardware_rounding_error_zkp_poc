@@ -1,9 +1,10 @@
 //! One H100 BF16 block FMA as AIR constraints: one trace row = one call of the emulator's
 //! `hw_block_fma_pre` (`emulator/tc_emulator.py`), on every input: every BF16 pattern
-//! (`extract_parts`), a floor of -200 for the maximum exponent, and results that
-//! underflow to +0 or overflow to ±inf (`fixed_to_fp32_trunc`). `eval_block_fma`
-//! constrains one row and returns its input and output bit patterns; the K-walk AIR
-//! (`hidden.rs`) chains the rows of a K-walk and sends the operands on the bus.
+//! (`extract_parts`) and every accumulator pattern (`fp32_parts`), a floor of -200 for the
+//! maximum exponent, and results that underflow to +0 or overflow to ±inf
+//! (`fixed_to_fp32_trunc`). `eval_block_fma` constrains one row and returns its input and
+//! output bit patterns; the K-walk AIR (`hidden.rs`) chains the rows of a K-walk and sends
+//! the operands on the bus, and so do FlashAttention's (`fa2.rs`).
 //!
 //! `eval_block_fma` follows `hw_block_fma_pre` step by step; each step is one module:
 //!
@@ -41,7 +42,7 @@ pub const NFMA: usize = 16; // products per block FMA (H100)
 /// One trace row: the columns of each step, in the order of `hw_block_fma_pre`.
 #[repr(C)]
 pub struct BlockFmaCols<T> {
-    /// `acc = fp32_parts(acc_bits)`: ±0, normal or ±inf.
+    /// `acc = fp32_parts(acc_bits)`, every pattern.
     pub acc_in: AccCols<T>,
     /// Step 1: `prods[i] = product(a_bits[i], b_bits[i])`, including the operands.
     pub prods: [ProductCols<T>; NFMA],

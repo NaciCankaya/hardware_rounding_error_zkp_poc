@@ -286,33 +286,82 @@ where
         + Clone
         + Sync,
 {
-    use p3_lookup::debug_util::{LookupDebugInstance, check_lookups};
-
-    let tables = tables_of(airs);
-    let publics = with_table_publics(publics.to_vec(), &tables);
-    let traces = with_tables(airs, traces, &publics, &tables);
-    let rows = airs
-        .iter()
-        .zip(&traces)
-        .zip(&publics)
-        .map(|((air, trace), pv)| {
-            let mut r: Vec<usize> = p3_air::check_all_constraints(air, trace, pv, None).failures.iter().map(|f| f.row).collect();
+    let (failures, buses) = check(airs, traces, publics, false);
+    let rows = failures
+        .into_iter()
+        .map(|f| {
+            let mut r: Vec<usize> = f.into_iter().map(|(row, _)| row).collect();
             r.dedup();
             r
         })
         .collect();
+    (rows, buses.is_ok())
+}
+
+/// Per AIR, the constraints that fail: (row, index).
+pub type Failures = Vec<Vec<(usize, usize)>>;
+
+/// `check_batch` in detail: per AIR, the constraints that fail, and the first bus that does
+/// not balance, by name (`local` for the lookups within an AIR).
+pub fn check_batch_failures<A>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>]) -> (Failures, Result<(), String>)
+where
+    A: BaseAir<Val>
+        + Air<InteractionSymbolicBuilder<Val, Challenge>>
+        + for<'a> Air<DebugConstraintBuilder<'a, Val>>
+        + Clone
+        + Sync,
+{
+    check(airs, traces, publics, true)
+}
+
+fn check<A>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>], name_bus: bool) -> (Failures, Result<(), String>)
+where
+    A: BaseAir<Val>
+        + Air<InteractionSymbolicBuilder<Val, Challenge>>
+        + for<'a> Air<DebugConstraintBuilder<'a, Val>>
+        + Clone
+        + Sync,
+{
+    use p3_lookup::debug_util::{LookupDebugInstance, check_lookups};
+    use p3_lookup::{Kind, Lookup};
+
+    let tables = tables_of(airs);
+    let publics = with_table_publics(publics.to_vec(), &tables);
+    let traces = with_tables(airs, traces, &publics, &tables);
+    let failures = airs
+        .iter()
+        .zip(&traces)
+        .zip(&publics)
+        .map(|((air, trace), pv)| p3_air::check_all_constraints(air, trace, pv, None).failures.iter().map(|f| (f.row, f.constraint)).collect())
+        .collect();
     let all = WithTables::new(airs.iter().cloned(), &tables);
     let lookups: Vec<Lookups<Val>> = all.iter().map(Lookups::from_air::<Challenge, _>).collect();
     let pre: Vec<_> = all.iter().map(BaseAir::<Val>::preprocessed_trace).collect();
-    let instances: Vec<LookupDebugInstance<Val>> = (0..all.len())
-        .map(|k| LookupDebugInstance {
-            main_trace: &traces[k],
-            preprocessed_trace: &pre[k],
-            public_values: &publics[k],
-            lookups: &lookups[k],
-            permutation_challenges: &[],
-        })
-        .collect();
-    let balanced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_lookups(&instances))).is_ok();
-    (rows, balanced)
+    // whether the lookups `keep` takes balance (the debug check panics where they do not)
+    let balanced = |keep: &dyn Fn(&Kind) -> bool| {
+        let kept: Vec<Vec<Lookup<Val>>> = lookups.iter().map(|l| l.iter().filter(|x| keep(&x.kind)).cloned().collect()).collect();
+        let instances: Vec<LookupDebugInstance<Val>> = (0..all.len())
+            .map(|k| LookupDebugInstance {
+                main_trace: &traces[k],
+                preprocessed_trace: &pre[k],
+                public_values: &publics[k],
+                lookups: &kept[k],
+                permutation_challenges: &[],
+            })
+            .collect();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_lookups(&instances))).is_ok()
+    };
+    if balanced(&|_| true) {
+        return (failures, Ok(()));
+    }
+    let mut buses = vec!["local".to_string()];
+    for l in lookups.iter().flat_map(|l| l.iter()) {
+        if let Kind::Global(name) = &l.kind
+            && !buses.contains(name)
+        {
+            buses.push(name.clone());
+        }
+    }
+    let first = if name_bus { buses.into_iter().find(|b| !balanced(&|k| matches!(k, Kind::Global(n) if n == b) || (b == "local" && *k == Kind::Local))) } else { None };
+    (failures, Err(first.unwrap_or_default()))
 }

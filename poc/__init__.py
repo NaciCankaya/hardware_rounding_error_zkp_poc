@@ -1,1 +1,1 @@
-"""Sampled-replay PoC: commit -> challenge -> commit interiors -> challenge -> prove (placeholder) -> verify."""
+"""Sampled-replay PoC: commit -> challenge -> commit interiors -> challenge -> prove (zero knowledge) -> verify."""

@@ -6,8 +6,9 @@
 //!     v = floor(sig * 2^shift / 2^d),   returned as -v if sign else v,
 //! with `shift = SHIFT_CONST = 11` for a product (`raw_sig` < 2^16, whatever its leading
 //! bit: subnormal and NaN operands give products below 2^15) and `PARAM_NEAB = 2` for the
-//! accumulator (`sig`, 0 or in [2^23, 2^24): the accumulator is never subnormal, so the
-//! emulator's fixed leading bit 23 holds), for every d in [0, 508]:
+//! accumulator (`sig` < 2^24, whatever its leading bit: the emulator places it as if at bit
+//! 23, also for a subnormal or NaN accumulator, whose significand lies below 2^23), for
+//! every d in [0, 508]:
 //!   * `align_raw_product`, `shift = 11 - d`: if `shift >= 0` the left shift
 //!     `sig << (11 - d)`, exact; else the right shift `sig >> (d - 11)`, truncating. Its
 //!     early `return 0`s, `shift + msb < 0` and `trunc > msb` (msb the leading bit of

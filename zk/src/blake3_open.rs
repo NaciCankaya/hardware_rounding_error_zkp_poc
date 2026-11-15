@@ -8,13 +8,16 @@
 //!   from it.
 //! - a chunk: its blocks in order, the first from the key, each next one from the
 //!   chaining value before it. A data word is free, zero (after the end of the message),
-//!   or received from `hidden::BUS`: whole, as the two BF16 values of a K-walk operand
-//!   word, or each BF16 value of it alone.
+//!   or received from `hidden::BUS` (`plan.rs` says what as): whole, as the two BF16
+//!   values of a K-walk operand word, or each of its 16-bit halves alone; either as often
+//!   as the operation's AIR sends it.
 //! - a parent: from the key, over two chaining values. Each is that of an earlier row,
 //!   received from `CV_BUS`, or free: a sibling on the path, which only the prover knows.
 //! - a digest inside a message one level up (a row digest in its tensor's list, a tensor
 //!   digest in the commitment's list): the 8 words of that block are received from
-//!   `CV_BUS` like a parent's half.
+//!   `CV_BUS` like a parent's half. The tensor digest of a matrix opened at a private row
+//!   comes from the operation's AIR instead (`embed.rs`), as node `EXTERNAL`, and that
+//!   AIR's rows start from the key too (`Builder::share_key`).
 //! - a root: its chaining value is compared with the public root.
 //!
 //! Everything public is in preprocessed columns, which the verifier builds from the
@@ -22,8 +25,8 @@
 //! openings give (`b3tree::Message`): the chunks the statement reads, and the siblings on
 //! their paths.
 //!
-//! Values are little-endian, as the PoC stores them: BF16 value 2w is the low half of
-//! word w. A whole word is received as `hidden::HiddenKWalkAir` sends it, the first value
+//! Values are little-endian, as the PoC stores them: half 2w of a block is the low half
+//! of word w. A whole word is received as `hidden::HiddenKWalkAir` sends it, the first value
 //! in the high half.
 
 use core::borrow::Borrow;
@@ -45,6 +48,10 @@ use crate::hidden::{BUS, MIN_HEIGHT};
 pub const KEY_BUS: PermutationCheckBus<'static> = PermutationCheckBus::new("opening keys");
 /// (row, its chaining value as 8 little-endian words).
 pub const CV_BUS: PermutationCheckBus<'static> = PermutationCheckBus::new("opening chaining values");
+/// The node on `CV_BUS` of a digest that the operation's AIR computes and a chunk of the
+/// openings lists (`embed.rs`); every row index is below it, so none of the openings' rows
+/// sends it.
+pub const EXTERNAL: usize = 1 << 32;
 
 const HALVES: usize = 2 * BLOCK_WORDS;
 
@@ -74,8 +81,9 @@ pub struct Step {
     pub recv: [usize; BLOCK_WORDS],
     pub stream: usize,
     pub base: usize,
-    /// Per BF16 value of the block: it is received once, as value `index` of `stream`.
-    pub values: [Option<(usize, usize)>; HALVES],
+    /// Per 16-bit half of the block: (stream, index, copies) if it is received, `copies`
+    /// times as value `index` of `stream`.
+    pub values: [Option<(usize, usize, usize)>; HALVES],
     /// The row's chaining value is this public root or key commitment.
     pub public: Option<Cv>,
 }
@@ -101,8 +109,9 @@ pub struct ScheduleCols<T> {
     pub recv: [T; BLOCK_WORDS],
     pub stream: T,
     pub base: T,
-    /// Per BF16 value: 1 iff it is received, and as which value of which stream.
-    pub sel: [T; HALVES],
+    /// Per 16-bit half: how often it is received (0: not), and as which value of which
+    /// stream.
+    pub value_copies: [T; HALVES],
     pub value_stream: [T; HALVES],
     pub value_index: [T; HALVES],
     pub root: T,
@@ -111,23 +120,32 @@ pub struct ScheduleCols<T> {
 
 pub const NUM_SCHEDULE_COLS: usize = size_of::<ScheduleCols<u8>>();
 
+/// Data of a chunk received from `hidden::BUS`: the word or 16-bit half `at` of the chunk,
+/// `copies` times as word or value `index` of `stream`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recv {
+    pub at: usize,
+    pub stream: usize,
+    pub index: usize,
+    pub copies: usize,
+}
+
 /// A chunk to open.
 pub struct Chunk {
     pub index: usize,
-    /// Every word inside the message is received this often as word `base` + its index
-    /// in the chunk, of `stream`; 0: none.
-    pub copies: usize,
-    pub stream: usize,
-    pub base: usize,
-    /// BF16 values received once: (index of the value in the chunk, stream, index).
-    pub values: Vec<(usize, usize, usize)>,
-    /// Digests in the chunk: (byte offset in the chunk, the row with that chaining value).
+    /// Words received whole. The received words of a block are consecutive words of one
+    /// stream.
+    pub words: Vec<Recv>,
+    /// 16-bit halves received, none in a word received whole.
+    pub values: Vec<Recv>,
+    /// Digests in the chunk: (byte offset in the chunk, the row with that chaining value, or
+    /// `EXTERNAL`).
     pub links: Vec<(usize, usize)>,
 }
 
 impl Chunk {
     pub fn free(index: usize) -> Self {
-        Self { index, copies: 0, stream: 0, base: 0, values: vec![], links: vec![] }
+        Self { index, words: vec![], values: vec![], links: vec![] }
     }
 }
 
@@ -136,8 +154,8 @@ impl Chunk {
 pub struct Builder {
     pub steps: Vec<Step>,
     pub rows: Vec<Compression>,
-    /// (the row of its commitment, the key).
-    keys: Vec<(usize, Cv)>,
+    /// (the row of its commitment, the key, the rows of the operation's AIR that start from it).
+    keys: Vec<(usize, Cv, usize)>,
 }
 
 impl Builder {
@@ -156,8 +174,13 @@ impl Builder {
         let step = Step { block_len: 32, flags: CHUNK_START | CHUNK_END | ROOT, iv: true, key: id, zero, public: Some(commitment), ..Step::default() };
         let block = core::array::from_fn(|w| if w < 8 { key[w] } else { 0 });
         let (row, _) = self.push(step, IV, block);
-        self.keys.push((row, key));
+        self.keys.push((row, key, 0));
         id
+    }
+
+    /// `rows` rows of the operation's AIR start from the key (`embed.rs`).
+    pub fn share_key(&mut self, key: usize, rows: usize) {
+        self.keys[key].2 += rows;
     }
 
     /// Opens chunks of a message under a key: their compressions and every parent on
@@ -183,17 +206,19 @@ impl Builder {
                 if j == n - 1 {
                     step.flags |= CHUNK_END | if sizes.len() == 1 { ROOT } else { 0 };
                 }
-                step.stream = chunk.stream;
-                step.base = chunk.base + BLOCK_WORDS * j;
                 for w in 0..BLOCK_WORDS {
                     step.zero[w] = 4 * w >= len as usize;
-                    if !step.zero[w] {
-                        step.recv[w] = chunk.copies;
-                    }
                 }
-                for &(v, stream, index) in chunk.values.iter().filter(|v| v.0 / HALVES == j) {
-                    assert!(step.values[v % HALVES].is_none() && chunk.copies == 0, "value {v} is received twice");
-                    step.values[v % HALVES] = Some((stream, index));
+                for (i, r) in chunk.words.iter().filter(|r| r.at / BLOCK_WORDS == j).enumerate() {
+                    let w = r.at % BLOCK_WORDS;
+                    assert!(!step.zero[w] && r.index >= w, "word {} of chunk {}", r.at, chunk.index);
+                    assert!(i == 0 || (step.stream, step.base) == (r.stream, r.index - w), "two streams in block {j} of chunk {}", chunk.index);
+                    (step.recv[w], step.stream, step.base) = (r.copies, r.stream, r.index - w);
+                }
+                for r in chunk.values.iter().filter(|r| r.at / HALVES == j) {
+                    let v = r.at % HALVES;
+                    assert!(step.values[v].is_none() && step.recv[v / 2] == 0, "half {} of chunk {} is received twice", r.at, chunk.index);
+                    step.values[v] = Some((r.stream, r.index, r.copies));
                 }
                 for &(offset, child) in chunk.links.iter().filter(|l| l.0 / BLOCK_BYTES == j) {
                     let half = match offset % BLOCK_BYTES {
@@ -201,8 +226,13 @@ impl Builder {
                         32 => &mut step.right,
                         o => panic!("digest at offset {o} of a block"),
                     };
-                    assert!(half.is_none() && !self.steps[child].send);
+                    assert!(half.is_none());
                     *half = Some(child);
+                    // the operation's AIR checks an external digest itself
+                    if child == EXTERNAL {
+                        continue;
+                    }
+                    assert!(!self.steps[child].send);
                     self.steps[child].send = true;
                     let (at, digest) = (offset % BLOCK_BYTES / 4, self.rows[child].cv_out());
                     if !m.is_dummy() && block[at..at + 8] != digest {
@@ -261,8 +291,8 @@ impl Builder {
     }
 
     pub fn finish(mut self) -> (OpenAir, Vec<Compression>) {
-        for (id, &(row, _)) in self.keys.iter().enumerate() {
-            self.steps[row].key_uses = self.steps.iter().filter(|s| s.keyed && s.key == id).count();
+        for (id, &(row, _, shared)) in self.keys.iter().enumerate() {
+            self.steps[row].key_uses = self.steps.iter().filter(|s| s.keyed && s.key == id).count() + shared;
         }
         (OpenAir { steps: self.steps }, self.rows)
     }
@@ -287,8 +317,9 @@ impl OpenAir {
         self.steps.iter().flat_map(|s| s.recv).max().unwrap_or(0) as u32
     }
 
-    fn has_values(&self) -> bool {
-        self.steps.iter().any(|s| s.values.iter().any(Option::is_some))
+    /// The most copies of one 16-bit half; 0 if none is received.
+    fn max_value_copies(&self) -> u32 {
+        self.steps.iter().flat_map(|s| s.values.iter().flatten().map(|v| v.2)).max().unwrap_or(0) as u32
     }
 
     /// The trace for the compressions of the builder, padded with compressions of zeros.
@@ -335,8 +366,8 @@ impl<F: Field> BaseAir<F> for OpenAir {
             s.stream = F::from_usize(step.stream);
             s.base = F::from_usize(step.base);
             for (half, value) in step.values.iter().enumerate() {
-                if let Some((stream, index)) = *value {
-                    s.sel[half] = F::ONE;
+                if let Some((stream, index, copies)) = *value {
+                    s.value_copies[half] = F::from_usize(copies);
                     s.value_stream[half] = F::from_usize(stream);
                     s.value_index[half] = F::from_usize(index);
                 }
@@ -365,7 +396,7 @@ impl<F: Field> BaseAir<F> for OpenAir {
 }
 
 /// Chaining value word w (8 words in 2 groups of 4).
-fn cv_word<T>(cv: &[[[T; 32]; 4]], w: usize) -> &[T; 32] {
+pub fn cv_word<T>(cv: &[[[T; 32]; 4]], w: usize) -> &[T; 32] {
     &cv[w / 4][w % 4]
 }
 
@@ -406,7 +437,7 @@ where
         CV_BUS.receive(builder, with(s.right, &m[8..]), Count::bounded(s.right_on.into(), 1));
 
         // the message words
-        let (copies, values) = (self.max_copies(), self.has_values());
+        let (copies, value_copies) = (self.max_copies(), self.max_value_copies());
         for (w, bits) in local.inputs.iter().enumerate() {
             builder.when(s.zero[w]).assert_zero(m[w].clone());
             let half = |h: usize| bits_value::<AB>(&bits[16 * h..16 * h + 16]);
@@ -414,10 +445,11 @@ where
                 let word = half(0) * AB::Expr::from_u32(1 << 16) + half(1);
                 BUS.receive(builder, [s.stream.into(), s.base.into() + AB::Expr::from_usize(w), word], Count::bounded(s.recv[w].into(), copies));
             }
-            if values {
+            if value_copies > 0 {
                 for h in 0..2 {
                     let i = 2 * w + h;
-                    BUS.receive(builder, [s.value_stream[i].into(), s.value_index[i].into(), half(h)], Count::bounded(s.sel[i].into(), 1));
+                    let fields = [s.value_stream[i].into(), s.value_index[i].into(), half(h)];
+                    BUS.receive(builder, fields, Count::bounded(s.value_copies[i].into(), value_copies));
                 }
             }
         }

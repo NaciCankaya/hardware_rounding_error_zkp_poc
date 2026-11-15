@@ -5,28 +5,38 @@
 //! A job file:
 //!
 //! ```text
-//! {"dims": {"layers", "hidden", "ffn", "heads", "kv_heads", "kv_rows"},     poc::Dims
-//!  "tokens": M,                                                              the request's tokens
-//!  "batches": [{"layer": l,
-//!               "op": "rms" | "gate" | "up" | "down" | "silu" | "mul" | "res",
-//!               "elements": [...],                                           none for rms
-//!               "roots": {"W", "Wkey", "R2", "R2key"},                       hex, as the PoC publishes them
-//!               "layout": {"r2_groups", "w_groups",
-//!                          "index": {"R2": {tensor: index}, "W": {tensor: index}}},
+//! {"dims": {"layers", "hidden", "ffn", "heads", "kv_heads", "head_dim", "vocab", "kv_rows"},
+//!                                                                            poc::Dims
+//!  "token": {"tokens", "t", "ctx", "cos", "sin", "layer0"},                  poc::Token
+//!  "batches": [{"layer": l,                                                  null for embed, final_norm,
+//!                                                                            lm_head
+//!               "op": "embed" | "rms1" | "rms2" | "final_norm" | "q" | "k" | "v" | "o" | "gate"
+//!                     | "up" | "down" | "lm_head" | "qk_norm" | "rope" | "fa2_score" | "fa2_state"
+//!                     | "fa2_soft" | "fa2_value" | "fa2_norm" | "silu" | "mul" | "res1" | "res2",
+//!               "elements": [[...], ...],                                    poc::Element; [[]] for embed
+//!                                                                            and RMSNorm
+//!               "roots": {tree: hex, tree + "key": hex},                     as the PoC publishes them, of the
+//!                                                                            commitments the batch opens (W,
+//!                                                                            R1, R0, R2)
+//!               "layout": {tree: {"size", "groups": {group: place}}},
 //!               "proof": path,                                               written by prove, read by verify
 //!               "witness": path}]}                                           prove only
 //! ```
 //!
-//! `layout` is the PoC's (`b3commit.Hier`): the number of tensors of R2 and W, and the
-//! index of every tensor the statement opens. A statement is rejected unless it is what
-//! `poc::Dims` gives. A witness file is `{"elements": [{"element", "openings"}]}`: the
-//! batch's elements in order (`null` for rms), each with its openings as the placeholder's
-//! witness holds them (`b3commit.open_hier`), bytes in hex:
+//! `layout` is the PoC's (`b3commit.Hier`, `r1.Layout`) of every commitment the statement
+//! opens: of W and R2 the number of groups and the index of every group it opens, of R1 and
+//! R0 the bytes of the message and the byte of the leaf 0 of every group it opens. A
+//! statement is rejected unless it is what `layout.rs` gives. A witness file is
+//! `{"elements": [{"element", "openings"}]}`: the batch's elements in order, each with its
+//! openings as the placeholder's witness holds them (`b3commit.open_hier`, `open_leaves`),
+//! bytes in hex:
 //!
 //! ```text
 //! {"tree", "group", "start", "count", "key",
 //!  "chunks": [{"index", "bytes", "path"}], "rows", "top": {"index", "bytes", "path"}}
 //! ```
+//!
+//! (`rows` for a matrix of W, `top` for W and R2.)
 //!
 //! A path lists the sibling chaining values from the chunk up, `null` where the node is
 //! carried up. Paths in a job file are relative to its directory.
@@ -37,6 +47,7 @@
 //! batch.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -47,46 +58,35 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::b3tree::{Cv, Message, cv_of};
-use crate::poc::{self, Dims, Error, Op, Opened, Statement, Weights};
+use crate::layout::{Msg, Tree};
+use crate::plan::{Commitment, Opened, Roots};
+use crate::poc::{self, Dims, Element, Error, Op, Statement, Token};
 use crate::stark::{self, HIDDEN_FRI, HiddenProof};
 
 #[derive(Deserialize)]
 pub struct Jobs {
     pub dims: Dims,
-    pub tokens: usize,
+    pub token: Token,
     pub batches: Vec<Batch>,
 }
 
 #[derive(Deserialize)]
 pub struct Batch {
-    pub layer: usize,
+    pub layer: Option<usize>,
     pub op: String,
-    #[serde(default)]
-    pub elements: Vec<usize>,
-    pub roots: Roots,
-    pub layout: Layout,
+    pub elements: Vec<Element>,
+    pub roots: BTreeMap<String, String>,
+    pub layout: BTreeMap<String, Layout>,
     pub proof: PathBuf,
     #[serde(default)]
     pub witness: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
-pub struct Roots {
-    #[serde(rename = "W")]
-    pub w: String,
-    #[serde(rename = "Wkey")]
-    pub w_key: String,
-    #[serde(rename = "R2")]
-    pub r2: String,
-    #[serde(rename = "R2key")]
-    pub r2_key: String,
-}
-
+/// The PoC's layout of a commitment (`layout::Layout::size`, `place`).
 #[derive(Deserialize)]
 pub struct Layout {
-    pub r2_groups: usize,
-    pub w_groups: usize,
-    pub index: BTreeMap<String, BTreeMap<String, usize>>,
+    pub size: usize,
+    pub groups: BTreeMap<String, usize>,
 }
 
 #[derive(Deserialize)]
@@ -96,11 +96,11 @@ pub struct Witness {
 
 #[derive(Deserialize)]
 pub struct ElementWitness {
-    pub element: Option<usize>,
+    pub element: Element,
     pub openings: Vec<PocOpening>,
 }
 
-/// One opening of the PoC (`b3commit.open_hier`).
+/// One opening of the PoC (`b3commit.open_hier`, `open_leaves`).
 #[derive(Deserialize)]
 pub struct PocOpening {
     pub tree: String,
@@ -143,36 +143,33 @@ impl PocChunk {
 }
 
 impl Batch {
+    /// "L<layer> <op>", or the operation without a layer.
+    fn name(&self) -> String {
+        self.layer.map_or(self.op.clone(), |l| format!("L{l} {}", self.op))
+    }
+
     /// The batch's statement on `elements`, checked against the PoC's layout.
-    pub fn statement(&self, dims: Dims, tokens: usize, elements: Vec<usize>) -> Result<Statement, Error> {
-        let root = |s: &str| hex_cv(s).map_err(|e| Error::Statement(format!("a root or key commitment: {e}")));
-        let st = Statement {
-            dims,
-            tokens,
-            layer: self.layer,
-            op: Op::parse(&self.op, elements)?,
-            w_root: root(&self.roots.w)?,
-            w_key: root(&self.roots.w_key)?,
-            r2_root: root(&self.roots.r2)?,
-            r2_key: root(&self.roots.r2_key)?,
-        };
-        st.check()?;
-        let (d, l) = (&st.dims, st.layer);
-        if (self.layout.r2_groups, self.layout.w_groups) != (d.r2_groups(), d.w_groups()) {
-            return Err(Error::Statement(format!(
-                "the PoC's R2 and W have {} and {} tensors, the statement's {} and {}",
-                self.layout.r2_groups,
-                self.layout.w_groups,
-                d.r2_groups(),
-                d.w_groups()
-            )));
+    pub fn statement(&self, dims: Dims, token: &Token, elements: Vec<Element>) -> Result<Statement, Error> {
+        let cv = |s: &str| hex_cv(s).map_err(|e| Error::Statement(format!("a root or key commitment: {e}")));
+        let mut roots = Roots::new();
+        for tree in Tree::ALL {
+            if let (Some(root), Some(key)) = (self.roots.get(tree.name()), self.roots.get(&format!("{tree}key"))) {
+                roots.insert(tree, Commitment { root: cv(root)?, key: cv(key)? });
+            }
         }
-        let mut tensors: Vec<(&str, String, usize)> = st.tensors().into_iter().map(|g| ("R2", g.name(l), d.r2_index(l, g))).collect();
-        tensors.extend(st.weights().map(|(w, _)| ("W", w.name(l), d.w_index(l, w))));
-        for (tree, name, i) in tensors {
-            let theirs = self.layout.index.get(tree).and_then(|m| m.get(&name));
-            if theirs != Some(&i) {
-                return Err(Error::Statement(format!("{tree} tensor {name} is tensor {i}, in the PoC's layout {theirs:?}")));
+        let st = Statement { dims, token: token.clone(), layer: self.layer, op: Op::parse(&self.op)?, elements, roots };
+        let (layouts, plan) = (st.layouts(), st.plan()?);
+        for (&tree, groups) in &plan.groups {
+            let own = layouts.get(tree).unwrap();
+            let theirs = self.layout.get(tree.name()).ok_or_else(|| Error::Statement(format!("no layout of {tree}")))?;
+            if theirs.size != own.size() {
+                return Err(Error::Statement(format!("the PoC's {tree} has size {}, the statement's {}", theirs.size, own.size())));
+            }
+            for g in groups {
+                let place = own.place(own.entry(g).unwrap());
+                if theirs.groups.get(g) != Some(&place) {
+                    return Err(Error::Statement(format!("{tree} group {g} is at {place}, in the PoC's layout at {:?}", theirs.groups.get(g))));
+                }
             }
         }
         Ok(st)
@@ -182,74 +179,50 @@ impl Batch {
 /// The messages of the statement as the openings give them: the union of their chunks,
 /// with consistent paths, under one key per commitment.
 pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpening>) -> Result<Opened, Error> {
-    let (d, l) = (&st.dims, st.layer);
-    let tensors = st.tensors();
-    let weights = st.weights().map(|(w, _)| (w, d.w_shape(w)));
-    let mut r2: Vec<Message> = tensors.iter().map(|&g| Message::new(2 * d.r2_values(g))).collect();
-    let mut r2_top = Message::new(32 * d.r2_groups());
-    let mut w: Option<Weights> = weights.map(|(_, (n, _))| Weights {
-        key: [0; 8],
-        rows: BTreeMap::new(),
-        list: (n > 1).then(|| Message::new(32 * n)),
-        top: Message::new(32 * d.w_groups()),
-    });
-    let mut keys: BTreeMap<&str, Cv> = BTreeMap::new();
-    let mut rows: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-    for o in openings {
-        let at = |e: String| Error::Opening(format!("{}:{}: {e}", o.tree, o.group));
-        let key = hex_cv(&o.key).map_err(at)?;
-        if *keys.entry(o.tree.as_str()).or_insert(key) != key {
+    let (layouts, plan) = (st.layouts(), st.plan()?);
+    let mut o = Opened::default();
+    let mut rows: BTreeMap<Msg, Vec<u8>> = BTreeMap::new();
+    for p in openings {
+        let at = |e: String| Error::Opening(format!("{}:{}: {e}", p.tree, p.group));
+        let tree = Tree::parse(&p.tree).filter(|t| plan.groups.get(t).is_some_and(|g| g.contains(&p.group))).ok_or_else(|| at("the statement does not read it".into()))?;
+        let key = hex_cv(&p.key).map_err(at)?;
+        if *o.keys.entry(tree).or_insert(key) != key {
             return Err(at("opened under two keys".into()));
         }
-        let top = o.top.as_ref().ok_or_else(|| at("no chunk of the tensor digests".into()))?;
-        match (o.tree.as_str(), weights, w.as_mut()) {
-            ("R2", _, _) => {
-                let t = tensors.iter().position(|g| g.name(l) == o.group).ok_or_else(|| at("the statement does not read it".into()))?;
-                for c in &o.chunks {
-                    c.add_to(&mut r2[t]).map_err(at)?;
-                }
-                top.add_to(&mut r2_top).map_err(at)?;
+        let layout = layouts.get(tree).unwrap();
+        let e = layout.entry(&p.group).unwrap();
+        let mut add = |msg: Msg, chunks: &[PocChunk]| {
+            let m = o.messages.entry(msg).or_insert_with_key(|msg| Message::new(layouts.len(msg)));
+            chunks.iter().try_for_each(|c| c.add_to(m)).map_err(at)
+        };
+        if !tree.hierarchical() {
+            add(Msg::Flat(tree), &p.chunks)?;
+            continue;
+        }
+        let top = p.top.as_ref().ok_or_else(|| at("no chunk of the tensor digests".into()))?;
+        add(Msg::Top(tree), std::slice::from_ref(top))?;
+        if !layout.row_mode(e) {
+            add(Msg::Values(tree, p.group.clone()), &p.chunks)?;
+            continue;
+        }
+        // a matrix: the rows, and the chunks of its row digests
+        add(Msg::Rows(p.group.clone()), &p.chunks)?;
+        let opened = p.rows.as_ref().ok_or_else(|| at("no rows".into()))?;
+        if p.start + opened.len() != e.group.leaves.min(p.start + p.count) {
+            return Err(at(format!("{} rows from row {}", opened.len(), p.start)));
+        }
+        for (i, row) in opened.iter().enumerate() {
+            let bytes = hex(row).map_err(at)?;
+            if bytes.len() != e.group.leaf_bytes() {
+                return Err(at(format!("row {} of {} bytes", p.start + i, bytes.len())));
             }
-            ("W", Some((t, (n, k))), Some(w)) if t.name(l) == o.group => {
-                match &mut w.list {
-                    // a matrix: the rows, and the chunks of its row digests
-                    Some(list) => {
-                        let opened = o.rows.as_ref().ok_or_else(|| at("no rows".into()))?;
-                        if o.start + opened.len() != n.min(o.start + o.count) {
-                            return Err(at(format!("{} rows from row {}", opened.len(), o.start)));
-                        }
-                        for (i, row) in opened.iter().enumerate() {
-                            let bytes = hex(row).map_err(at)?;
-                            if bytes.len() != 2 * k {
-                                return Err(at(format!("row {} of {} bytes", o.start + i, bytes.len())));
-                            }
-                            if *rows.entry(o.start + i).or_insert_with(|| bytes.clone()) != bytes {
-                                return Err(at(format!("row {} opened with different bytes", o.start + i)));
-                            }
-                        }
-                        for c in &o.chunks {
-                            c.add_to(list).map_err(at)?;
-                        }
-                    }
-                    // a vector: the chunks of its message
-                    None => {
-                        let m = w.rows.entry(0).or_insert_with(|| Message::new(2 * k));
-                        for c in &o.chunks {
-                            c.add_to(m).map_err(at)?;
-                        }
-                    }
-                }
-                top.add_to(&mut w.top).map_err(at)?;
+            if *rows.entry(Msg::Row(p.group.clone(), p.start + i)).or_insert_with(|| bytes.clone()) != bytes {
+                return Err(at(format!("row {} opened with different bytes", p.start + i)));
             }
-            _ => return Err(at("the statement does not read it".into())),
         }
     }
-    let key = |tree: &str| keys.get(tree).copied().ok_or_else(|| Error::Opening(format!("no opening of {tree}")));
-    if let Some(w) = w.as_mut() {
-        w.key = key("W")?;
-        w.rows.extend(rows.iter().map(|(&n, bytes)| (n, Message::whole(bytes))));
-    }
-    Ok(Opened { r2_key: key("R2")?, r2, r2_top, w })
+    o.messages.extend(rows.iter().map(|(m, bytes)| (m.clone(), Message::whole(bytes))));
+    Ok(o)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
@@ -286,24 +259,23 @@ pub fn check_batch(jobs: &Jobs, dir: &Path, i: usize) -> Value {
 fn prove_or_check(jobs: &Jobs, dir: &Path, i: usize, prove: bool) -> Value {
     let t = Instant::now();
     let b = &jobs.batches[i];
-    let mut excluded: Vec<(usize, Error)> = vec![];
-    let result = (|| -> Result<(Vec<usize>, usize), Error> {
-        let st = b.statement(jobs.dims, jobs.tokens, b.elements.clone())?;
+    let mut excluded: Vec<(Element, Error)> = vec![];
+    let result = (|| -> Result<(Vec<Element>, usize), Error> {
+        let st = b.statement(jobs.dims, &jobs.token, b.elements.clone())?;
         let path = b.witness.as_ref().ok_or_else(|| Error::Opening("no witness".into()))?;
         let witness: Witness = read_json(&dir.join(path)).map_err(Error::Opening)?;
-        let listed: Vec<Option<usize>> = witness.elements.iter().map(|e| e.element).collect();
-        let want: Vec<Option<usize>> = if b.elements.is_empty() { vec![None] } else { b.elements.iter().copied().map(Some).collect() };
-        if listed != want {
-            return Err(Error::Opening(format!("the witness is for elements {listed:?}, the batch has {want:?}")));
+        let listed: Vec<&Element> = witness.elements.iter().map(|e| &e.element).collect();
+        if listed != b.elements.iter().collect::<Vec<_>>() {
+            return Err(Error::Opening(format!("the witness is for elements {listed:?}, the batch has {:?}", b.elements)));
         }
         let o = opened(&st, witness.elements.iter().flat_map(|e| &e.openings))?;
         excluded = st.exclusions(&o)?;
-        let keep: Vec<usize> = b.elements.iter().copied().filter(|e| excluded.iter().all(|x| x.0 != *e)).collect();
-        if keep.is_empty() && !b.elements.is_empty() {
+        let keep: Vec<Element> = b.elements.iter().filter(|e| excluded.iter().all(|x| x.0 != **e)).cloned().collect();
+        if keep.is_empty() {
             return Err(excluded[0].1.clone());
         }
-        let st = Statement { op: st.op.with_elements(keep.clone()), ..st };
-        let o = opened(&st, witness.elements.iter().filter(|e| e.element.is_none_or(|x| keep.contains(&x))).flat_map(|e| &e.openings))?;
+        let st = Statement { elements: keep.clone(), ..st };
+        let o = opened(&st, witness.elements.iter().filter(|e| keep.contains(&e.element)).flat_map(|e| &e.openings))?;
         if !prove {
             poc::witness(&st, &o)?;
             return Ok((keep, 0));
@@ -322,12 +294,12 @@ fn prove_or_check(jobs: &Jobs, dir: &Path, i: usize, prove: bool) -> Value {
     match result {
         Ok((elements, size)) => {
             if prove {
-                eprintln!("batch {i} (L{} {}, {} elements): proved in {seconds:.2} s, {:.1} MB", b.layer, b.op, elements.len().max(1), size as f64 / 1e6);
+                eprintln!("batch {i} ({}, {} elements): proved in {seconds:.2} s, {:.1} MB", b.name(), elements.len(), size as f64 / 1e6);
             }
             json!({"batch": i, "ok": true, "elements": elements, "excluded": excluded, "error": null, "seconds": seconds, "proof_bytes": size})
         }
         Err(e) => {
-            eprintln!("batch {i} (L{} {}): {}: {e}", b.layer, b.op, if prove { "not proved" } else { "cannot be proved" });
+            eprintln!("batch {i} ({}): {}: {e}", b.name(), if prove { "not proved" } else { "cannot be proved" });
             json!({"batch": i, "ok": false, "elements": [], "excluded": excluded, "error": error(&e), "seconds": seconds})
         }
     }
@@ -339,7 +311,7 @@ pub fn verify_batch(jobs: &Jobs, dir: &Path, i: usize) -> Value {
     let t = Instant::now();
     let b = &jobs.batches[i];
     let result = (|| -> Result<(), Error> {
-        let st = b.statement(jobs.dims, jobs.tokens, b.elements.clone())?;
+        let st = b.statement(jobs.dims, &jobs.token, b.elements.clone())?;
         let path = dir.join(&b.proof);
         let bytes = std::fs::read(&path).map_err(|e| Error::Proof(format!("{}: {e}", path.display())))?;
         let proof: HiddenProof = postcard::from_bytes(&bytes).map_err(|e| Error::Proof(format!("malformed proof: {e}")))?;
@@ -349,7 +321,7 @@ pub fn verify_batch(jobs: &Jobs, dir: &Path, i: usize) -> Value {
     match result {
         Ok(()) => json!({"batch": i, "ok": true, "error": null, "seconds": seconds}),
         Err(e) => {
-            eprintln!("batch {i} (L{} {}): rejected: {e}", b.layer, b.op);
+            eprintln!("batch {i} ({}): rejected: {e}", b.name());
             json!({"batch": i, "ok": false, "error": error(&e), "seconds": seconds})
         }
     }
@@ -378,14 +350,20 @@ pub fn prove_isolated(path: &Path, i: usize, timeout: Duration) -> Value {
             Ok(child) => child,
             Err(e) => return failed(format!("cannot start the prover: {e}")),
         };
+        // its result, read as it comes: one longer than the pipe holds would block it
+        let mut stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut out = vec![];
+            stdout.read_to_end(&mut out).map(|_| out)
+        });
         let start = Instant::now();
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => {
-                    let out = child.wait_with_output().map(|o| (o.status, o.stdout));
+                Ok(Some(status)) => {
+                    let out = reader.join().unwrap_or_else(|_| Err(std::io::Error::other("the reader panicked")));
                     return match out {
-                        Ok((status, stdout)) if status.success() => serde_json::from_slice(&stdout).unwrap_or_else(|e| failed(format!("the prover's result: {e}"))),
-                        Ok((status, _)) => failed(format!("the prover exited with {status}")),
+                        Ok(stdout) if status.success() => serde_json::from_slice(&stdout).unwrap_or_else(|e| failed(format!("the prover's result: {e}"))),
+                        Ok(_) => failed(format!("the prover exited with {status}")),
                         Err(e) => failed(e.to_string()),
                     };
                 }
@@ -393,10 +371,16 @@ pub fn prove_isolated(path: &Path, i: usize, timeout: Duration) -> Value {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader.join();
                     eprintln!("batch {i}: no proof after {} s (attempt {attempt} of {ATTEMPTS})", timeout.as_secs());
                     break;
                 }
-                Err(e) => return failed(e.to_string()),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return failed(e.to_string());
+                }
             }
         }
     }

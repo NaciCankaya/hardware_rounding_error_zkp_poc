@@ -1,4 +1,4 @@
-# Sampled replay of GPU inference — everything except the zero-knowledge proof
+# Sampled replay of GPU inference, with zero-knowledge proofs of its elements
 
 Floating-point rounding errors produced by ML hardware are understandable and predictable, with
 full-software emulation. The emulator and its validation are in
@@ -8,8 +8,11 @@ verification protocol on it.
 
 A proof of concept for verifying GPU inference bit for bit by sampling: the prover commits to its
 computation, the verifier samples small pieces of it, and each sampled piece is proven to be
-exactly what the hardware and software stack computes. The proof itself is a **placeholder**
-(`poc/placeholder.py`); everything around it is real.
+exactly what the hardware and software stack computes. Every element kind and the layer-0 spot
+checks have real zero-knowledge proofs (`zk/`, [below](#zero-knowledge-proofs)). The
+**placeholder** (`poc/placeholder.py`), which hands the witness over in plaintext, is left as the
+plaintext reference the proofs are tested against; no verdict depends on it. Everything around the
+proofs is real.
 
 **Scenario:** prefill inference, Qwen3-4B, one H100, stock HuggingFace transformers with cuBLAS and
 FlashAttention-2 2.8.3, batch 1. Decode is out of scope.
@@ -25,7 +28,7 @@ Start with `poc.ipynb`. It runs the whole protocol and is checked in with its ou
 | 2 | verifier | | Challenge tokens (uniformly). |
 | 3 | prover | GPU, then CPU | Rerun the prefill, keep the challenged tokens' rows, and rebuild R1's BLAKE3 tree on the CPU (it must reproduce the root). Recompute FlashAttention's interior with the emulator. Commit every interior value of each challenged token (tree **R2**, one per token). |
 | 4 | verifier | | Challenge elements, each with probability proportional to its work; and, optionally, layer-0 spot checks on tokens drawn from the whole sequence. |
-| 5 | prover | CPU | One proof per sampled element (**placeholder**). |
+| 5 | prover | CPU | A zero-knowledge proof per batch of sampled elements of one operation (`zk/`), and of the elements of each layer-0 spot check. |
 | 6 | verifier | CPU | Check every proof against the roots of W, R1 and R2 (W: the root recorded at round one), and the RoPE tables against its own. |
 
 Why R1 holds keys and values: a token's forward pass reads the keys and values of every earlier
@@ -179,12 +182,28 @@ there.
 tokens from the whole sequence, not only challenged ones, and the prover proves that each one's
 committed layer-0 key and value rows follow from its committed token id and its position: embedding
 lookup, RMSNorm, `k_proj`/`v_proj`, QK-norm, RoPE. One check is about 5.2M multiply-accumulates
-(0.13% of a token's work), so a verifier can afford many: with c checks, a replaced or shifted
-prefix of P tokens out of M is caught with probability 1 − (1 − P/M)^c (about 94% for 46 of 500
-with 30 checks). The RoPE tables come from the verifier: `poc/rope.py` computes them from the
-positions (float64 cos/sin) and accepts either BF16 neighbour only where the value lies within 4
-FP32 ulps of a rounding midpoint, where CUDA's cosf/sinf may land on the other side (6 of 128,000
-entries at 500 tokens, 8 of 2 million differ in practice at 8,000).
+(0.13% of a token's work; in zero knowledge about 7 minutes of proving, below), so a verifier can
+afford many: with c checks, a replaced or shifted prefix of P tokens out of M is caught with
+probability 1 − (1 − P/M)^c (about 94% for 46 of 500 with 30 checks). The RoPE tables come from the
+verifier: `poc/rope.py` computes them from the positions (float64 cos/sin) and accepts either BF16
+neighbour only where the value lies within 4 FP32 ulps of a rounding midpoint, where CUDA's
+cosf/sinf may land on the other side (6 of 128,000 entries at 500 tokens, 8 of 2 million differ in
+practice at 8,000).
+
+A check of token j is proven as the elements of j that compute those rows (`layer0.specs`): the
+embedding lookup, `rms1`, all 1,024 outputs of `k_proj` and of `v_proj`, QK-norm of the 8 key heads
+and RoPE of the 1,024 key values, 3,082 elements, each in zero knowledge as a sampled element is
+([below](#zero-knowledge-proofs)), the RoPE tables of position j as for a challenged token. What
+they pass to one another, which nothing committed before the challenge holds for an unchallenged
+token (the embedding row, `rms1`, `k_proj`, `k_norm`), the prover commits in a commitment of the
+check's own, in R2's place (`slices.l0_groups`, key tag `L0/<j>`), whose root and key commitment
+come with the proofs. The root is chosen after the challenge, but every element of the check is
+proven against it, so it only binds the values one proof writes to those another reads; it reveals
+nothing about them. A check holds iff all its elements do: 68 proofs (one each for the lookup,
+`rms1`, QK-norm and RoPE, 32 each for `k_proj` and `v_proj`). On the test vectors' check of token
+269: 7.1 minutes to prove on 4 cores (6.5 s per batch of 32 projections) at 4.5 GB peak memory,
+769 MB of proofs, about 19 s to verify (`protocol.verify`, 22 s with 16 sampled elements); the
+prover's `poc-zk check` of all its elements takes 12 s.
 
 **They do not close the general case.** A prover that knows layer 0 is checked commits honest
 layer-0 rows for the prefix positions and swaps those positions' residual stream for the hidden
@@ -197,7 +216,8 @@ falsified positions; a short hidden prompt is a small fraction. Not demonstrated
 
 ## The placeholder
 
-`prove(statement, witness)` and `verify(statement, proof, tok, E)` in `poc/placeholder.py`.
+`prove(statement, witness)` and `verify(statement, proof, tok, E)` in `poc/placeholder.py`: what
+every proof is about, and its plaintext check.
 
 - **Statement (public):** `{"token", "M", "element", "roots": {"W", "Wkey", "R1", "R1key", "R2",
   "R2key"}}`, plus `R0`, `R0key` with a cached context (`…key` is the unkeyed BLAKE3 hash of that
@@ -209,57 +229,129 @@ falsified positions; a short hidden prompt is a small fraction. Not demonstrated
   the stated key commitment, and the output equals the element's relation applied to the inputs.
 
 The placeholder hands over the witness in plaintext and the verifier recomputes the relation with
-the emulator. Nothing else depends on how these two functions work.
+the emulator. No verdict depends on it any more: `protocol.prove` hands the witness that
+`placeholder.prove` holds to `poc/zk.py`, and `protocol.verify` checks zero-knowledge proofs only.
+`verify` remains the plaintext reference of the relations, which the tests hold the proofs to
+(`tests/test_zk_mlp.py`).
 
-## Zero-knowledge proofs of the MLP elements
+## Zero-knowledge proofs
 
-The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, called from
-`poc/zk.py`): `("rms", l, 2)`, `("gemm", l, "gate" | "up" | "down", n)`, `("silu", l, j)`,
-`("mul", l, j)` and `("res", l, 2, j)`, except the last layer's `res2`, whose output is R1's
-`hidden`. Every other element kind still uses the placeholder.
+Every element kind has real zero-knowledge proofs (`zk/`, Plonky3 STARKs, called from `poc/zk.py`):
+`("embed",)`, `("rms", l, 1 | 2)`, `("final_norm",)`, `("gemm", l, proj, n)` of all seven
+projections, `("lm_head", n)`, `("qk_norm", l, "q" | "k", h)`, `("rope", l, "q" | "k", j)`,
+`("fa2_score", l, h, n)`, `("fa2_state", l, h, j)`, `("fa2_soft", l, h, n)`,
+`("fa2_value", l, h, b)`, `("fa2_norm", l, h)`, `("silu", l, j)`, `("mul", l, j)` and
+`("res", l, 1 | 2, j)`; and so has every layer-0 spot check, as its elements (above).
 
 - **What a proof shows:** with the same statement and witness as the placeholder's, the openings
-  hash to the W and R2 roots under keys that hash to the key commitments (keyed BLAKE3 inside the
-  circuit), and the committed outputs are the relation on the committed inputs, bit for bit as on
-  the H100: the K-walk of block FMAs and the BF16 epilogue, RMSNorm with PyTorch's reduction tree
-  and MUFU.RSQ, SiLU (its table computed from the formula at build time and checked against the
-  H100's, `data/h100_tables.sha256`), the product and the residual add. Keys, values and paths stay
-  private.
-- **Batches:** one proof covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
-  `res`, or one RMSNorm row, of one layer and token, in challenge order (`zk_caps` in the run
+  hash to the roots of the commitments it reads, W, R1 and R2, and R0 for the key and value rows
+  of a cached context (`fa2_score`, `fa2_value`), under keys that hash to the key commitments
+  (keyed BLAKE3 inside the circuit), and the committed outputs are the relation on the committed
+  inputs, bit for bit as on the H100: the embedding row of the committed token id (below), the
+  K-walk of block FMAs and the BF16 epilogue, RMSNorm and
+  QK-norm with PyTorch's reduction tree and MUFU.RSQ, RoPE with the public cos and sin tables the
+  verifier accepts (preprocessed columns: a proof holds for those tables only), FlashAttention's scores (the
+  K-walk, its FP32 result), running state (the tile's maximum, at least each of its scores and
+  attained by one, Python's `max` with the previous running maximum, and the rescale factor
+  through MUFU.EX2), probabilities and lane sums (MUFU.EX2 of `fma32`, one rounding, the BF16
+  record, and the lane's case: its first key, the rescale fused into the first add of a later
+  tile, or an add), value blocks (the FP32 rescale of the accumulators at the first block of a
+  tile after the first, and the block FMA on the live accumulator) and final division (the four
+  lane sums in FlashAttention's order, MUFU.RCP of the total or 1.0 for a total of ±0 or NaN, the
+  BF16 outputs), in FlashAttention's order of tiles, lanes and blocks (`fa2.rs`, `fa2_state.rs`,
+  `fa2_soft.rs`, `fa2_norm.rs`), SiLU (its table computed from the formula at build time and checked
+  against the H100's, `data/h100_tables.sha256`), the product and the residual add. Keys, values
+  and paths stay private.
+- **The embedding lookup at a private row** (`zk/src/embed.rs`): the opened row is row `token_id`
+  of `embed.w`, the token id being R1's, and neither is revealed. `embed.w` is committed row by
+  row, so the row's digest is entry `token_id` of the list of 151,936 row digests (4,748 chunks
+  under 13 levels), whose chunk and path a public schedule would give away. The operation's own
+  AIR opens it with the same rows for every index: the row (80 block compressions and 4 parents
+  up to its digest D; its words are R2's `embed`), chunk c = `token_id` / 32 of the list (16
+  blocks) and its path, one row per level, up to the list's root, which the openings place into
+  W's list of tensor digests. The index is in columns, the same on every row: c's bits are the
+  counter of the chunk's blocks (counter binding) and the side of the node at each level
+  (direction bits = index bits); the token id's halves, received from R1, are 32c + 2j + h, with j
+  one-hot over the chunk's blocks and h the half of block j where D is received (offset
+  selection), and the token id is below the vocabulary. BLAKE3's tree carries the odd last node of
+  a level up instead of hashing it; the path carries c's node exactly where it is the level's last
+  and even (c's bits from that level up are those of n − 1, whose bit there is 0), the level's row
+  computing a compression nothing reads. Every index thus has the same 13 level rows and 16 block
+  rows (rows past the end of a shorter last chunk are dummies too), and the proof reveals nothing
+  about the id; by collision resistance of the compression, the opened row is the token id's and
+  no other. An AIR of its own keeps the other operations' openings unchanged (private columns in
+  theirs would widen every one; a lookup into the list would hash all of it, about 80,000
+  compressions): a `gate` batch of 32 has the same 3,785 compressions and proves in 6.6 s (6.9 s
+  before) at 4.5 GB, 11.2 MB.
+- **Batches:** one proof covers up to 32 `q`, `k`, `v`, `gate` or `up` elements, 28 `lm_head`, 16
+  `o`, 8 `down`, 40 `qk_norm` (every head row of a layer, q's and k's), 1,024 `rope`, 64
+  `fa2_score`, 64 `fa2_state`, 48 `fa2_soft`, 8 `fa2_value`, 32 `fa2_norm` (every head of a
+  layer), 64 `silu`, `mul`, `res1` or `res2`, or one RMSNorm row (`rms1`, `rms2`, `final_norm`)
+  or embedding lookup, of one operation, layer and token, in challenge order (`zk_caps` in the run
   config changes the caps). The verifier forms the batches itself from the challenge.
-- **Scope:** every operation takes every BF16 input as its reference computes it: the GEMMs as
-  the emulator does (subnormals, ±inf, whose products count as zero, and NaN as its
+- **Scope:** every operation takes every BF16 input as its reference computes it, the embedding
+  lookup any row of a vocabulary of up to 2^20 rows: the GEMMs and
+  the scores as the emulator does (subnormals, ±inf, whose products count as zero, and NaN as its
   `extract_parts` decodes them, the maximum exponent's floor of -200, block results that
-  underflow to +0 or overflow to ±inf: `fixed_to_fp32_trunc`); the product, the residual add
-  and RMSNorm's FP32 steps as numpy does on x86-64 (subnormals, results that underflow, rounded
-  at 2^-149 or to ±0, or overflow to ±inf, BF16 results that round to inf, exact cancellation
-  to +0, signed zeros, ±inf, and NaN: an invalid operation gives 0xFFC0, a NaN operand itself
-  with its quiet bit set); RMSNorm's sum and MUFU.RSQ over every exponent, a sum that
-  overflows to +inf included (MUFU.RSQ(+inf) is +0 in the emulator); SiLU by its table.
-  Rejected, and nothing else:
-  1. two NaN operands of the product or the residual add: numpy returns the second for
-     scalars, as `poc/slices.py` calls them, and the first for arrays of length 1;
-  2. a NaN in RMSNorm's input or weight (it would reach the sum and MUFU.RSQ, or meet the NaN
-     that an infinite input makes in the last multiply);
-  3. RMSNorm over fewer than 16 tokens (PyTorch then reduces with another tree);
-  4. shapes the model does not have: a hidden size that is not a multiple of 128, a GEMM's K
-     that is not a multiple of 64.
+  underflow to +0 or overflow to ±inf: `fixed_to_fp32_trunc`), and the value blocks too, with
+  every FP32 accumulator as its `fp32_parts` decodes it (a subnormal one, and a NaN as exponent
+  128 with its fraction: a committed accumulator is any pattern, and its rescale can be
+  subnormal or the default NaN of inf · 0), partial last blocks included; the product, the
+  residual add, RoPE's products and add, the rescale and RMSNorm's FP32 steps as numpy does on
+  x86-64 (subnormals, results that underflow, rounded at 2^-149 or to ±0, or overflow to ±inf,
+  BF16 results that round to inf, exact cancellation to +0, signed zeros, ±inf, and NaN: an
+  invalid operation gives 0xFFC0, a NaN operand itself with its quiet bit set); RMSNorm's and
+  QK-norm's sum and MUFU.RSQ over every exponent, a sum that overflows to +inf included
+  (MUFU.RSQ(+inf) is +0 in the emulator); FlashAttention's running state, probabilities, lane
+  sums and final division on every FP32 pattern of their inputs as numpy, `fma32` and the
+  emulator's MUFU.EX2 and RCP compute them (±0, subnormals, ±inf, a rescale or a probability
+  that MUFU.EX2 flushes to zero, overflow, the default NaN of inf · 0 or −inf + inf in a lane
+  sum, a NaN accumulator, lanes without a key for m < 7, a total of ±0 or NaN that divides by
+  1.0, ±inf); SiLU by its table. Rejected, and nothing else:
+  1. two NaN operands of the product, the residual add, RoPE's products or add, or the
+     rescale (a NaN accumulator and a NaN factor), whose result numpy takes from the first in
+     some code paths and from the second in others (the second for scalars, as `poc/slices.py`
+     calls all but the rescale, the first for arrays of length 1);
+  2. a NaN in RMSNorm's or QK-norm's input or weight (it would reach the sum and MUFU.RSQ, or
+     meet the NaN that an infinite input makes in the last multiply);
+  3. RMSNorm over fewer than 16 rows to normalise: tokens, and for QK-norm tokens times heads
+     (PyTorch then reduces with another tree);
+  4. shapes the model does not have: a hidden size or (QK-norm) head dimension that is not a
+     multiple of 128, a GEMM's or score's K that is not a multiple of 64, an odd head dimension
+     (RoPE);
+  5. in FlashAttention's softmax, which meets NaN and infinities from inputs without NaN only
+     through a score that overflowed: a NaN score, running maximum or lane sum, and a NaN
+     rescale factor where a lane's first key of a later tile reads it (elsewhere it is unread;
+     none has an order, and `fma32`, the FP32 adds and MUFU.EX2 do not take NaN); inf − inf in
+     prev_max − mx (prev_max = +inf, or both −inf) or in s·c − mx·c (s = mx = ±inf), whose default
+     NaN MUFU.EX2 does not take; a tile whose maximum is a zero attained with both signs (numpy's
+     `max` returns either by the zeros' places); in the final division a NaN partial sum
+     (+inf − inf in l_0 + l_2 or l_1 + l_3), a subnormal total or a finite one above 2^126
+     (MUFU.RCP's model, `mufu_rcp.rs`), and a product O[d] · inv from the pattern 0xFFFF8000 on (a
+     NaN accumulator whose BF16 conversion wraps past 0xFFFF in `f32_to_bf16`).
 
   Edge-case vectors check it: from the emulator for the GEMMs
-  (`zk/tests/full_range_vectors.json`, written by `zk/tests/gen_full_range_vectors.py`); from
-  numpy for the product and the residual add (`zk/tests/pointwise_vectors.json`,
+  (`zk/tests/full_range_vectors.json`, written by `zk/tests/gen_full_range_vectors.py`) and for
+  FlashAttention's scores and value blocks (`fa2_vectors.json`, `gen_fa2_vectors.py`) and its
+  softmax (`fa2_softmax_vectors.json`, `gen_fa2_softmax_vectors.py`: `poc/slices.py`'s
+  `Token.compute` and `fa2_row`, and FlashAttention's order of lanes and blocks for every m up to
+  4,096); from numpy for the product and the residual add (`zk/tests/pointwise_vectors.json`,
   `gen_pointwise_vectors.py`), and every pair of BF16 patterns against the machine's FP32
   (`exhaustive_bf16` in `zk/tests/pointwise.rs`, ignored by default: 7 minutes); from
-  `poc/slices.py`'s `rmsnorm` with the emulator's tree and MUFU.RSQ for RMSNorm
+  `poc/slices.py`'s `rope` for RoPE (`rope_vectors.json`, `gen_rope_vectors.py`); from
+  `poc/slices.py`'s `rmsnorm` with the emulator's tree and MUFU.RSQ for RMSNorm and QK-norm
   (`zk/tests/rmsnorm_vectors.json`, `gen_rmsnorm_vectors.py`), and every mantissa of MUFU.RSQ
   against the H100's tables (`exhaustive_rsq` in `zk/tests/rmsnorm.rs`, ignored by default,
-  needs `POC_TABLES`). `prove` reports an element outside (or one whose relation does not
-  hold) and gives it no proof, so it fails verification; the rest of its batch is proven. Of
-  the 1,506 covered elements of the test vectors' honest run, none is outside.
-- **Files:** `prove` writes one proof per batch, `proofs/zk_<t>/<i>.bin`, and puts `{"system":
-  "zk", "batch": i}` in place of a covered element's placeholder proof; `verify` checks them with
-  `poc-zk verify` from public data only and counts the elements per proof system (`by_system`).
+  needs `POC_TABLES`), and of MUFU.RCP, and every pattern of MUFU.EX2 (`mufu_vectors.json`,
+  `gen_mufu_vectors.py`; `exhaustive_rcp`, `exhaustive_ex2` in `zk/tests/mufu.rs`). `prove`
+  reports an element outside (or one whose relation does not hold) and gives it no proof, so it
+  fails verification; the rest of its batch is proven. Of the 2,570 elements of the test
+  vectors' honest run, none is outside.
+- **Files:** `prove` writes one proof per batch, `proofs/zk_<t>/<i>.bin` (`zk_layer0_<j>/` for
+  the layer-0 check of token j, whose statement with its commitment's root is in
+  `proofs/layer0.pkl`), and puts `{"system": "zk", "batch": i}` in place of an element's
+  placeholder proof; `verify` checks them with `poc-zk verify` from public data only, and the
+  roots of W and R1 of a layer-0 check against its own.
 - **A known hang:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
   (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
   rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
@@ -269,31 +361,64 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
                                           # build.rs runs python3 (or POC_PYTHON), standard library only
 cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
+                                          # every kind of opened value (tests/plan.rs), the embedding
+                                          # lookup at a private row (tests/embed.rs),
                                           # the GEMM's edge cases (tests/full_range.rs), the product's and
-                                          # the residual add's (tests/pointwise.rs), RMSNorm's (tests/rmsnorm.rs)
+                                          # the residual add's (tests/pointwise.rs), RMSNorm's and QK-norm's
+                                          # (tests/rmsnorm.rs), RoPE's (tests/rope.rs), FlashAttention's (tests/fa2.rs,
+                                          # tests/fa2_softmax.rs), MUFU.RCP's and EX2's (tests/mufu.rs)
 POC_VECTORS=PACKAGE python -m pytest -s tests/test_zk_mlp.py    # on the test-vector package (POC_ZK_FULL=1: every batch)
 ```
 
-Measured on the test vectors' honest run: all 1,506 covered elements of tokens 385 and 434 in 348
-batches, proven from the package's witnesses and verified, one batch at a time on 4 cores (AMD
-Ryzen AI MAX+ 395, 11 GB):
+Measured on the test vectors' honest run: all 2,568 elements of tokens 385 and 434 but their
+embedding lookups in 858 batches, proven from the package's witnesses and verified, one batch at a
+time on 4 cores (AMD Ryzen AI MAX+ 395, 11 GB), and the two lookups since:
 
 | | Batches | Elements | Prove / batch (median, range) | Verify / batch | Proof |
 |---|---|---|---|---|---|
-| `rms` | 20 | 20 | 2.5 s (2.4–2.6) | 0.19 s | 11.0 MB |
-| `gate` | 72 | 476 | 2.8 s (1.9–4.4) | 0.19 s | 11.2 MB |
-| `up` | 72 | 449 | 2.8 s (2.1–3.7) | 0.19 s | 11.2 MB |
-| `down` | 85 | 432 | 5.5 s (2.6–6.4) | 0.19 s | 11.2 MB |
-| `silu` | 38 | 50 | 1.2 s (1.2–1.3) | 0.19 s | 10.3 MB |
-| `mul` | 35 | 50 | 1.9 s (1.9–2.0) | 0.19 s | 10.6 MB |
-| `res` | 26 | 29 | 1.9 s (1.9–2.0) | 0.19 s | 10.6 MB |
+| `embed` | 2 | 2 | 0.7 s (0.7–0.7) | 0.20 s | 19.1 MB |
+| `rms1` | 24 | 24 | 2.7 s (2.5–2.8) | 0.21 s | 11.0 MB |
+| `rms2` | 20 | 20 | 2.6 s (2.5–2.7) | 0.21 s | 11.0 MB |
+| `final_norm` | 2 | 2 | 2.6 s (2.6–2.6) | 0.21 s | 11.0 MB |
+| `q` | 69 | 188 | 2.3 s (2.0–3.8) | 0.21 s | 11.2 MB |
+| `k` | 34 | 49 | 2.1 s (2.0–2.3) | 0.21 s | 11.2 MB |
+| `v` | 29 | 38 | 2.2 s (2.1–2.3) | 0.21 s | 11.2 MB |
+| `o` | 67 | 195 | 2.7 s (2.2–4.1) | 0.21 s | 11.2 MB |
+| `gate` | 72 | 476 | 2.9 s (2.1–4.1) | 0.21 s | 11.2 MB |
+| `up` | 72 | 449 | 2.9 s (2.2–4.0) | 0.21 s | 11.2 MB |
+| `down` | 85 | 432 | 6.0 s (2.8–6.9) | 0.21 s | 11.2 MB |
+| `lm_head` | 8 | 196 | 6.8 s (3.8–7.0) | 0.21 s | 11.2 MB |
+| `qk_norm` | 35 | 49 | 2.0 s (2.0–2.4) | 0.21 s | 11.0 MB |
+| `rope` | 39 | 50 | 2.0 s (2.0–2.2) | 0.21 s | 10.8 MB |
+| `fa2_score` | 36 | 50 | 2.0 s (2.0–2.2) | 0.21 s | 11.2 MB |
+| `fa2_state` | 37 | 50 | 2.0 s (2.0–2.1) | 0.21 s | 10.9 MB |
+| `fa2_soft` | 36 | 50 | 2.0 s (2.0–2.1) | 0.21 s | 11.2 MB |
+| `fa2_value` | 38 | 50 | 2.2 s (2.0–3.5) | 0.21 s | 11.3 MB |
+| `fa2_norm` | 39 | 50 | 2.0 s (2.0–2.1) | 0.21 s | 10.9 MB |
+| `silu` | 38 | 50 | 1.3 s (1.3–1.4) | 0.21 s | 10.3 MB |
+| `mul` | 35 | 50 | 2.0 s (1.9–2.1) | 0.21 s | 10.6 MB |
+| `res1` | 17 | 21 | 2.0 s (2.0–2.1) | 0.21 s | 10.6 MB |
+| `res2` | 26 | 29 | 2.0 s (1.9–2.1) | 0.21 s | 10.6 MB |
 
-Proving all of them took 18 minutes, at 4.5 GB peak memory. At the caps (synthetic data, one run each
+Proving all of them took 46 minutes, at 4.6 GB peak memory (verify: the mean per batch of each
+token); two proofs met the known hang below and were started again after 120 s. The test
+vectors' cached-context set, 80 scores and value blocks of a request after 20,000 cached
+positions, whose key and value rows are R0's, takes 8 batches: 3.6–4.5 s per batch of scores,
+5.5–5.9 s of value blocks, at 4.1 GB. At the caps (synthetic data, one run each
 of `cargo test --release --test poc bench -- --ignored` with `POC_OP` and `POC_N`): 32 `gate`
-elements 6.1 s at 4.5 GB peak memory, 8 `down` 6.1 s at 4.5 GB, 64 `silu` 1.8 s at 1.5 GB, 64
-`mul` 2.4 s at 1.9 GB, 64 `res` 2.1 s at 1.6 GB, an RMSNorm row 2.5 s at 1.8 GB; each verifies in
-0.17–0.23 s. A proof is about 11 MB whatever its batch: opening the BLAKE3 rows (9,168 columns)
-at 114 FRI queries dominates it. FRI has blowup 4, 114 queries and 16 bits of grinding: 128 bits
+elements 6.1 s at 4.5 GB peak memory, 8 `down` 6.1 s at 4.5 GB, 32 `q`, `k` or `v` 6.5–6.8 s at
+4.5 GB, 16 `o` 5.9 s at 4.2 GB, 28 `lm_head` 6.7 s at 4.5 GB, 40 `qk_norm` 3.8 s at 2.4 GB,
+1,024 `rope` 2.2 s at 1.6 GB, 64 `fa2_score` 3.5 s at 2.7 GB (4.1 GB when every key row lies in
+a chunk of its own, the openings' 4,096 rows), 64 `fa2_state` 3.3 s at 2.2 GB, 48 `fa2_soft` 3.3 s
+at 2.6 GB, 8 `fa2_value` 5.5 s at 4.1 GB, 32 `fa2_norm` 4.1 s at 3.0 GB, 64 `silu` 1.8 s at
+1.5 GB, 64 `mul` 2.4 s at 1.9 GB, 64 `res1` or `res2` 2.0–2.1 s at 1.6 GB, an RMSNorm row 2.5 s
+at 1.8 GB, the embedding lookup (one per token) 0.7 s at 0.4 GB, 19.1 MB (two AIRs of BLAKE3 rows:
+the openings' 153 compressions and the lookup's 113); each verifies in 0.17–0.27 s. After a 20,000-position cached context, with the
+elements far apart (`bench_at_caps`, the statements of the security test): 64 `fa2_state` 4.0 s
+at 2.9 GB (1,841 compressions), 48 `fa2_soft` 5.2 s at 4.0 GB (each key the first of its lane in a
+tile, whose rescale reads another tile's lane sum: 3,416 compressions, the openings' 4,096 rows),
+32 `fa2_norm` 4.0 s at 3.0 GB (1,795). A proof is about 11 MB whatever its batch: opening the BLAKE3 rows (9,168 columns)
+at 114 FRI queries dominates it (the embedding lookup has two AIRs of them: 19 MB). FRI has blowup 4, 114 queries and 16 bits of grinding: 128 bits
 proven security for every operation at its cap.
 
 ## Results (H100, measured)
@@ -330,6 +455,14 @@ run at all 500 positions):
 | `runs/prefix_current`: current protocol, replaced token 20 forced into the challenge | **accepted**, 1,952 proofs, 0 failed (token 20's lookup sampled with probability 2.3·10⁻⁷, not drawn) |
 | `runs/prefix_layer0`: 30 layer-0 spot checks, nothing forced | **rejected**: the one check that fell in the prefix (token 6) fails, 1,023 of 1,024 key and 1,024 of 1,024 value entries differ; every element proof passes |
 | `runs/honest_layer0`: honest prover, same 30 spot checks | **accepted**, 30 of 30 checks pass |
+
+These runs used the placeholder for the embedding lookup and the layer-0 checks. In zero knowledge
+the verdicts are the same on the test-vector package (`tests/test_zk_mlp.py`): token 20's embedding
+lookup gets no proof (`hidden_prefix_kv_shared`: its committed embedding is the hidden token's, the
+relation fails), and of the layer-0 checks of `hidden_prefix_layer0` those of the replaced tokens 1
+and 33 fail, in the elements that write R1's committed rows (of 1,024 each, 1,022 and 1,024
+`v_proj` outputs, 1,022 and 1,021 RoPE values), while those of tokens 51 and 71 and the honest
+run's three hold.
 
 **Without the KV commitment** (`r1_kv: false`): round one commits only the token ids and last-layer
 states (2.6 MB instead of 76 MB at 500 tokens), and a challenged token's key/value history is
@@ -454,8 +587,8 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
   model. cuBLAS must not pick a split-K kernel; the round-one job reports the kernels it saw.
 - RoPE's cos/sin tables are produced on the GPU and checked against the verifier's own (above); at
   about 1e-4 of the entries either BF16 neighbour is accepted.
-- Layer-0 spot checks are off by default (`layer0_checks: 0`); each one's placeholder witness is
-  about 10 MB (all of `k_proj` and `v_proj`).
+- Layer-0 spot checks are off by default (`layer0_checks: 0`); each one is 68 proofs, about 7 minutes to
+  prove and 770 MB (above).
 - FlashAttention's interior values are emulator values, validated through the output match.
 - R1 is hashed on the GPU. W and R2 are hashed on the CPU with BLAKE3 compiled by numba (about
   0.5 GB/s on 10 cores; `blake3.FAST = False` switches to the numpy / pure-Python reference, which

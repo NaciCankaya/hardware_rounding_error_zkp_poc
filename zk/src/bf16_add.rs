@@ -39,8 +39,10 @@
 //! `low` z lies below it and the exponent is 1. The exponent is at most biased_big + 1,
 //! i.e. 255. A zero sum is +0, or −0 for two negative zeros.
 //!
-//! No wrap-around: shift and z are entries of `Pow2` below 32, so −2^8 < P < 2^39, and N
-//! is checked to be in [0, 2^19). P · 2^z = N modulo p ~ 2^64 holds over the integers:
+//! No wrap-around: shift and z are entries of `Pow2` below 32, so −2^8 < P < 2^39, which is 0
+//! modulo p only if it is 0 (`nz`, `is_nonzero`: a zero sum cannot claim the big operand's
+//! sign), and N is checked to be in [0, 2^19). P · 2^z = N modulo p ~ 2^64 holds over the
+//! integers:
 //!   * P < 0: |P| · 2^z < 2^39, so p − |P| · 2^z is far above 2^19;
 //!   * P >= 0, z <= 24: P · 2^z < 2^63 < p;
 //!   * P >= 0, z >= 25: P · 2^z = N + k·p with 1 <= k < 2^7 needs N + k = 0 modulo 2^25
@@ -54,7 +56,8 @@ use p3_lookup::InteractionBuilder;
 
 use crate::decode::{self, Bf16Cols, ClassCols, OutOfScope};
 use crate::epilogue::{self, EpilogueCols};
-use crate::gadgets::{not, xor};
+use crate::gadgets::fill::nonzero;
+use crate::gadgets::{is_nonzero, not, xor};
 use crate::range::{self, checked_value, range_check};
 use crate::table::lookup_pow2;
 
@@ -112,8 +115,10 @@ pub struct Bf16AddCols<T> {
     /// z and 2^z: P · 2^z = N. **Proof helpers**.
     pub z: T,
     pub pz: T,
-    /// 1 iff P != 0.
+    /// 1 iff P != 0. **Proof helper**.
     pub nz: T,
+    /// 1 / P, or anything if it is 0. **Proof helper** for `nz`.
+    pub nz_inv: T,
     /// 1 iff the FP32 sum is subnormal: N < 2^18 at biased exponent 1. **Proof helper**.
     pub low: T,
     /// N − 2^18 · lead (0 for P = 0), 18 bits: the FP32 fraction is this · 2^5.
@@ -187,11 +192,10 @@ where
     builder.assert_eq(c.p, AB::Expr::from(c.big_sig) * c.pow + (AB::Expr::ONE - AB::Expr::from(c.sub) * AB::Expr::TWO) * small_sig);
 
     // N = P · 2^z in [2^18, 2^19) (lead), below 2^18 at biased 1 (low), or P = 0
-    builder.assert_bool(c.nz);
+    is_nonzero::<AB>(builder, c.p.into(), c.nz, c.nz_inv);
     builder.assert_bool(c.low);
     let lead = AB::Expr::from(c.nz) - c.low;
     builder.assert_bool(lead.clone());
-    builder.when(not::<AB>(c.nz)).assert_zero(c.p);
     lookup_pow2::<AB>(builder, c.z.into(), c.pz.into(), AB::Expr::ZERO);
     let frac = checked_value::<AB>(builder, &c.frac, LEAD);
     builder.assert_eq(AB::Expr::from(c.p) * c.pz, AB::Expr::from_u64(1 << LEAD) * lead.clone() + frac.clone());
@@ -274,7 +278,7 @@ pub fn fill<F: Field>(c: &mut Bf16AddCols<F>, a: u16, b: u16) -> Result<u16, Out
     c.pow = F::from_u64(1 << shift);
     c.p = F::from_i64(p);
     (c.z, c.pz) = (F::from_i64(z), F::from_u64(1 << z));
-    c.nz = F::from_bool(nz);
+    (c.nz, c.nz_inv) = nonzero(p);
     c.low = F::from_bool(low);
     range::fill(&mut c.frac, frac);
     c.of = F::from_bool(of);

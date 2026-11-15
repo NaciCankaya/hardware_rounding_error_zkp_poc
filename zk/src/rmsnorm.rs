@@ -1,8 +1,14 @@
-//! RMSNorm of one row: `rmsnorm` of `poc/slices.py`.
+//! RMSNorm of rows: `rmsnorm` of `poc/slices.py`, on a hidden-state row (H = 2560) or on a
+//! head row of QK-norm (H = 128).
 //!
 //! It computes sumsq = the sum of the squares x_j^2 in the order of PyTorch's reduce_kernel
 //! (`tree_sum`, `poc/emu.py`); var = sumsq · fp32(1/H); v = var + eps; r = MUFU.RSQ(v); and
 //! y_j = BF16(BF16(x_j · r) · w_j). Every add and multiply is FP32, round to nearest even.
+//!
+//! The tree is reduce_kernel's for at least 16 rows to normalise (`compute_block_shape` of
+//! `emulator/emulate_pytorch_reduce.py`): blocks of 32 threads for each of 16 rows, every
+//! thread with 4 accumulators fed by vector loads of 4 values, for every H that is a
+//! multiple of 128 (the vectorised path); for H = 128 each accumulator adds one square.
 //!
 //! Scope: every x_j and w_j that is not NaN; NaN is rejected in both (a NaN x_j would reach
 //! the sum, whose adds `fp32::eval_add` does not take with NaN, and MUFU.RSQ, whose emulator
@@ -26,13 +32,16 @@
 //!     0xFFC00000, ±0 · ±inf is the default NaN, and the rest is `fp32::eval_mul`'s, again
 //!     at most 0xFFC00000 for the last epilogue.
 //!
-//! The AIR (`HiddenRmsNormAir`) proves one row of H BF16 values, H a positive multiple
-//! of 128, with x, w and y private: a chain row sends x_j, w_j and y_j on the commitment
-//! bus `hidden::BUS` as value j of the streams `STREAM_X`, `STREAM_W` and `STREAM_Y`, which
-//! the openings (`blake3_open.rs`) receive.
+//! The AIR (`HiddenRmsNormAir`) proves rows of H BF16 values, H a positive multiple of
+//! 128, with x, w and y private. Row b to normalise is block b of the trace, H + 128 rows,
+//! the blocks one after the other: the chain row of x_j of block b sends x_j and y_j on the
+//! commitment bus `hidden::BUS` as value bH + j of the streams `STREAM_X` and `STREAM_Y`, and
+//! w_j as value kH + j of `STREAM_W` for the block's weight vector k (QK-norm's q and k rows
+//! have two), which the openings (`blake3_open.rs`) receive.
 //!
-//! Rows, each with the same columns; preprocessed columns, which the verifier commits to
-//! itself, give every row its role:
+//! Every row of the trace has the same columns; preprocessed columns, which the verifier
+//! commits to itself, give each its role, a block's wires coming after those of the blocks
+//! before it:
 //!   * chain rows, H of them. reduce_kernel's thread t keeps 4 accumulators; accumulator
 //!     i, the chain c = 4t + i, adds x_j^2 for j = 128k + c, k = 0 .. H/128 - 1, one row
 //!     per element in this order. Each row squares x_j (`fp32::eval_mul`) and adds the
@@ -47,13 +56,14 @@
 //!   * the tail row: receives sumsq (the last wire), multiplies it by fp32(1/H), with the
 //!     columns that compute x_j · r on the chain rows, adds eps (v), and computes
 //!     r = MUFU.RSQ(v) (`mufu::eval`, which looks up the ROM).
-//!   * padding rows, up to a power of two (at least `hidden::MIN_HEIGHT`): their results go
-//!     nowhere.
+//!   * padding rows after the last block, up to a power of two (at least
+//!     `hidden::MIN_HEIGHT`): their results go nowhere.
 //!
-//! r is a column with the same value on every row (a transition constraint), bound to the
-//! tail row's MUFU.RSQ. The ROM is a table in preprocessed columns of the first 128 rows,
-//! with a count column (`mufu::eval_rom`). Every row has a MUFU.RSQ instance; outside the
-//! tail row it is unread and does not look up the ROM.
+//! r is a column with the same value on every row of a block (a transition constraint),
+//! bound to the block's tail row's MUFU.RSQ. The ROM is a table in preprocessed columns of
+//! the first 128 rows of the trace, with a count column (`mufu::eval_rom`) that every tail
+//! row's lookup counts in. Every row has a MUFU.RSQ instance; outside the tail rows it is
+//! unread and does not look up the ROM.
 //!
 //! x_j and w_j are entries of the `Bf16` table (every pattern) and not NaN: the square's
 //! first operand and the weight's second are not (their `nan_a` and `nan_b`, which
@@ -74,7 +84,7 @@ use crate::epilogue::{self, EpilogueCols};
 use crate::fp32::{self, AddCols, MulCols};
 use crate::gadgets::not;
 use crate::hidden::{self, MIN_HEIGHT};
-use crate::mufu::{self, RsqCols};
+use crate::mufu::{self, RomCols, RsqCols};
 
 pub const BUS: PermutationCheckBus<'static> = PermutationCheckBus::new("rmsnorm wires");
 
@@ -115,16 +125,16 @@ pub struct RmsNormScheduleCols<T> {
     pub send: T,
     /// 1 on the tail row.
     pub tail: T,
+    /// 1 if the next row is of the same block: it has the same r.
+    pub same: T,
     /// The wire of the add's result.
     pub wire_out: T,
     /// The wire of the add's first operand on a combine row, of sumsq on the tail row.
     pub wire_lhs: T,
     /// The wire of the add's second operand on a combine row.
     pub wire_rhs: T,
-    /// 1 on the first 128 rows, which hold the MUFU.RSQ ROM.
-    pub rom: T,
-    /// The ROM entry of row s < 128: (s, C0, |C1|, C2) (`mufu::rom_entry`), else 0.
-    pub rom_entry: [T; 4],
+    /// The MUFU.RSQ ROM, in the first 128 rows: (s, C0, |C1|, C2).
+    pub rom: RomCols<T>,
 }
 
 pub const NUM_SCHEDULE_COLS: usize = size_of::<RmsNormScheduleCols<u8>>();
@@ -168,25 +178,29 @@ pub struct Role {
     pub combine: bool,
     pub send: bool,
     pub tail: bool,
+    pub same: bool,
     pub wire_out: usize,
     pub wire_lhs: usize,
     pub wire_rhs: usize,
 }
 
-/// The roles of the H + 128 rows before the padding: the chains, wires 0 .. 128; the
-/// combine rows in the emulator's order, each sending the next wire; the tail row.
+/// The wires of a block: one per chain and per combine row.
+pub const WIRES: usize = NUM_CHAINS + NUM_COMBINES;
+
+/// The roles of the H + 128 rows of a block: the chains, wires 0 .. 128; the combine rows in
+/// the emulator's order, each sending the next wire; the tail row.
 pub fn roles(h: usize) -> Vec<Role> {
     let steps = h / ROW_CHUNK;
     let mut roles = Vec::with_capacity(h + EXTRA_ROWS);
     for c in 0..NUM_CHAINS {
         for k in 0..steps {
             let (start, send) = (k == 0, k + 1 == steps);
-            roles.push(Role { element: Some(ROW_CHUNK * k + c), start, link: !send, send, wire_out: c, ..Default::default() });
+            roles.push(Role { element: Some(ROW_CHUNK * k + c), start, link: !send, send, same: true, wire_out: c, ..Default::default() });
         }
     }
     let mut combine = |wire_lhs: usize, wire_rhs: usize| {
         let wire_out = NUM_CHAINS + roles.len() - h;
-        roles.push(Role { combine: true, send: true, wire_out, wire_lhs, wire_rhs, ..Default::default() });
+        roles.push(Role { combine: true, send: true, same: true, wire_out, wire_lhs, wire_rhs, ..Default::default() });
         wire_out
     };
     // ((a0 + a1) + a2) + a3 for each thread, then the warp's shuffles
@@ -205,21 +219,32 @@ fn check_shape(h: usize, w: usize) -> Result<(), OutOfScope> {
     Ok(())
 }
 
-/// The trace height for H: H + 128 rows, padded; at least 256, which holds the ROM.
-fn height(h: usize) -> usize {
-    (h + EXTRA_ROWS).max(MIN_HEIGHT).next_power_of_two()
+/// The trace height for n blocks of H: n · (H + 128) rows, padded; at least 256, which
+/// holds the ROM.
+fn height(h: usize, n: usize) -> usize {
+    (n * (h + EXTRA_ROWS)).max(MIN_HEIGHT).next_power_of_two()
 }
 
-/// The schedule columns of row t for H (zero after the roles).
-fn schedule_row<F: Field>(roles: &[Role], t: usize) -> [F; NUM_SCHEDULE_COLS] {
-    let r = roles.get(t).copied().unwrap_or_default();
+/// Row t of the trace of n blocks with the roles of a block: its block, and its role, the
+/// wires after those of the blocks before it (zero after the blocks).
+fn block_role(roles: &[Role], n: usize, t: usize) -> (usize, Role) {
+    let (c, i) = (t / roles.len(), t % roles.len());
+    if c >= n {
+        return (c, Role::default());
+    }
+    let (r, w) = (roles[i], WIRES * c);
+    (c, Role { wire_out: r.wire_out + w, wire_lhs: r.wire_lhs + w, wire_rhs: r.wire_rhs + w, ..r })
+}
+
+/// The schedule columns of row t with the role r.
+fn schedule_row<F: Field>(r: Role, t: usize) -> [F; NUM_SCHEDULE_COLS] {
     let mut values = Vec::with_capacity(NUM_SCHEDULE_COLS);
-    let flags = [r.start, r.link, r.element.is_some(), r.combine, r.send, r.tail];
+    let flags = [r.start, r.link, r.element.is_some(), r.combine, r.send, r.tail, r.same];
     values.extend(flags.map(F::from_bool));
     values.extend([r.wire_out, r.wire_lhs, r.wire_rhs].map(F::from_usize));
-    let rom = t < mufu::SEGMENTS;
-    values.push(F::from_bool(rom));
-    values.extend((if rom { mufu::rom_entry(t) } else { [0; 4] }).map(F::from_u64));
+    let rom = RomCols::<F>::of(t, mufu::SEGMENTS, mufu::rom_entry);
+    values.push(rom.rom);
+    values.extend(rom.entry);
     values.try_into().unwrap()
 }
 
@@ -274,12 +299,12 @@ where
     builder.when(pre.tail).assert_eq(a, scaled.clone());
     builder.when(pre.tail).assert_eq(b, AB::Expr::from_u32(EPS));
 
-    // r = MUFU.RSQ(v), the same on every row: +0 for v = +inf
+    // r = MUFU.RSQ(v), the same on every row of the block: +0 for v = +inf
     let (v, rsq) = mufu::eval::<AB>(builder, &row.rsq, pre.tail.into());
     builder.when(pre.tail).assert_eq(v, out);
     builder.when(pre.tail).assert_eq(row.r, rsq);
-    builder.when_transition().assert_eq(next.r, row.r);
-    mufu::eval_rom::<AB>(builder, pre.rom, pre.rom_entry, row.rom_count);
+    builder.when_transition().when(pre.same).assert_eq(next.r, row.r);
+    mufu::eval_rom::<AB>(builder, &pre.rom, row.rom_count);
 
     // nb_j = BF16(n_j); y_j = BF16(nb_j * w_j), w_j not NaN
     let nb = epilogue::eval::<AB>(builder, &row.cast, scaled);
@@ -298,31 +323,35 @@ pub const STREAM_X: usize = 0;
 pub const STREAM_W: usize = 1;
 pub const STREAM_Y: usize = 2;
 
-/// Preprocessed columns of a row: its role and its element's index.
+/// Preprocessed columns of a row: its role and its element's indices.
 #[repr(C)]
 pub struct HiddenRmsNormInputCols<T> {
     pub schedule: RmsNormScheduleCols<T>,
-    /// j on the chain row of element j, else 0.
+    /// bH + j on the chain row of x_j of block b, else 0: x_j and y_j.
     pub element: T,
+    /// kH + j on that row for the block's weight vector k, else 0: w_j.
+    pub weight: T,
 }
 
 pub const NUM_HIDDEN_INPUT_COLS: usize = size_of::<HiddenRmsNormInputCols<u8>>();
 
-/// The RMSNorm AIR of one row with x, w and y private: they leave on the bus. Its trace is
-/// `trace(x, w)`.
+/// The RMSNorm AIR of rows with x, w and y private: they leave on the bus. Its trace is
+/// `trace` of the rows.
 #[derive(Clone, Debug)]
 pub struct HiddenRmsNormAir {
     pub h: usize,
+    /// The weight vector of each row, in order: one block per row.
+    pub weights: Vec<usize>,
 }
 
 impl HiddenRmsNormAir {
-    pub fn new(h: usize) -> Result<Self, OutOfScope> {
+    pub fn new(h: usize, weights: Vec<usize>) -> Result<Self, OutOfScope> {
         check_shape(h, h)?;
-        Ok(Self { h })
+        Ok(Self { h, weights })
     }
 
     pub fn height(&self) -> usize {
-        height(self.h)
+        height(self.h, self.weights.len())
     }
 }
 
@@ -339,8 +368,10 @@ impl<F: Field> BaseAir<F> for HiddenRmsNormAir {
         let roles = roles(self.h);
         let mut values = Vec::with_capacity(self.height() * NUM_HIDDEN_INPUT_COLS);
         for t in 0..self.height() {
-            values.extend(schedule_row::<F>(&roles, t));
-            values.push(F::from_usize(roles.get(t).and_then(|r| r.element).unwrap_or(0)));
+            let (c, r) = block_role(&roles, self.weights.len(), t);
+            values.extend(schedule_row::<F>(r, t));
+            values.push(F::from_usize(r.element.map_or(0, |j| self.h * c + j)));
+            values.push(F::from_usize(r.element.map_or(0, |j| self.h * self.weights[c] + j)));
         }
         Some(RowMajorMatrix::new(values, NUM_HIDDEN_INPUT_COLS))
     }
@@ -362,9 +393,9 @@ where
         let inputs: Vec<AB::Var> = builder.preprocessed().current_slice().to_vec();
         let pre: &HiddenRmsNormInputCols<AB::Var> = view(&inputs);
         let [x, w, y] = eval_row::<AB>(builder, self.h, &pre.schedule);
-        // value j of x, w and y, once each
-        for (stream, value) in [(STREAM_X, x), (STREAM_W, w), (STREAM_Y, y)] {
-            let fields = [AB::Expr::from_usize(stream), pre.element.into(), value];
+        // x_j, w_j and y_j of the block, once each
+        for (stream, index, value) in [(STREAM_X, pre.element, x), (STREAM_W, pre.weight, w), (STREAM_Y, pre.element, y)] {
+            let fields = [AB::Expr::from_usize(stream), index.into(), value];
             hidden::BUS.send(builder, fields, Count::bounded(pre.schedule.chain.into(), 1));
         }
     }
@@ -372,7 +403,7 @@ where
 
 // ---------------------------------------------------------------- witness
 
-/// The witness of an RMSNorm row: the trace and y.
+/// The witness of RMSNorm rows: the trace and y, y_j of row b at bH + j.
 pub struct RmsNormWitness<F> {
     pub trace: RowMajorMatrix<F>,
     pub y: Vec<u16>,
@@ -382,44 +413,53 @@ fn is_nan(bits: u16) -> bool {
     bits & 0x7F80 == 0x7F80 && bits & 0x7F != 0
 }
 
-/// The witness for x and w; NaN in either is out of scope.
-pub fn trace<F: Field>(x: &[u16], w: &[u16]) -> Result<RmsNormWitness<F>, OutOfScope> {
-    check_shape(x.len(), w.len())?;
-    let h = x.len();
-    if let Some(j) = (0..h).find(|&j| is_nan(x[j]) || is_nan(w[j])) {
-        return Err(OutOfScope(format!("NaN input of RMSNorm: x[{j}] = {:#06x}, w[{j}] = {:#06x}", x[j], w[j])));
-    }
-    let roles = roles(h);
-    let mut values = vec![F::ZERO; height(h) * NUM_COLS];
-    let mut rows: Vec<&mut RmsNormCols<F>> = values.chunks_mut(NUM_COLS).map(view_mut).collect();
-
-    // the sum of squares: the chains, then the combine rows
-    let mut wires = vec![0u32; NUM_CHAINS + NUM_COMBINES];
-    let mut acc = 0;
-    for (role, row) in roles.iter().zip(rows.iter_mut()) {
-        if let Some(j) = role.element {
-            let wide = u32::from(x[j]) << 16;
-            let square = fp32::fill_mul(&mut row.square, wide, wide)?;
-            acc = fp32::fill_add(&mut row.add, if role.start { 0 } else { acc }, square)?;
-            wires[role.wire_out] = acc;
-        } else if role.combine {
-            wires[role.wire_out] = fp32::fill_add(&mut row.add, wires[role.wire_lhs], wires[role.wire_rhs])?;
+/// The witness for the rows (x, w), one block each; NaN in x or w is out of scope.
+pub fn trace<F: Field>(rows: &[(&[u16], &[u16])]) -> Result<RmsNormWitness<F>, OutOfScope> {
+    let h = rows.first().map_or(0, |(x, _)| x.len());
+    check_shape(h, h)?;
+    for (c, &(x, w)) in rows.iter().enumerate() {
+        check_shape(h, x.len())?;
+        check_shape(h, w.len())?;
+        if let Some(j) = (0..h).find(|&j| is_nan(x[j]) || is_nan(w[j])) {
+            return Err(OutOfScope(format!("NaN input of RMSNorm: row {c}: x[{j}] = {:#06x}, w[{j}] = {:#06x}", x[j], w[j])));
         }
     }
+    let (roles, n) = (roles(h), rows.len());
+    let mut values = vec![F::ZERO; height(h, n) * NUM_COLS];
+    let mut trace: Vec<&mut RmsNormCols<F>> = values.chunks_mut(NUM_COLS).map(view_mut).collect();
 
-    // the tail: var, v, r and its ROM entry
+    // per block: the sum of squares (the chains, then the combine rows), and the tail: var,
+    // v, r and its ROM entry
     let tail = roles.len() - 1;
-    let sumsq = wires[roles[tail].wire_lhs];
-    let var = fp32::fill_mul(&mut rows[tail].scale, sumsq, mean_factor(h))?;
-    let v = fp32::fill_add(&mut rows[tail].add, var, EPS)?;
-    let (r, segment) = mufu::fill(&mut rows[tail].rsq, v)?;
-    rows[segment].rom_count = F::ONE;
+    let (mut var, mut r) = (vec![0; n], vec![0; n]);
+    for (c, &(x, _)) in rows.iter().enumerate() {
+        let block = &mut trace[roles.len() * c..roles.len() * (c + 1)];
+        let mut wires = vec![0u32; WIRES];
+        let mut acc = 0;
+        for (role, row) in roles.iter().zip(block.iter_mut()) {
+            if let Some(j) = role.element {
+                let wide = u32::from(x[j]) << 16;
+                let square = fp32::fill_mul(&mut row.square, wide, wide)?;
+                acc = fp32::fill_add(&mut row.add, if role.start { 0 } else { acc }, square)?;
+                wires[role.wire_out] = acc;
+            } else if role.combine {
+                wires[role.wire_out] = fp32::fill_add(&mut row.add, wires[role.wire_lhs], wires[role.wire_rhs])?;
+            }
+        }
+        let sumsq = wires[roles[tail].wire_lhs];
+        var[c] = fp32::fill_mul(&mut block[tail].scale, sumsq, mean_factor(h))?;
+        let v = fp32::fill_add(&mut block[tail].add, var[c], EPS)?;
+        let segment;
+        (r[c], segment) = mufu::fill(&mut block[tail].rsq, v)?;
+        trace[segment].rom_count += F::ONE;
+    }
 
     // every row: r, and the elementwise part (zeros outside the chain rows)
-    let mut y = vec![0; h];
-    for (t, row) in rows.iter_mut().enumerate() {
-        let role = roles.get(t).copied().unwrap_or_default();
-        let (xj, wj) = role.element.map_or((0, 0), |j| (x[j], w[j]));
+    let mut y = vec![0; n * h];
+    for (t, row) in trace.iter_mut().enumerate() {
+        let (c, role) = block_role(&roles, n, t);
+        let (xj, wj) = role.element.map_or((0, 0), |j| (rows[c].0[j], rows[c].1[j]));
+        let r = r.get(c).copied().unwrap_or(0);
         row.r = F::from_u32(r);
         decode::fill_parts(&mut row.x, xj);
         decode::fill_parts(&mut row.w, wj);
@@ -432,12 +472,12 @@ pub fn trace<F: Field>(x: &[u16], w: &[u16]) -> Result<RmsNormWitness<F>, OutOfS
         if !role.tail {
             mufu::fill(&mut row.rsq, IDLE_RSQ)?;
         }
-        let scaled = if role.tail { var } else { fp32::fill_mul(&mut row.scale, u32::from(xj) << 16, r)? };
+        let scaled = if role.tail { var[c] } else { fp32::fill_mul(&mut row.scale, u32::from(xj) << 16, r)? };
         let cast = epilogue::fill(&mut row.cast, scaled);
         let weighted = fp32::fill_mul(&mut row.weight, u32::from(cast) << 16, u32::from(wj) << 16)?;
         let out = epilogue::fill(&mut row.cast_out, weighted);
         if let Some(j) = role.element {
-            y[j] = out;
+            y[h * c + j] = out;
         }
     }
     Ok(RmsNormWitness { trace: RowMajorMatrix::new(values, NUM_COLS), y })

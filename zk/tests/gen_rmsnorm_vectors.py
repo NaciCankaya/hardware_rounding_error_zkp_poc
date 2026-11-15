@@ -21,6 +21,13 @@ and 8 per FP32 value.
 the edges of the ROM's segments, random) and +inf. For +inf it returns +0: 1/sqrt(inf) = 0 in
 float64, and biased 255 is odd, so the correction is corr_even[0], which is 0.
 
+`qk`: QK-norm's head rows (QK_H = 128 values), as Token.compute calls rmsnorm for them: n_outputs
+the tokens times the heads of q (32) or k (8). With at least 16 rows PyTorch's reduce_kernel has
+the same block shape (32 threads, compute_block_shape) and vectorised loads for 128 values as for
+2560, so each of the 128 accumulators adds one square. Each row with which (0: q, 1: k) and the
+weight vector of its which, its intermediates and its outputs; these rows are generated after the
+others, which stay as they were.
+
 Checked here on every row: v is a positive normal number or +inf (never 0, subnormal or NaN), and
 a row with an infinite x has v = +inf and r = +0.
 """
@@ -38,9 +45,11 @@ from poc import config  # noqa: E402
 from poc.bf16 import F32, bf16_to_f32, f32_to_bf16  # noqa: E402
 from poc.emu import Emulator  # noqa: E402  (puts ../emulator on the path)
 from poc.slices import Dims, rmsnorm  # noqa: E402
+from emulate_pytorch_reduce import compute_block_shape, should_vectorize  # noqa: E402
 from mufu_emulator import MUFUEmulator  # noqa: E402
 
 H, TOKENS, SEED = 2560, 500, 20261113
+QK_H, QK_HEADS = Dims().head_dim, (Dims().heads, Dims().kv_heads)
 EPS = Dims().eps
 INF32 = 0x7F800000
 rng = np.random.default_rng(SEED)
@@ -95,17 +104,17 @@ def rand_full(n):
 
 # ---------------------------------------------------------------- the reference
 
-def steps(E, x, w):
-    """rmsnorm(E, x, w, eps, tokens) step by step: its intermediates and outputs (patterns)."""
+def steps(E, x, w, n_outputs=TOKENS):
+    """rmsnorm(E, x, w, eps, n_outputs) step by step: its intermediates and outputs (patterns)."""
     xf = bf16_to_f32(x)
     squares = (xf * xf).astype(F32)
-    total = E.tree_sum(squares, TOKENS)
+    total = E.tree_sum(squares, n_outputs)
     var = F32(total * F32(1.0 / xf.size))
     v = F32(var + F32(EPS))
     r = E.mufu.rsq(np.array([v], F32))[0]
     n32 = (xf * r).astype(F32)
     normed = f32_to_bf16(n32)
-    y = rmsnorm(E, x, w, EPS, TOKENS)
+    y = rmsnorm(E, x, w, EPS, n_outputs)
     assert (y == f32_to_bf16((bf16_to_f32(normed) * bf16_to_f32(w)).astype(F32))).all(), "the steps are not rmsnorm's"
     return {"squares": bits32(squares), "total": int(bits32(total)), "var": int(bits32(var)), "v": int(bits32(v)),
             "r": int(bits32(r)), "n32": bits32(n32), "normed": normed.astype(np.int64), "y": y.astype(np.int64)}
@@ -343,6 +352,41 @@ def rsq_cases(E):
     return v, r
 
 
+# ---------------------------------------------------------------- QK-norm
+
+QK_REQUIRED = ["x subnormal", "x ±inf", "square subnormal", "square overflow", "sum +inf of finite squares", "v = eps",
+               "v = +inf, r = +0", "x·r NaN (inf · 0)", "y NaN from ±0 · ±inf", "y BF16 subnormal", "w ±inf", "w ±0"]
+
+
+def qk_rows():
+    """(name, which, x) of QK-norm's head rows, and the weight vectors of q (0) and k (1): k's every
+    other weight special."""
+    k_w = rand_full(QK_H)
+    k_w[::2] = np.resize(np.array(SPECIAL_W, np.uint16), len(k_w[::2]))
+    weights = [rand_bf16(QK_H, range(120, 130)), k_w]
+    x_inf = normal_x(QK_H)
+    x_inf[17] = 0x7F80
+    x_big = normal_x(QK_H)
+    x_big[rng.choice(QK_H, 5, replace=False)] = rand_bf16(5, range(191, 255))
+    x_sub = normal_x(QK_H)
+    x_sub[rng.random(QK_H) < 0.5] = 0x0011
+    ends = [0, 1, 2, 3, 51, 52, 53, 63, 64, 65, 126, 127, 128, 180, 185, 186]
+    out = [
+        ("q: normal", 0, normal_x(QK_H)),
+        ("k: normal", 1, normal_x(QK_H)),
+        ("q: subnormal x among normal ones", 0, x_sub),
+        ("k: subnormal x only: v = eps", 1, rand_bf16(QK_H, [0])),
+        ("k: zeros: v = eps", 1, (rng.integers(0, 2, QK_H) << 15).astype(np.uint16)),
+        ("k: one +inf x", 1, x_inf),
+        ("q: squares overflow: v = +inf", 0, x_big),
+        ("k: finite squares whose sum overflows", 1, rand_bf16(QK_H, range(188, 191))),
+        ("q: squares around 2^-149", 0, rand_bf16(QK_H, [51, 52, 53, 54])),
+        ("k: random near the boundaries", 1, rand_bf16(QK_H, ends)),
+        ("q: random", 0, rand_full(QK_H)),
+    ]
+    return out, weights
+
+
 # ---------------------------------------------------------------- output
 
 def hexes(values, digits):
@@ -377,10 +421,30 @@ def main(out_path):
     assert not missing, f"no row with {missing}"
     v, r = rsq_cases(E)
     doc["rsq"] = {"v": hexes(v, 8), "r": hexes(r, 8)}
+
+    # QK-norm: the tree of 128 values from 16 rows on (q: 500 · 32, k: 500 · 8) is the one of 2560
+    assert compute_block_shape(QK_H, TOKENS * min(QK_HEADS)) == compute_block_shape(H, TOKENS) == (32, 16) and should_vectorize(QK_H)
+    qk_specs, qk_weights = qk_rows()
+    qk = {"h": QK_H, "heads": list(QK_HEADS), "mean_factor": int(bits32(F32(1.0 / QK_H))),
+          "weights": [hexes(w, 4) for w in qk_weights], "rows": []}
+    qk_seen = set()
+    for name, which, x in qk_specs:
+        w = qk_weights[which]
+        s = steps(E, x, w, TOKENS * QK_HEADS[which])
+        assert 0x800000 <= s["v"] < INF32 or s["v"] == INF32, f"{name}: v = {s['v']:#x}"
+        lab = labels(x, w, s)
+        qk_seen |= lab
+        qk["rows"].append({"name": name, "labels": sorted(lab), "which": which, "x": hexes(x, 4), "squares": hexes(s["squares"], 8),
+                           "total": s["total"], "var": s["var"], "v": s["v"], "r": s["r"], "normed": hexes(s["normed"], 4), "y": hexes(s["y"], 4)})
+        print(f"{name}: total {s['total']:#010x}, v {s['v']:#010x}, r {s['r']:#010x}; {len(lab)} cases")
+    missing = [lab for lab in QK_REQUIRED if lab not in qk_seen]
+    assert not missing, f"no QK-norm row with {missing}"
+    doc["qk"] = qk
     with open(out_path, "w") as f:
         json.dump(doc, f, separators=(",", ":"))
         f.write("\n")
-    print(f"{out_path}: {os.path.getsize(out_path)} bytes; {len(doc['rows'])} rows, {len(v)} rsq cases; cases {sorted(seen)}")
+    print(f"{out_path}: {os.path.getsize(out_path)} bytes; {len(doc['rows'])} rows, {len(v)} rsq cases, {len(qk['rows'])} QK-norm rows; "
+          f"cases {sorted(seen)}")
 
 
 if __name__ == "__main__":

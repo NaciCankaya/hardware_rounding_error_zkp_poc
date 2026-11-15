@@ -20,19 +20,18 @@ use p3_lookup::InteractionBuilder;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
 use poc_zk::bf16_add::{self, Bf16AddCols, NUM_ADD_COLS};
-use poc_zk::b3tree;
 use poc_zk::cols::{view, view_mut};
 use poc_zk::decode::OutOfScope;
 use poc_zk::epilogue::{self, EpilogueCols, fp32_to_bf16_rne};
-use poc_zk::fp32::{self, AddCols, MulCols};
-use poc_zk::job;
-use poc_zk::poc::{self, Dims, Error, Op, Opened, Statement};
+use poc_zk::fp32::{self, AddCols, MulCols, ToFp32Cols};
+use poc_zk::plan::Opened;
+use poc_zk::poc::{self, Dims, Error, Op, Statement};
 use poc_zk::range;
 use poc_zk::stark::{self, HIDDEN_FRI, Val};
 use serde::Deserialize;
 
 /// A model whose up, silu, mul, res1, down and res2 tensors have 64 values.
-const DIMS: Dims = Dims { layers: 2, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, kv_rows: false };
+const DIMS: Dims = Dims { layers: 2, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, head_dim: 64, vocab: 64, kv_rows: false };
 
 // ---------------------------------------------------------------- the operations
 
@@ -424,17 +423,18 @@ fn vectors_reproduced() {
                     _ => None,
                 };
                 if let Some(c) = mul {
-                    let tie = u(c.round.rem[0]) + (u(c.round.rem[1]) << 16) == 1 << (u(c.shift) - 1).min(63) && u(c.shift) > 0;
-                    count("mul: normal", u(c.nz) == 1 && u(c.sub) == 0);
-                    count("mul: subnormal", u(c.sub) == 1 && u(c.capped) == 0);
-                    count("mul: subnormal, capped", u(c.capped) == 1);
-                    count("mul: folded", u(c.folded) == 1);
-                    count("mul: tie at 2^-149, up", u(c.sub) == 1 && tie && u(c.round.up) == 1);
-                    count("mul: tie at 2^-149, down", u(c.sub) == 1 && tie && u(c.round.up) == 0);
-                    count("mul: subnormal to the smallest normal", u(c.sub) == 1 && got & 0x7FFF_FFFF == 0x80_0000);
-                    count("mul: underflow to 0", u(c.sub) == 1 && u(c.round.half[0]) + u(c.round.half[1]) + u(c.round.lsb) + u(c.round.up) == 0);
-                    count("mul: overflow", u(c.of) == 1);
-                    count("mul: overflow by the carry", u(c.nz) == 1 && u(c.of) == 0 && u(c.out) & 0x7FFF_FFFF == 0x7F80_0000);
+                    let r = &c.round;
+                    let tie = u(r.sig.rem[0]) + (u(r.sig.rem[1]) << 16) == 1 << (u(r.shift) - 1).min(63) && u(r.shift) > 0;
+                    count("mul: normal", u(c.nz) == 1 && u(r.sub) == 0);
+                    count("mul: subnormal", u(r.sub) == 1 && u(r.capped) == 0);
+                    count("mul: subnormal, capped", u(r.capped) == 1);
+                    count("mul: folded", u(r.folded) == 1);
+                    count("mul: tie at 2^-149, up", u(r.sub) == 1 && tie && u(r.sig.up) == 1);
+                    count("mul: tie at 2^-149, down", u(r.sub) == 1 && tie && u(r.sig.up) == 0);
+                    count("mul: subnormal to the smallest normal", u(r.sub) == 1 && got & 0x7FFF_FFFF == 0x80_0000);
+                    count("mul: underflow to 0", u(r.sub) == 1 && u(r.sig.half[0]) + u(r.sig.half[1]) + u(r.sig.lsb) + u(r.sig.up) == 0);
+                    count("mul: overflow", u(r.of) == 1);
+                    count("mul: overflow by the carry", u(c.nz) == 1 && u(r.of) == 0 && u(c.out) & 0x7FFF_FFFF == 0x7F80_0000);
                     count("mul: inf · 0", u(c.invalid) == 1);
                     count("mul: NaN", u(c.nan_a) + u(c.nan_b) == 1);
                     count("mul: inf", u(c.fin) + u(c.invalid) + u(c.nan_a) + u(c.nan_b) == 0);
@@ -485,21 +485,20 @@ fn constraints_hold() {
 
 // ---------------------------------------------------------------- statements
 
-/// The statement of `mul` (BF16 product) or `res` (residual add) elements with these inputs
-/// and committed outputs, and its openings: element c has the inputs and output of value c.
+/// The statement of `mul` (BF16 product) or `res2` (residual add) elements with these
+/// inputs and committed outputs, and its openings: element c has the inputs and output of
+/// value c.
 fn statement(mul: bool, inputs: &[(u16, u16)], outputs: &[u16]) -> (Statement, Opened) {
-    let elements: Vec<usize> = (0..inputs.len()).collect();
-    let op = if mul { Op::Mul(elements) } else { Op::Res(elements) };
-    let st = Statement { dims: DIMS, tokens: 500, layer: 0, op, w_root: [0; 8], w_key: [0; 8], r2_root: [0; 8], r2_key: b3tree::key_commitment(&key(R2_KEY)) };
-    let mut r2 = vec![vec![0u16; 64]; 3];
-    for (c, (&(a, b), &y)) in inputs.iter().zip(outputs).enumerate() {
-        (r2[0][c], r2[1][c], r2[2][c]) = (a, b, y);
+    let op = if mul { Op::Mul } else { Op::Res(2) };
+    let st = common::statement(DIMS, op, Some(0), (0..inputs.len()).map(|c| vec![c]).collect());
+    let uses = st.uses();
+    let mut data = Data::random(st.layouts(), &uses.concat());
+    for (u, (&(a, b), &y)) in uses.iter().zip(inputs.iter().zip(outputs)) {
+        data.set(&u[0], &[a]);
+        data.set(&u[1], &[b]);
+        data.set(&u[2], &[y]);
     }
-    let data = Data { r2, rows: Default::default() };
-    let c = commit(&st, &data);
-    let st = with_roots(&st, &c);
-    let o = job::opened(&st, &parse(&openings(&st, &c))).unwrap();
-    (st, o)
+    opened(&st, &data)
 }
 
 /// The inputs and outputs of one statement.
@@ -606,9 +605,9 @@ enum Breaks {
 }
 
 /// The rounding of a multiply at another shift t: returns sig + up.
-fn reround(c: &mut MulCols<Val>, x: u64, t: u32) -> u64 {
+fn reround(c: &mut ToFp32Cols<Val>, x: u64, t: u32) -> u64 {
     (c.shift, c.pow) = (Val::from_u32(t), Val::from_u64(1 << t));
-    fp32::fill_round(&mut c.round, x, t)
+    fp32::fill_round(&mut c.sig, x, t)
 }
 
 fn mul_cols(row: &mut [Val]) -> &mut MulCols<Val> {
@@ -621,56 +620,56 @@ fn mul_cols(row: &mut [Val]) -> &mut MulCols<Val> {
 #[test]
 fn wrong_cases_rejected() {
     type Tamper = fn(&mut [Val]);
-    let cases: [(Gadget, u32, u32, &str, Breaks, Tamper); 17] = [
+    let cases: [(Gadget, u32, u32, &str, Breaks, Tamper); 18] = [
         (Gadget::Fp32Mul, 0x3FC0_0000, 0x0000_0200, "a normal result for the subnormal 1.5 · 2^-140", Breaks::Row, |row| {
             let c = mul_cols(row);
-            c.sub = Val::ZERO;
-            let sig = reround(c, 3 << 31, 9); // s = lead - 23, P = 3 · 2^31
+            c.round.sub = Val::ZERO;
+            let sig = reround(&mut c.round, 3 << 31, 9); // s = lead - 23, P = 3 · 2^31
             let e = 9 - 23; // s - (151 - Ba - Bb) < 0: no limb
-            c.biased_min = [Val::ZERO];
-            range::fill(&mut c.biased_max, 253 - e);
+            c.round.biased_min = [Val::ZERO];
+            range::fill(&mut c.round.biased_max, 253 - e);
             c.out = Val::from_i64((e << 23) + sig as i64);
         }),
         (Gadget::Fp32Mul, 0x3FC0_0000, 0x0100_0000, "a subnormal result for the normal 1.5 · 2^-125", Breaks::Lookup, |row| {
             let c = mul_cols(row);
-            c.sub = Val::ONE; // e = 0: s = 151 - Ba - Bb = 22
-            let sig = reround(c, 3 << 45, 22); // 3 · 2^23: no leading 1 at bit 23
-            range::fill(&mut c.round.half, (sig >> 1) as i64);
-            (c.biased_min, c.biased_max) = ([Val::ZERO], [Val::ZERO]);
+            c.round.sub = Val::ONE; // e = 0: s = 151 - Ba - Bb = 22
+            let sig = reround(&mut c.round, 3 << 45, 22); // 3 · 2^23: no leading 1 at bit 23
+            range::fill(&mut c.round.sig.half, (sig >> 1) as i64);
+            (c.round.biased_min, c.round.biased_max) = ([Val::ZERO], [Val::ZERO]);
             c.out = Val::from_u64(sig);
         }),
         (Gadget::Fp32Mul, 0x7F00_0000, 0x3FC0_0000, "overflow for the normal 1.5 · 2^127", Breaks::Row, |row| {
             let c = mul_cols(row);
-            c.of = Val::ONE;
-            (c.biased_min, c.biased_max) = ([Val::ZERO], [Val::ZERO]); // e - 254 < 0
+            c.round.of = Val::ONE;
+            (c.round.biased_min, c.round.biased_max) = ([Val::ZERO], [Val::ZERO]); // e - 254 < 0
             c.out = Val::from_u32(0x7F80_0000);
         }),
         (Gadget::Fp32Mul, 0x7F40_0000, 0x4000_0000, "a normal result (a NaN pattern) for the overflow 1.5 · 2^128", Breaks::Row, |row| {
             let c = mul_cols(row);
-            c.of = Val::ZERO;
-            range::fill(&mut c.biased_min, 254);
-            c.biased_max = [Val::ZERO]; // 253 - e < 0
+            c.round.of = Val::ZERO;
+            range::fill(&mut c.round.biased_min, 254);
+            c.round.biased_max = [Val::ZERO]; // 253 - e < 0
             c.out = Val::from_u32(0x7FC0_0000);
         }),
         (Gadget::Fp32Mul, 0x4040_0000, 0x0000_0002, "the cap s = 49 (0) for the subnormal 6 · 2^-149, s = 22", Breaks::Row, |row| {
             let c = mul_cols(row);
-            (c.capped, c.folded) = (Val::ONE, Val::ONE);
-            range::fill(&mut c.fold_slack, 24);
-            c.cap_slack = [Val::ZERO]; // 151 - Ba - Bb - 49 < 0
-            let sig = reround(c, 3, 26); // X = 2 · (P >> 24) + sticky
+            (c.round.capped, c.round.folded) = (Val::ONE, Val::ONE);
+            range::fill(&mut c.round.fold_slack, 24);
+            c.round.cap_slack = [Val::ZERO]; // 151 - Ba - Bb - 49 < 0
+            let sig = reround(&mut c.round, 3, 26); // X = 2 · (P >> 24) + sticky
             c.out = Val::from_u64(sig);
         }),
         (Gadget::Fp32Mul, 0x3F80_0001, 0x3F80_0001, "a folded rounding at t = 0 for (1 + 2^-23)^2", Breaks::Row, |row| {
             let c = mul_cols(row);
-            c.folded = Val::ONE;
-            c.fold_slack = [Val::ZERO]; // t - 2 < 0
-            let sig = reround(c, (1 << 23) + 3, 0); // the sticky bit as the last kept bit
+            c.round.folded = Val::ONE;
+            c.round.fold_slack = [Val::ZERO]; // t - 2 < 0
+            let sig = reround(&mut c.round, (1 << 23) + 3, 0); // the sticky bit as the last kept bit
             c.out = Val::from_u64((126 << 23) + sig);
         }),
         (Gadget::Fp32Mul, 0x0000_0003, 0x3E2A_AAAB, "sticky 0 for (2^25 + 1) · 2^-175: 0 instead of 2^-149", Breaks::Row, |row| {
             let c = mul_cols(row);
-            (c.sticky, c.sticky_inv) = (Val::ZERO, Val::ZERO);
-            let sig = reround(c, 4, 3); // a tie, to even
+            (c.round.sticky, c.round.sticky_inv) = (Val::ZERO, Val::ZERO);
+            let sig = reround(&mut c.round, 4, 3); // a tie, to even
             c.out = Val::from_u64(sig);
         }),
         (Gadget::Fp32Mul, 0x7F80_0000, 0x0000_0000, "+inf for inf · 0", Breaks::Row, |row| {
@@ -714,6 +713,15 @@ fn wrong_cases_rejected() {
             c.biased_max = [Val::ZERO]; // 254 - 255 < 0
             c.out = Val::from_u16(epilogue::fill(&mut c.cast, (255 << 23) | (260_096 << 5)));
         }),
+        (Gadget::Bf16Add, 0x0000, 0x8000, "-0 for +0 + -0: P = 0 claimed non-zero, -0 as the big operand", Breaks::Row, |row| {
+            let c: &mut Bf16AddCols<Val> = view_mut(row);
+            (c.swap, c.big_sign) = (Val::ONE, Val::ONE);
+            (c.nz, c.low) = (Val::ONE, Val::ONE); // lead = 0
+            (c.z, c.pz) = (Val::from_u32(11), Val::from_u32(1 << 11)); // biased 1
+            (c.frac, c.of) = ([Val::ZERO; 2], Val::ZERO);
+            (c.biased_min, c.biased_max) = ([Val::ZERO], [Val::ZERO]);
+            c.out = Val::from_u16(epilogue::fill(&mut c.cast, 0x8000_0000));
+        }),
         (Gadget::Bf16Add, 0x7F80, 0xFF80, "+inf for inf - inf", Breaks::Row, |row| {
             let c: &mut Bf16AddCols<Val> = view_mut(row);
             c.invalid = Val::ZERO;
@@ -733,8 +741,8 @@ fn wrong_cases_rejected() {
         }),
         (Gadget::Bf16Mul, 0x7F00, 0x3FC0, "BF16 +inf for the product 1.5 · 2^127", Breaks::Row, |row| {
             let r: &mut ProductCols<Val> = view_mut(row);
-            r.mul.of = Val::ONE;
-            (r.mul.biased_min, r.mul.biased_max) = ([Val::ZERO], [Val::ZERO]); // e - 254 < 0
+            r.mul.round.of = Val::ONE;
+            (r.mul.round.biased_min, r.mul.round.biased_max) = ([Val::ZERO], [Val::ZERO]); // e - 254 < 0
             r.mul.out = Val::from_u32(0x7F80_0000);
             epilogue::fill(&mut r.cast, 0x7F80_0000);
         }),
@@ -765,24 +773,30 @@ fn both_roundings_agree() {
     let (a, b) = (0x1E40_0001u32, 0x1F7F_FFFFu32);
     let mut trace = g.trace(&[(a, b)]);
     let c = mul_cols(&mut trace.values[..g.width()]);
-    assert_eq!((u(c.folded), u(c.shift), u(c.sub)), (1, 6, 1), "the witness folds at s = 29");
+    assert_eq!((u(c.round.folded), u(c.round.shift), u(c.round.sub)), (1, 6, 1), "the witness folds at s = 29");
     let out = c.out;
-    c.folded = Val::ZERO;
-    c.fold_slack = [Val::ZERO];
-    let sig = reround(c, 0xC0_0001 * 0xFF_FFFF, 29);
+    c.round.folded = Val::ZERO;
+    c.round.fold_slack = [Val::ZERO];
+    let sig = reround(&mut c.round, 0xC0_0001 * 0xFF_FFFF, 29);
     assert_eq!(Val::from_u64(sig), out);
     assert_eq!(check(g, trace), (vec![], true));
 }
 
-/// Every constraint of the product, the residual add, the FP32 gadgets and RMSNorm has
-/// degree at most 3 (`max_constraint_degree` of the AIRs).
+/// Every constraint of the product, the residual add, the FP32 gadgets, RMSNorm (and
+/// QK-norm), RoPE and FlashAttention's scores, state, probabilities, value blocks and final
+/// division has degree at most 3 (`max_constraint_degree` of the AIRs).
 #[test]
 fn constraint_degrees() {
     use p3_batch_stark::symbolic::get_max_constraint_degree;
     use p3_lookup::{InteractionSymbolicBuilder, LogUpGadget};
     use p3_uni_stark::AirLayout;
+    use poc_zk::fa2::{ValueAir, ValueBlock, scale_log2, score_air};
+    use poc_zk::fa2_norm::{Head, NormAir};
+    use poc_zk::fa2_soft::{Key, SoftAir};
+    use poc_zk::fa2_state::{StateAir, Tile};
     use poc_zk::poc::{Kind, PocAir, PointAir};
     use poc_zk::rmsnorm::HiddenRmsNormAir;
+    use poc_zk::rope::{RopeAir, RopeElement};
     use poc_zk::stark::Challenge;
 
     fn degree<A: BaseAir<Val> + Air<InteractionSymbolicBuilder<Val, Challenge>>>(air: &A, h: usize) -> usize {
@@ -794,7 +808,14 @@ fn constraint_degrees() {
     for (name, air) in [
         ("mul", PocAir::Point(PointAir { kind: Kind::Mul, n: 64 })),
         ("res", PocAir::Point(PointAir { kind: Kind::Add, n: 64 })),
-        ("rms", PocAir::Rms(HiddenRmsNormAir { h: 2560 })),
+        ("rms", PocAir::Rms(HiddenRmsNormAir { h: 2560, weights: vec![0] })),
+        ("qk_norm", PocAir::Rms(HiddenRmsNormAir { h: 128, weights: vec![0, 1] })),
+        ("rope", PocAir::Rope(RopeAir { d: 128, elements: vec![RopeElement { stream: 1, j: 3, cos: 0x3F80, sin: 0 }] })),
+        ("fa2_score", PocAir::KWalk(score_air(128, &[(1, 2)]))),
+        ("fa2_state", PocAir::State(StateAir { c: scale_log2(128), tiles: vec![Tile::new(32, 98, 3, 0)] })),
+        ("fa2_soft", PocAir::Soft(SoftAir { c: scale_log2(128), keys: vec![Key::new(32, 98, 3, 0)] })),
+        ("fa2_value", PocAir::Value(ValueAir { d: 128, blocks: vec![ValueBlock::new(32, 8, 98, 3, 0)] })),
+        ("fa2_norm", PocAir::Norm(NormAir { d: 128, heads: vec![Head::new(32, 98, 3)] })),
     ] {
         let d = degree(&air, air.height());
         println!("{name}: degree {d}, {} columns", BaseAir::<Val>::width(&air));

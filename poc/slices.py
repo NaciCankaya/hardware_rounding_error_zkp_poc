@@ -5,6 +5,7 @@ Three commitments, all keyed BLAKE3 (poc/b3commit.py; W row -> tensor -> model, 
   R1  round one, per sequence: token ids, last-layer hidden state, and every token's FA2 key and
       value rows per layer (one leaf per token and KV head)
   R2  round two, per challenged token: every interior value of that token's forward pass
+      (a layer-0 spot check's token: what its layer 0 computes for its key and value rows, l0_groups)
 Leaves are the logical view; an opening is the 1024-byte chunks that hold the leaves.
 
 An *element* is the smallest unit that gets its own proof.  It has committed inputs (ranges of
@@ -147,6 +148,13 @@ def r2_groups(d, t, kv_rows=False):
     g["final_norm"] = (1, U2, d.hidden)
     g["logits"] = (d.vocab, U2, 1)
     return g
+
+
+def l0_groups(d):
+    """A layer-0 spot check's commitment (poc/layer0.py), in R2's place: R2's groups that its token's layer-0 key and
+    value rows are computed through."""
+    return {"embed": (1, U2, d.hidden), "L0/rms1": (1, U2, d.hidden), "L0/k_proj": (d.kv_dim, U2, 1),
+            "L0/k_norm": (d.kv_heads, U2, d.head_dim)}
 
 
 # ============================================================
@@ -305,20 +313,22 @@ class Token:
     """Public description of one challenged token's forward pass: its elements, what each reads
     and writes, and how to recompute it.  Shared by prover and verifier."""
 
-    def __init__(self, dims, M, t, cos_bits, sin_bits, r1_kv=True, ctx=0):
+    def __init__(self, dims, M, t, cos_bits, sin_bits, r1_kv=True, ctx=0, layer0=False):
         """M: tokens in this request's forward pass; t: absolute position of the challenged token.
         ctx: tokens of an earlier request already in the KV cache (positions 0..ctx-1, committed in R0 by
-        that request's round one); this request covers positions ctx..ctx+M-1."""
-        assert ctx % BLOCK == 0 and (r1_kv or not ctx) and ctx <= t < ctx + M
-        self.d, self.M, self.t, self.m, self.ctx = dims, M, t, t + 1, ctx
+        that request's round one); this request covers positions ctx..ctx+M-1.
+        layer0: the token of a layer-0 spot check, whose "R2" is the check's commitment (l0_groups)."""
+        assert ctx % BLOCK == 0 and (r1_kv or not ctx) and ctx <= t < ctx + M and (not layer0 or (r1_kv and not ctx))
+        self.d, self.M, self.t, self.m, self.ctx, self.layer0 = dims, M, t, t + 1, ctx, layer0
         self.cos, self.sin = np.asarray(cos_bits, U2), np.asarray(sin_bits, U2)
         self.c = dims.scale_log2
         self.r1_kv, self.kv = r1_kv, ("R1" if r1_kv else "R2")      # tree holding the key/value rows
-        self.groups = {"W": w_groups(dims), "R1": r1_groups(dims, M, r1_kv), "R2": r2_groups(dims, t, not r1_kv)}
+        self.groups = {"W": w_groups(dims), "R1": r1_groups(dims, M, r1_kv),
+                       "R2": l0_groups(dims) if layer0 else r2_groups(dims, t, not r1_kv)}
         if ctx:
             self.groups["R0"] = r1_groups(dims, ctx)
         self.layouts = {"W": BC.groups_layout("W", dims), "R1": R1.Layout(dims, M, r1_kv),
-                        "R2": BC.groups_layout("R2", dims, t, not r1_kv)}
+                        "R2": BC.groups_layout("L0", dims) if layer0 else BC.groups_layout("R2", dims, t, not r1_kv)}
         if ctx:
             self.layouts["R0"] = R1.Layout(dims, ctx)
 
@@ -413,11 +423,12 @@ class Token:
         return (self.kv, group, start - self.ctx, count)
 
     def inputs(self, s, aux=None):
-        """Leaf ranges the element reads: [(tree, group, start, count)]."""
+        """Leaf ranges the element reads: [(tree, group, start, count)].  The embedding row is the token id's (aux),
+        which only the prover knows: None without it."""
         d, t, m, k = self.d, self.t, self.m, s[0]
         D = d.head_dim
         if k == "embed":
-            return [("R1", "tokens", t - self.ctx, 1), ("W", "embed.w", int(aux["token_id"]), 1)]
+            return [("R1", "tokens", t - self.ctx, 1), ("W", "embed.w", None if aux is None else int(aux["token_id"]), 1)]
         if k == "rms":
             _, l, which = s
             x = (("R2", "embed", 0, 1) if l == 0 else self._whole("R2", f"L{l - 1}/res2")) if which == 1 \
@@ -427,8 +438,8 @@ class Token:
             return [("R1", "hidden", t - self.ctx, 1), ("W", "norm.w", 0, 1)]
         if k == "gemm":
             _, l, proj, n = s
-            x = {"o": self._whole("R2", f"L{l}/fa2_out"), "down": self._whole("R2", f"L{l}/mul"),
-                 "gate": ("R2", f"L{l}/rms2", 0, 1), "up": ("R2", f"L{l}/rms2", 0, 1)}.get(proj, ("R2", f"L{l}/rms1", 0, 1))
+            x = self._whole("R2", f"L{l}/fa2_out") if proj == "o" else self._whole("R2", f"L{l}/mul") if proj == "down" \
+                else ("R2", f"L{l}/rms2", 0, 1) if proj in ("gate", "up") else ("R2", f"L{l}/rms1", 0, 1)
             return [x, ("W", f"L{l}/{proj}.w", n, 1)]
         if k == "lm_head":
             return [("R2", "final_norm", 0, 1), ("W", "embed.w", s[1], 1)]
@@ -487,7 +498,7 @@ class Token:
         range, padding dropped).  Returns the output values in the output group's dtype."""
         d, m, k, c = self.d, self.m, s[0], self.c
         if k == "embed":
-            assert int(v[0][0]) == int(aux["token_id"]), "token id does not match the opened embedding row"
+            assert int(v[0].reshape(-1)[0]) == int(aux["token_id"]), "token id does not match the opened embedding row"
             return v[1].reshape(-1)
         if k == "rms":
             return rmsnorm(E, v[0].reshape(-1), v[1].reshape(-1), d.eps, self.M)

@@ -1,13 +1,18 @@
 //! Decoding the operands and the accumulator: a bit pattern -> `(sign, exp, sig)`.
 //!
-//! The GEMM covers every input, as the emulator (`emulator/tc_emulator.py`) decodes it:
+//! The block FMA covers every input, as the emulator (`emulator/tc_emulator.py`) decodes it:
 //!   * BF16, `extract_parts`: biased 0 gives exponent -126 and the significand the 7 stored
 //!     bits, without a leading 1 (0 for ±0); biased 255 gives exponent 128 and again the
 //!     stored bits (0 for ±inf, whose products therefore count as zero; 1..127 for NaN);
 //!     otherwise exponent biased - 127 and the significand with the leading 1.
-//!   * FP32 accumulator, `fp32_parts`: as `decode_fp32`, and ±inf (biased 255, fraction 0)
-//!     with significand 0, a zero term. A block FMA's accumulator is the K-walk's +0 or a
-//!     result of `fixed_to_fp32_trunc`, which is never subnormal or NaN; those stay rejected.
+//!   * FP32 accumulator, `fp32_parts`, the same at FP32 width: biased 0 gives exponent -126
+//!     and the stored fraction (0 for ±0, a zero term; the emulator's -150 is never used);
+//!     biased 255 exponent 128 and again the fraction (0 for ±inf, a zero term; a NaN's
+//!     fraction, a term without the leading 1); otherwise biased - 127 and the fraction with
+//!     the leading 1. A K-walk's accumulator is +0 or a result of `fixed_to_fp32_trunc`,
+//!     never subnormal or NaN; FlashAttention's value accumulator (`fa2.rs`) can be either:
+//!     a committed accumulator is any pattern, and its product with the rescale factor can be
+//!     subnormal, or the default NaN of inf · 0.
 //!
 //! The product, the residual add, RMSNorm and the FP32 operands of `fp32.rs` cover every
 //! pattern too (RMSNorm rejects NaN), decoded as `extract_parts` does (`eval_operand` for
@@ -24,22 +29,21 @@
 //!
 //! FP32 accumulator, constraints: the pattern is committed as its three fields, the sign
 //! bit, the biased exponent and the stored fraction, and the pattern is their weighted sum.
-//! The fraction is range-checked exactly (16-bit limbs, `range.rs`), and the checks on the
-//! biased exponent accept exactly the patterns `decode_fp32` accepts and ±inf (`eval_acc`).
-//! These bounds make the fields those of the pattern: the fraction below 2^23, the biased
-//! exponent below 2^8, the sign a bit.
+//! The fraction is range-checked exactly (16-bit limbs, `range.rs`), and the biased exponent
+//! is 0, 255 or in [1, 254] (`eval_acc`). These bounds make the fields those of the
+//! pattern: the fraction below 2^23, the biased exponent below 2^8, the sign a bit.
 //!
-//! `exp` is an expression, `biased - 127` (BF16: `exp + 127` is the table's column). For a
-//! zero it is -127 (FP32; emulator: -150) or -126 (BF16, `extract_parts`), for ±inf 128.
-//! It is never used for those: every use of an exponent is gated by the term being
-//! non-zero, i.e. by a non-zero significand.
+//! `exp` is an expression: `biased - 127`, or -126 for biased 0 (BF16: `exp + 127` is the
+//! table's column). For a zero it is -126 (emulator, FP32: -150), for ±inf 128. It is never
+//! used for those: every use of an exponent is gated by the term being non-zero, i.e. by a
+//! non-zero significand.
 
 use p3_air::AirBuilder;
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_lookup::{Count, InteractionBuilder};
 
 use crate::gadgets::fill::nonzero;
-use crate::gadgets::{is_nonzero, not};
+use crate::gadgets::is_nonzero;
 use crate::range::{self, checked_value, num_limbs, range_check};
 use crate::table::BF16;
 
@@ -56,8 +60,8 @@ pub struct Decoded<E> {
     /// Unbiased exponent (unused for a zero significand).
     pub exp: E,
     /// Significand: 8 bits for BF16, 24 for FP32, with the implicit leading 1 of a normal
-    /// number; the stored BF16 bits for biased 0 or 255 (`extract_parts`); 0 for a zero
-    /// and ±inf.
+    /// number; the stored fraction for biased 0 or 255 (BF16's 7 bits, `extract_parts`;
+    /// FP32's 23, `fp32_parts` and `eval_operand`); 0 for a zero and ±inf.
     pub sig: E,
 }
 
@@ -85,14 +89,16 @@ pub struct Fp32Cols<T> {
     /// Bits 0..23 of the input pattern, in 16-bit limbs. **Reference value** (`fp32_parts`'
     /// `frac`).
     pub frac: [T; num_limbs(FP32_MANT_BITS)],
-    /// 1 iff the biased exponent is non-zero, i.e. the accumulator is not ±0.
-    /// **Proof helper** (`fp32_parts`' `biased == 0` test).
+    /// 1 iff the biased exponent is non-zero, i.e. the accumulator is neither ±0 nor
+    /// subnormal. **Proof helper** (`fp32_parts`' `biased == 0` test).
     pub nz: T,
     /// 1 / biased exponent, or anything if it is 0. **Proof helper** for `nz`.
     pub nz_inv: T,
-    /// `biased - 1` (0 for a zero), one 16-bit limb. **Proof helper**: proves `biased >= 1`.
+    /// `biased - 1` (0 for biased 0 and 255), one 16-bit limb. **Proof helper**: proves
+    /// `biased >= 1` for a normal number.
     pub above_min: [T; 1],
-    /// `254 - biased` (0 for a zero), one 16-bit limb. **Proof helper**: excludes inf/NaN.
+    /// `254 - biased` (0 for biased 0 and 255), one 16-bit limb. **Proof helper**: proves
+    /// `biased <= 254` for a normal number.
     pub below_max: [T; 1],
 }
 
@@ -103,15 +109,14 @@ impl<T: Copy> Fp32Cols<T> {
     }
 }
 
-/// The block FMA's accumulator `acc_in`: ±0, a normal number or ±inf. The columns of
-/// `Fp32Cols`, with `above_min` and `below_max` 0 for ±inf as for a zero, and a flag for
-/// ±inf.
+/// The block FMA's accumulator `acc_in`, every pattern. The columns of `Fp32Cols`, and a
+/// flag for the biased exponent 255.
 #[repr(C)]
 pub struct AccCols<T> {
     pub fp32: Fp32Cols<T>,
-    /// 1 iff the accumulator is ±inf: biased exponent 255, fraction 0. **Proof helper**
-    /// (the emulator's `biased == 255` branch of `fp32_parts`).
-    pub inf: T,
+    /// 1 iff the biased exponent is 255: ±inf or NaN. **Proof helper** (the emulator's
+    /// `biased == 255` branch of `fp32_parts`).
+    pub top: T,
 }
 
 /// The class of a decoded value: whether it is finite and whether its significand is 0.
@@ -144,6 +149,11 @@ impl<T: Copy> OperandCols<T> {
     /// The columns that make up the pattern (`operand_pattern`).
     pub fn pattern_columns(&self) -> Vec<T> {
         vec![self.hi.pattern, self.lo[0]]
+    }
+
+    /// The pattern's halves [lo, hi], as `hidden::BUS` carries an FP32 value.
+    pub fn halves(&self) -> [T; 2] {
+        [self.lo[0], self.hi.pattern]
     }
 }
 
@@ -187,33 +197,32 @@ pub fn eval_operand<AB: InteractionBuilder>(builder: &mut AB, c: &OperandCols<AB
     (operand_pattern::<AB>(c), Decoded { sign: hi.sign, exp: hi.exp, sig })
 }
 
-/// The emulator's `fp32_parts(acc)` for an accumulator that is ±0, normal or ±inf.
-/// Returns the bit pattern and the decoded value.
+/// The emulator's `fp32_parts(acc)`, every pattern. Returns the bit pattern and the
+/// decoded value.
 ///
-/// The three cases exclude each other and leave nothing else: `nz = 0` is biased 0 with
-/// fraction 0; `inf` is biased 255 with fraction 0 (and then `nz = 1`, as biased != 0);
-/// otherwise `nz - inf = 1` and 1 <= biased <= 254 (two limbs whose sum is 253, no
-/// wrap-around). So subnormals and NaN are rejected and the biased exponent lies below 2^8.
+/// The three cases exclude each other and leave nothing else: `nz = 0` is biased 0; `top`
+/// is biased 255 (and then `nz = 1`, as biased != 0); otherwise `nz - top = 1` and
+/// 1 <= biased <= 254 (two limbs whose sum is 253, no wrap-around). So the biased exponent
+/// lies below 2^8, and `top` is not the prover's choice.
 pub fn eval_acc<AB: InteractionBuilder>(builder: &mut AB, c: &AccCols<AB::Var>) -> (AB::Expr, Decoded<AB::Expr>) {
     let f = &c.fp32;
     builder.assert_bool(f.sign);
     let frac = checked_value::<AB>(builder, &f.frac, FP32_MANT_BITS);
     let biased: AB::Expr = f.biased.into();
 
-    // if biased == 0: zero, and a non-zero fraction would be a subnormal (never a result)
+    // if biased == 0: exp = -126, sig = frac (±0, or a subnormal)
     is_nonzero::<AB>(builder, biased.clone(), f.nz, f.nz_inv);
-    builder.when(not::<AB>(f.nz)).assert_zero(frac.clone());
-    // elif biased == 255: inf, sig = frac = 0 (NaN is never a result)
-    builder.assert_bool(c.inf);
-    builder.when(c.inf).assert_eq(biased.clone(), AB::Expr::from_u64(255));
-    builder.when(c.inf).assert_zero(frac.clone());
-    // else 1 <= biased <= 254
-    let normal = AB::Expr::from(f.nz) - c.inf;
+    // elif biased == 255: exp = 128, sig = frac (±inf, or a NaN)
+    builder.assert_bool(c.top);
+    builder.when(c.top).assert_eq(biased.clone(), AB::Expr::from_u64(255));
+    // else 1 <= biased <= 254: exp = biased - 127, sig = frac | 0x800000
+    let normal = AB::Expr::from(f.nz) - c.top;
     range_check::<AB>(builder, (biased.clone() - AB::Expr::ONE) * normal.clone(), &f.above_min, EXP_DIFF_BITS);
     range_check::<AB>(builder, (AB::Expr::from_u64(254) - biased.clone()) * normal.clone(), &f.below_max, EXP_DIFF_BITS);
 
-    let sig = AB::Expr::from_u64(1 << FP32_MANT_BITS) * normal + frac; // frac | 0x800000, or 0
-    (fp32_pattern::<AB>(f), Decoded { sign: f.sign.into(), exp: biased - AB::Expr::from_u64(127), sig })
+    let sig = AB::Expr::from_u64(1 << FP32_MANT_BITS) * normal + frac;
+    let exp = biased - AB::Expr::from_u64(126) - f.nz;
+    (fp32_pattern::<AB>(f), Decoded { sign: f.sign.into(), exp, sig })
 }
 
 // ---------------------------------------------------------------- witness
@@ -233,30 +242,18 @@ pub fn extract_parts(bits: u16) -> (i64, i64, i64) {
     }
 }
 
-/// The emulator's `fp32_parts` of ±0 or a normal accumulator. Zero: exponent -127 (unused).
-pub fn decode_fp32(bits: u32) -> Result<(i64, i64, i64), OutOfScope> {
+/// The emulator's `fp32_parts` of an accumulator, every pattern: (sign, exp, sig). Biased 0
+/// gives exponent -126 (unused for ±0), biased 255 exponent 128, both with the fraction as
+/// the significand.
+pub fn fp32_parts(bits: u32) -> (i64, i64, i64) {
     let sign = (bits >> 31) as i64;
     let biased = ((bits >> 23) & 0xFF) as i64;
     let frac = (bits & 0x7F_FFFF) as i64;
-    if biased == 0 {
-        if frac != 0 {
-            return Err(OutOfScope(format!("subnormal FP32 accumulator {bits:#010x}")));
-        }
-        return Ok((sign, -127, 0));
+    match biased {
+        0 => (sign, -126, frac),
+        0xFF => (sign, 128, frac),
+        _ => (sign, biased - 127, frac | 0x80_0000),
     }
-    if biased == 0xFF {
-        return Err(OutOfScope(format!("inf/NaN FP32 accumulator {bits:#010x}")));
-    }
-    Ok((sign, biased - 127, frac | 0x80_0000))
-}
-
-/// The emulator's `fp32_parts` of an accumulator, with the scope check: ±0 (exponent -127,
-/// unused), normal, or ±inf (exponent 128, significand 0).
-pub fn fp32_parts(bits: u32) -> Result<(i64, i64, i64), OutOfScope> {
-    if bits & 0x7FFF_FFFF == 0x7F80_0000 {
-        return Ok(((bits >> 31) as i64, 128, 0));
-    }
-    decode_fp32(bits)
 }
 
 /// The `Bf16` table's entry of any pattern: (pattern, sign, exp + 127, sig) of
@@ -291,11 +288,10 @@ pub fn fill_operand<F: Field>(c: &mut OperandCols<F>, bits: u32) -> (i64, i64, i
 }
 
 /// Fills the columns of the accumulator and returns its decoded (sign, exp, sig).
-pub fn fill_acc<F: Field>(c: &mut AccCols<F>, bits: u32) -> Result<(i64, i64, i64), OutOfScope> {
-    let decoded = fp32_parts(bits)?;
-    let inf = decoded.1 == 128;
+pub fn fill_acc<F: Field>(c: &mut AccCols<F>, bits: u32) -> (i64, i64, i64) {
     let biased = ((bits >> 23) & 0xFF) as i64;
-    let normal = (biased != 0 && !inf) as i64;
+    let top = biased == 0xFF;
+    let normal = (biased != 0 && !top) as i64;
     let f = &mut c.fp32;
     f.sign = F::from_u32(bits >> 31);
     f.biased = F::from_i64(biased);
@@ -303,6 +299,6 @@ pub fn fill_acc<F: Field>(c: &mut AccCols<F>, bits: u32) -> Result<(i64, i64, i6
     (f.nz, f.nz_inv) = nonzero(biased);
     range::fill(&mut f.above_min, (biased - 1) * normal);
     range::fill(&mut f.below_max, (254 - biased) * normal);
-    c.inf = F::from_bool(inf);
-    Ok(decoded)
+    c.top = F::from_bool(top);
+    fp32_parts(bits)
 }

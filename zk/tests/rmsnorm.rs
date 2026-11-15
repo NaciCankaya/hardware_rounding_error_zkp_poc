@@ -3,9 +3,11 @@
 //! (PyTorch's reduction tree, MUFU.RSQ from the H100's tables): subnormal x, squares that are
 //! subnormal, round at 2^-149 or underflow, sums that overflow from finite squares, v = eps
 //! and v = +inf (r = +0), an infinite x (the default NaN there, zeros elsewhere), weights that
-//! are ±0, subnormal, huge or ±inf, and outputs that are subnormal, overflow or tie. The
-//! witness reproduces every intermediate, the AIR accepts the vectors and proofs of them
-//! verify; a wrong output, a wrong case of MUFU.RSQ and a NaN input are rejected.
+//! are ±0, subnormal, huge or ±inf, and outputs that are subnormal, overflow or tie; and
+//! QK-norm's head rows of 128 values, q's and k's, several in one statement. The witness
+//! reproduces every intermediate, the AIR accepts the vectors and proofs of them verify; a
+//! wrong output, a wrong case of MUFU.RSQ, a NaN input, and rows of one statement that share
+//! their r or their sums of squares are rejected.
 
 mod common;
 
@@ -17,14 +19,14 @@ use p3_air::{Air, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_lookup::InteractionBuilder;
 use p3_matrix::dense::RowMajorMatrix;
-use poc_zk::b3tree;
 use poc_zk::cols::{view, view_mut};
 use poc_zk::decode;
 use poc_zk::epilogue::{self, EpilogueCols};
 use poc_zk::fp32;
-use poc_zk::job;
-use poc_zk::mufu::{self, RsqCols};
-use poc_zk::poc::{self, Error, Op, Opened, QWEN3_4B, Statement};
+use poc_zk::layout::Tree;
+use poc_zk::mufu::{self, RomCols, RsqCols};
+use poc_zk::plan::{Commitment, Opened};
+use poc_zk::poc::{self, Error, Op, QWEN3_4B, Statement, Token};
 use poc_zk::range;
 use poc_zk::rmsnorm::{self, NUM_COLS, RmsNormCols};
 use poc_zk::stark::{self, HIDDEN_FRI, Val};
@@ -42,6 +44,32 @@ struct Vectors {
     weights: Vec<String>,
     rows: Vec<Row>,
     rsq: Rsq,
+    qk: Qk,
+}
+
+/// QK-norm's head rows: q's (which 0) and k's (1), each normalised with its weight vector.
+#[derive(Deserialize)]
+struct Qk {
+    h: usize,
+    /// q's and k's heads: n_outputs is the tokens times these.
+    heads: [usize; 2],
+    mean_factor: u32,
+    weights: Vec<String>,
+    rows: Vec<QkRow>,
+}
+
+#[derive(Deserialize)]
+struct QkRow {
+    name: String,
+    which: usize,
+    x: String,
+    squares: String,
+    total: u32,
+    var: u32,
+    v: u32,
+    r: u32,
+    normed: String,
+    y: String,
 }
 
 /// One row: its inputs (x, and w by index), the intermediates and the outputs, hex.
@@ -69,14 +97,6 @@ struct Rsq {
 fn vectors() -> &'static Vectors {
     static V: OnceLock<Vectors> = OnceLock::new();
     V.get_or_init(|| serde_json::from_str(include_str!("rmsnorm_vectors.json")).unwrap())
-}
-
-fn hex16(s: &str) -> Vec<u16> {
-    (0..s.len()).step_by(4).map(|i| u16::from_str_radix(&s[i..i + 4], 16).unwrap()).collect()
-}
-
-fn hex32(s: &str) -> Vec<u32> {
-    (0..s.len()).step_by(8).map(|i| u32::from_str_radix(&s[i..i + 8], 16).unwrap()).collect()
 }
 
 impl Row {
@@ -111,10 +131,10 @@ fn rows_of(trace: &RowMajorMatrix<Val>) -> Vec<&RmsNormCols<Val>> {
     trace.values.chunks(NUM_COLS).map(view).collect()
 }
 
-/// The intermediates of a trace: the squares, total, var, v, r and normed.
-fn intermediates(trace: &RowMajorMatrix<Val>, h: usize) -> (Vec<u32>, [u32; 4], Vec<u16>) {
+/// The intermediates of block c of a trace: the squares, total, var, v, r and normed.
+fn intermediates(trace: &RowMajorMatrix<Val>, h: usize, c: usize) -> (Vec<u32>, [u32; 4], Vec<u16>) {
     let roles = rmsnorm::roles(h);
-    let rows = rows_of(trace);
+    let rows = &rows_of(trace)[roles.len() * c..];
     let (mut squares, mut normed) = (vec![0; h], vec![0; h]);
     for (t, role) in roles.iter().enumerate() {
         if let Some(j) = role.element {
@@ -131,21 +151,13 @@ fn intermediates(trace: &RowMajorMatrix<Val>, h: usize) -> (Vec<u32>, [u32; 4], 
 
 /// The RMSNorm statement of x and w with the committed output y, and its openings.
 fn statement(x: &[u16], w: &[u16], y: &[u16]) -> (Statement, Opened) {
-    let st = Statement {
-        dims: QWEN3_4B,
-        tokens: vectors().tokens,
-        layer: 0,
-        op: Op::Rms,
-        w_root: [0; 8],
-        w_key: b3tree::key_commitment(&key(W_KEY)),
-        r2_root: [0; 8],
-        r2_key: b3tree::key_commitment(&key(R2_KEY)),
-    };
-    let data = Data { r2: vec![x.to_vec(), y.to_vec()], rows: [(0, w.to_vec())].into() };
-    let c = commit(&st, &data);
-    let st = with_roots(&st, &c);
-    let o = job::opened(&st, &parse(&openings(&st, &c))).unwrap();
-    (st, o)
+    let st = Statement { token: token(&QWEN3_4B, vectors().tokens), ..common::statement(QWEN3_4B, Op::Rms(2), Some(0), vec![vec![]]) };
+    let uses = st.uses().concat();
+    let mut data = Data::random(st.layouts(), &uses);
+    for (u, values) in uses.iter().zip([x, w, y]) {
+        data.set(u, values);
+    }
+    opened(&st, &data)
 }
 
 /// The failing rows of the statement's AIRs with this RMSNorm trace (the openings' own),
@@ -173,8 +185,8 @@ fn vectors_reproduced() {
     let mut count = |what: &'static str, yes: bool| *seen.entry(what).or_default() += yes as usize;
     for r in &v.rows {
         let (x, w) = (r.x(), r.w());
-        let wit = rmsnorm::trace::<Val>(&x, &w).unwrap_or_else(|e| panic!("{}: {}", r.name, e.0));
-        let (squares, [total, var, vv, rr], normed) = intermediates(&wit.trace, v.h);
+        let wit = rmsnorm::trace::<Val>(&[(&x, &w)]).unwrap_or_else(|e| panic!("{}: {}", r.name, e.0));
+        let (squares, [total, var, vv, rr], normed) = intermediates(&wit.trace, v.h, 0);
         let want_sq = hex32(&r.squares);
         if let Some(j) = (0..v.h).find(|&j| squares[j] != want_sq[j]) {
             panic!("{}: x[{j}] = {:#06x}: square {:#010x}, numpy {:#010x}", r.name, x[j], squares[j], want_sq[j]);
@@ -201,15 +213,15 @@ fn vectors_reproduced() {
                 continue;
             }
             let (sq, sc, wt) = (&c.square, &c.scale, &c.weight);
-            count("square: subnormal", u(sq.sub) == 1 && u(sq.out) != 0);
+            count("square: subnormal", u(sq.round.sub) == 1 && u(sq.out) != 0);
             count("square: underflow to 0", u(sq.nz) == 1 && u(sq.out) == 0);
-            count("square: overflow", u(sq.of) == 1);
+            count("square: overflow", u(sq.round.of) == 1);
             count("square: inf", u(sq.fin) == 0);
             count("sum: subnormal", u(c.add.low) == 1);
             count("sum: overflow", u(c.add.of) == 1 && u(c.add.a.class.fin) * u(c.add.b.class.fin) == 1);
             count("sum: +inf operand", u(c.add.of) == 1 && u(c.add.a.class.fin) * u(c.add.b.class.fin) == 0);
-            count("x·r: subnormal", u(sc.sub) == 1 && u(sc.out) & 0x7FFF_FFFF != 0);
-            count("x·r: underflow to ±0", u(sc.sub) == 1 && u(sc.out) & 0x7FFF_FFFF == 0);
+            count("x·r: subnormal", u(sc.round.sub) == 1 && u(sc.out) & 0x7FFF_FFFF != 0);
+            count("x·r: underflow to ±0", u(sc.round.sub) == 1 && u(sc.out) & 0x7FFF_FFFF == 0);
             count("x·r: r = +0", u(c.r) == 0 && u(sc.fin) == 1);
             count("x·r: inf · 0", u(sc.invalid) == 1);
             count("normed: NaN", cast_value(&c.cast) == 0xFFC0);
@@ -217,14 +229,14 @@ fn vectors_reproduced() {
             count("y: NaN operand", u(wt.nan_a) == 1);
             count("y: inf · 0", u(wt.invalid) == 1);
             count("y: inf", u(wt.fin) + u(wt.invalid) + u(wt.nan_a) + u(wt.nan_b) == 0);
-            count("y: overflow", u(wt.of) == 1);
-            count("y: subnormal", u(wt.sub) == 1 && u(wt.out) & 0x7FFF_FFFF != 0);
-            count("y: underflow to ±0", u(wt.sub) == 1 && u(wt.out) & 0x7FFF_FFFF == 0);
-            count("y: BF16 rounds to inf", u(wt.of) == 0 && u(wt.fin) == 1 && cast_value(&c.cast_out) & 0x7FFF == 0x7F80);
-            count("y: tie", u(c.cast_out.lo[0]) == 0x8000 && u(wt.fin) == 1 && u(wt.of) == 0);
+            count("y: overflow", u(wt.round.of) == 1);
+            count("y: subnormal", u(wt.round.sub) == 1 && u(wt.out) & 0x7FFF_FFFF != 0);
+            count("y: underflow to ±0", u(wt.round.sub) == 1 && u(wt.out) & 0x7FFF_FFFF == 0);
+            count("y: BF16 rounds to inf", u(wt.round.of) == 0 && u(wt.fin) == 1 && cast_value(&c.cast_out) & 0x7FFF == 0x7F80);
+            count("y: tie", u(c.cast_out.lo[0]) == 0x8000 && u(wt.fin) == 1 && u(wt.round.of) == 0);
         }
         let tail = rows[roles.len() - 1];
-        count("var: subnormal", u(tail.scale.sub) == 1 && u(tail.scale.out) != 0);
+        count("var: subnormal", u(tail.scale.round.sub) == 1 && u(tail.scale.out) != 0);
         count("var: underflow to +0", u(tail.scale.nz) == 1 && u(tail.scale.out) == 0);
         count("var: +inf", u(tail.scale.fin) == 0);
         count("v = eps", vv == rmsnorm::EPS);
@@ -244,7 +256,7 @@ fn nan_out_of_scope() {
     for (in_x, nan) in [(true, 0x7FC0u16), (true, 0xFF81), (false, 0x7FC0), (false, 0xFFFF)] {
         let (mut x, mut w) = (r.x(), r.w());
         if in_x { x[100] = nan } else { w[100] = nan }
-        assert!(rmsnorm::trace::<Val>(&x, &w).is_err(), "{nan:#06x} in {}", if in_x { "x" } else { "w" });
+        assert!(rmsnorm::trace::<Val>(&[(&x, &w)]).is_err(), "{nan:#06x} in {}", if in_x { "x" } else { "w" });
         let (st, o) = statement(&x, &w, &r.y());
         assert!(matches!(poc::witness(&st, &o), Err(Error::OutOfScope(_))));
     }
@@ -278,10 +290,10 @@ impl<F: Field> BaseAir<F> for RsqAir {
 
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<F>> {
         let rom = |t: usize| {
-            let [s, c0, c1, c2] = if t < mufu::SEGMENTS { mufu::rom_entry(t) } else { [0; 4] };
-            [u64::from(t < mufu::SEGMENTS), s, c0, c1, c2]
+            let rom = RomCols::<F>::of(t, mufu::SEGMENTS, mufu::rom_entry);
+            [rom.rom, rom.entry[0], rom.entry[1], rom.entry[2], rom.entry[3]]
         };
-        Some(RowMajorMatrix::new((0..self.height).flat_map(rom).map(F::from_u64).collect(), 5))
+        Some(RowMajorMatrix::new((0..self.height).flat_map(rom).collect(), 5))
     }
 
     fn main_next_row_columns(&self) -> Vec<usize> {
@@ -304,7 +316,7 @@ where
         let (v, r) = mufu::eval::<AB>(builder, &c.rsq, AB::Expr::ONE);
         builder.assert_eq(v, c.v);
         builder.assert_eq(r, c.r);
-        mufu::eval_rom::<AB>(builder, pre[0], [pre[1], pre[2], pre[3], pre[4]], c.rom_count);
+        mufu::eval_rom::<AB>(builder, view(&pre), c.rom_count);
     }
 }
 
@@ -521,7 +533,7 @@ fn with_r(x: &[u16], w: &[u16], r: u32, tamper: impl FnOnce(&mut RsqCols<Val>)) 
     let h = x.len();
     let roles = rmsnorm::roles(h);
     let tail = roles.len() - 1;
-    let mut trace = rmsnorm::trace::<Val>(x, w).unwrap().trace;
+    let mut trace = rmsnorm::trace::<Val>(&[(x, w)]).unwrap().trace;
     let mut y = vec![0; h];
     let mut tamper = Some(tamper);
     for (t, row) in trace.values.chunks_mut(NUM_COLS).enumerate() {
@@ -567,8 +579,8 @@ fn wrong_cases_rejected() {
     // v = 64 = 4^3 (x = 8 everywhere, kk = 67, a zero mantissa): claims +inf, r = +0
     let x = vec![0x4100; vectors().h];
     let w = row("normal").w();
-    let honest = rmsnorm::trace::<Val>(&x, &w).unwrap();
-    let (_, [_, _, v, r], _) = intermediates(&honest.trace, x.len());
+    let honest = rmsnorm::trace::<Val>(&[(&x, &w)]).unwrap();
+    let (_, [_, _, v, r], _) = intermediates(&honest.trace, x.len(), 0);
     assert_eq!((v, r), (0x4280_0000, 0x3E00_0000));
     let (st, o) = statement(&x, &w, &honest.y);
     assert_eq!(check_statement(&st, &o), (vec![vec![], vec![]], true));
@@ -597,7 +609,7 @@ fn nan_rejected() {
     let r = row("normal");
     let (x, mut w) = (r.x(), r.w());
     w[100] = 0x3F80;
-    let mut wit = rmsnorm::trace::<Val>(&x, &w).unwrap();
+    let mut wit = rmsnorm::trace::<Val>(&[(&x, &w)]).unwrap();
     w[100] = 0xFF81;
     let c: &mut RmsNormCols<Val> = view_mut(&mut wit.trace.values[at(100) * NUM_COLS..(at(100) + 1) * NUM_COLS]);
     decode::fill_parts(&mut c.w, w[100]);
@@ -614,7 +626,7 @@ fn nan_rejected() {
     // would give it; the sum as for +inf
     let r = row("one +inf x");
     let (mut x, w) = (r.x(), r.w());
-    let mut wit = rmsnorm::trace::<Val>(&x, &w).unwrap();
+    let mut wit = rmsnorm::trace::<Val>(&[(&x, &w)]).unwrap();
     x[777] = 0x7FC1;
     let wide = u32::from(x[777]) << 16;
     let c: &mut RmsNormCols<Val> = view_mut(&mut wit.trace.values[at(777) * NUM_COLS..(at(777) + 1) * NUM_COLS]);
@@ -632,4 +644,169 @@ fn nan_rejected() {
     let (rows, balanced) = check_with(&st, &o, wit.trace);
     println!("x NaN: rows {rows:?}, lookups balance: {balanced}");
     assert_eq!((rows, balanced), (vec![vec![at(777)], vec![]], true), "x NaN");
+}
+
+// ---------------------------------------------------------------- QK-norm
+
+/// QK-norm's statement of head rows of the vectors, q's and k's on their heads in order, with
+/// the committed outputs, and its openings.
+fn qk_statement(rows: &[&QkRow], y: &[Vec<u16>]) -> (Statement, Opened) {
+    let qk = &vectors().qk;
+    let mut heads = [0, 0];
+    let elements = rows
+        .iter()
+        .map(|r| {
+            heads[r.which] += 1;
+            vec![r.which, heads[r.which] - 1]
+        })
+        .collect();
+    let st = Statement { token: token(&QWEN3_4B, vectors().tokens), ..common::statement(QWEN3_4B, Op::QkNorm, Some(3), elements) };
+    let uses = st.uses();
+    let mut data = Data::random(st.layouts(), &uses.concat());
+    for ((u, r), y) in uses.iter().zip(rows).zip(y) {
+        data.set(&u[0], &hex16(&r.x));
+        data.set(&u[1], &hex16(&qk.weights[r.which]));
+        data.set(&u[2], y);
+    }
+    opened(&st, &data)
+}
+
+/// QK-norm's rows, all in one trace: the witness reproduces every intermediate of each, the
+/// AIRs accept them as one statement, a proof of it verifies, and another output is rejected.
+#[test]
+fn qk_norm() {
+    let qk = &vectors().qk;
+    assert_eq!((qk.h, qk.mean_factor, qk.heads), (QWEN3_4B.head_dim, rmsnorm::mean_factor(qk.h), [QWEN3_4B.heads, QWEN3_4B.kv_heads]));
+    let rows: Vec<&QkRow> = qk.rows.iter().collect();
+    let x: Vec<Vec<u16>> = rows.iter().map(|r| hex16(&r.x)).collect();
+    let w: Vec<Vec<u16>> = qk.weights.iter().map(|w| hex16(w)).collect();
+    let pairs: Vec<(&[u16], &[u16])> = rows.iter().zip(&x).map(|(r, x)| (x.as_slice(), w[r.which].as_slice())).collect();
+    let wit = rmsnorm::trace::<Val>(&pairs).unwrap();
+    for (c, r) in rows.iter().enumerate() {
+        let got = intermediates(&wit.trace, qk.h, c);
+        assert_eq!(got, (hex32(&r.squares), [r.total, r.var, r.v, r.r], hex16(&r.normed)), "{}", r.name);
+        assert_eq!(wit.y[qk.h * c..qk.h * (c + 1)], hex16(&r.y), "{}", r.name);
+    }
+
+    let y: Vec<Vec<u16>> = rows.iter().map(|r| hex16(&r.y)).collect();
+    let (st, o) = qk_statement(&rows, &y);
+    assert_eq!(check_statement(&st, &o), (vec![vec![], vec![]], true));
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let t = Instant::now();
+    let proof = poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap();
+    println!("{} rows: prove {:.2?}, proof {:.1} MB", rows.len(), t.elapsed(), postcard::to_allocvec(&proof).unwrap().len() as f64 / 1e6);
+    poc::verify(HIDDEN_FRI, &config, &st, &proof).unwrap();
+    // another output of the infinite x's row: no witness, no accepting traces, no proof
+    let c = rows.iter().position(|r| r.name == "k: one +inf x").unwrap();
+    let mut other = y.clone();
+    other[c][17] ^= 1;
+    let (bad, o_bad) = qk_statement(&rows, &other);
+    assert!(poc::verify(HIDDEN_FRI, &config, &bad, &proof).is_err());
+    assert!(matches!(poc::witness(&bad, &o_bad), Err(Error::Relation(_))));
+    let (failing, balanced) = check_statement(&bad, &o_bad);
+    assert!(!balanced || failing.iter().any(|r| !r.is_empty()));
+}
+
+/// With fewer than 16 rows to normalise QK-norm's sum takes another tree: k's 8 heads of a
+/// single token are out of scope, q's 32 are not.
+#[test]
+fn qk_norm_scope() {
+    let zero = Commitment { root: [0; 8], key: [0; 8] };
+    let single = |which| Statement {
+        token: Token { tokens: 1, t: 0, ..token(&QWEN3_4B, 3) },
+        roots: [Tree::W, Tree::R2].map(|t| (t, zero)).into(),
+        ..common::statement(QWEN3_4B, Op::QkNorm, Some(3), vec![vec![which, 0]])
+    };
+    assert!(single(0).check().is_ok());
+    assert!(matches!(single(1).check(), Err(Error::OutOfScope(_))));
+}
+
+/// Rows `t` of an RMSNorm trace of the blocks (x, w) recomputed for r from x_j · r on (on the
+/// tail row from its var on): x_j · r, the casts and the outputs, which go into y (y_j of block
+/// c at cH + j).
+fn refill_r(trace: &mut RowMajorMatrix<Val>, blocks: &[(Vec<u16>, Vec<u16>)], t: std::ops::Range<usize>, r: u32, y: &mut [u16]) {
+    let h = blocks[0].0.len();
+    let roles = rmsnorm::roles(h);
+    for t in t {
+        let (c, role) = (t / roles.len(), roles[t % roles.len()]);
+        let row: &mut RmsNormCols<Val> = view_mut(&mut trace.values[t * NUM_COLS..(t + 1) * NUM_COLS]);
+        row.r = Val::from_u32(r);
+        let (xj, wj) = role.element.map_or((0, 0), |j| (blocks[c].0[j], blocks[c].1[j]));
+        let scaled = if role.tail { u(row.scale.out) as u32 } else { fp32::fill_mul(&mut row.scale, u32::from(xj) << 16, r).unwrap() };
+        let cast = epilogue::fill(&mut row.cast, scaled);
+        let weighted = fp32::fill_mul(&mut row.weight, u32::from(cast) << 16, u32::from(wj) << 16).unwrap();
+        let out = epilogue::fill(&mut row.cast_out, weighted);
+        if let Some(j) = role.element {
+            y[h * c + j] = out;
+        }
+    }
+}
+
+/// The ROM's counts of the n tail rows' MUFU.RSQ, counted again.
+fn recount_rom(trace: &mut RowMajorMatrix<Val>, h: usize, n: usize) {
+    let len = rmsnorm::roles(h).len();
+    let segment = |t: usize| {
+        let c: &RmsNormCols<Val> = view(&trace.values[t * NUM_COLS..(t + 1) * NUM_COLS]);
+        (64 * u(c.rsq.odd) + u(c.rsq.hi[0])) as usize
+    };
+    let segments: Vec<usize> = (1..=n).map(|c| segment(len * c - 1)).collect();
+    recount::<RmsNormCols<Val>>(trace, NUM_COLS, |c| &mut c.rom_count, segments);
+}
+
+/// Rows to normalise: (x, w) each.
+type Blocks = Vec<(Vec<u16>, Vec<u16>)>;
+
+/// QK-norm's first two head rows of the vectors: their blocks and the honest witness.
+fn two_rows() -> (Vec<&'static QkRow>, Blocks, rmsnorm::RmsNormWitness<Val>) {
+    let qk = &vectors().qk;
+    let rows: Vec<&QkRow> = qk.rows.iter().take(2).collect();
+    let blocks: Vec<(Vec<u16>, Vec<u16>)> = rows.iter().map(|r| (hex16(&r.x), hex16(&qk.weights[r.which]))).collect();
+    let pairs: Vec<(&[u16], &[u16])> = blocks.iter().map(|(x, w)| (x.as_slice(), w.as_slice())).collect();
+    let wit = rmsnorm::trace::<Val>(&pairs).unwrap();
+    assert!(rows[0].r != rows[1].r && rows[0].total != rows[1].total, "two rows alike");
+    (rows, blocks, wit)
+}
+
+/// In a trace of several rows to normalise, a prover that gives the first rows of block 1 block
+/// 0's r (with x_j · r and the outputs after it made to fit and committed) breaks the one
+/// constraint that keeps r on the rows of a block (`same`), on the last row it changes; one
+/// that swaps the tails' sums of squares between the blocks, with var, v, r and every value
+/// after them made to fit, breaks only the wire bus: each tail receives the sum under its own
+/// block's wire.
+#[test]
+fn rows_kept_apart() {
+    let h = vectors().qk.h;
+    let len = rmsnorm::roles(h).len();
+    let (rows, blocks, wit) = two_rows();
+    let y = |w: &[u16]| vec![w[..h].to_vec(), w[h..2 * h].to_vec()];
+    let check = |trace: RowMajorMatrix<Val>, out: &[u16]| {
+        let (st, o) = qk_statement(&rows, &y(out));
+        let (open, compressions) = st.openings(&o).unwrap();
+        stark::check_batch_failures(&st.airs().unwrap().0, vec![trace, open.trace(compressions)], &[vec![], vec![]])
+    };
+    let (failures, buses) = check(wit.trace.clone(), &wit.y);
+    assert!(failures.iter().all(Vec::is_empty) && buses.is_ok());
+
+    // block 1's first 70 rows with block 0's r
+    let (mut trace, mut out) = (wit.trace.clone(), wit.y.clone());
+    refill_r(&mut trace, &blocks, len..len + 70, rows[0].r, &mut out);
+    assert_ne!(out, wit.y);
+    let (failures, buses) = check(trace, &out);
+    println!("r of block 0 on block 1's first rows: failing constraints {failures:?}, buses {buses:?}");
+    assert!(failures[0].len() == 1 && failures[0][0].0 == len + 69 && failures[1].is_empty() && buses.is_ok(), "the same r on a block's rows");
+
+    // the tails' sums swapped
+    let (mut trace, mut out) = (wit.trace.clone(), wit.y.clone());
+    for (c, sumsq) in [(0, rows[1].total), (1, rows[0].total)] {
+        let tail: &mut RmsNormCols<Val> = view_mut(&mut trace.values[(len * c + len - 1) * NUM_COLS..(len * c + len) * NUM_COLS]);
+        let var = fp32::fill_mul(&mut tail.scale, sumsq, rmsnorm::mean_factor(h)).unwrap();
+        let v = fp32::fill_add(&mut tail.add, var, rmsnorm::EPS).unwrap();
+        let (r, _) = mufu::fill(&mut tail.rsq, v).unwrap();
+        assert_eq!(r, rows[1 - c].r);
+        refill_r(&mut trace, &blocks, len * c..len * (c + 1), r, &mut out);
+    }
+    recount_rom(&mut trace, h, 2);
+    let (failures, buses) = check(trace, &out);
+    println!("the tails' sums swapped: failing constraints {failures:?}, buses {buses:?}");
+    assert!(failures.iter().all(Vec::is_empty) && buses.is_err_and(|e| e.contains("rmsnorm wires")), "the tails' sums swapped");
 }

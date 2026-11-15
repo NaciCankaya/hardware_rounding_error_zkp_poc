@@ -1,4 +1,4 @@
-//! The prover and verifier of the PoC's MLP elements (`job.rs`):
+//! The prover and verifier of the PoC's elements in zero knowledge (`job.rs`):
 //!
 //! ```text
 //! poc-zk prove JOBS [--workers N] [--timeout S]   one proof per batch of JOBS, from its witness

@@ -21,7 +21,6 @@ nothing else in the protocol depends on how they work.
 import numpy as np
 
 from . import b3commit as BC
-from . import layer0 as L0
 from .slices import SOFT
 
 
@@ -63,26 +62,4 @@ def verify(statement, proof, tok, E):
     got = vals[-1].reshape(-1)[out[3]:out[3] + out[4]]
     if np.ascontiguousarray(expected).tobytes() != np.ascontiguousarray(got).tobytes():
         return False, "relation does not hold: committed output differs from the recomputed one"
-    return True, ""
-
-
-def verify_layer0(statement, proof, tok, E, cos_j, sin_j):
-    """Layer-0 spot check (poc/layer0.py): the committed K_0 / V_0 rows of token j follow from its token id.
-    tok: any public slices.Token of this sequence (only its W and R1 group tables are used)."""
-    w, j, d = proof["witness"], statement["token"], tok.d
-    tid = int(w["token_id"])
-    refs = L0.input_refs(d, j, tid) + L0.output_refs(d, j)
-    ok, reason, vals = open_values(refs, w["inputs"] + w["outputs"], tok, statement["roots"])
-    if not ok:
-        return False, reason
-    n_in = len(L0.input_refs(d, j, tid))
-    try:
-        k, v = L0.compute(E, d, tok.M, tid, vals[:n_in], cos_j, sin_j)
-    except AssertionError as e:
-        return False, str(e)
-    got = np.stack([x.reshape(-1) for x in vals[n_in:]])
-    if not (np.array_equal(got[:d.kv_heads], k) and np.array_equal(got[d.kv_heads:], v)):
-        bad_k = int((got[:d.kv_heads] != k).sum())
-        bad_v = int((got[d.kv_heads:] != v).sum())
-        return False, f"committed layer-0 rows do not follow from the token id ({bad_k} key and {bad_v} value entries differ)"
     return True, ""

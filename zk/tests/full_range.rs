@@ -18,21 +18,20 @@ use p3_field::{Field, PrimeCharacteristicRing, PrimeField64};
 use p3_matrix::dense::RowMajorMatrix;
 use poc_zk::air::{BlockFmaCols, NFMA};
 use poc_zk::align::{self, SHIFT_ACC, SHIFT_PROD};
-use poc_zk::b3tree;
 use poc_zk::cols::{view, view_mut};
 use poc_zk::decode::{self, extract_parts};
 use poc_zk::epilogue::{self, fp32_to_bf16_rne};
 use poc_zk::hidden::{HiddenKWalkCols, NUM_HIDDEN_KWALK_COLS};
-use poc_zk::job;
 use poc_zk::max_exponent::{self, FLOOR};
 use poc_zk::normalise;
-use poc_zk::poc::{self, Dims, Error, Op, Opened, Proj, Statement};
+use poc_zk::plan::Opened;
+use poc_zk::poc::{self, Dims, Error, Op, Proj, Statement};
 use poc_zk::stark::{self, HIDDEN_FRI, Val};
 use poc_zk::witness::{self, BlockFmaInput};
 use serde::Deserialize;
 
 /// A model whose gate projection has K = 64 and 64 rows.
-const DIMS: Dims = Dims { layers: 1, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, kv_rows: false };
+const DIMS: Dims = Dims { layers: 1, hidden: 64, ffn: 64, heads: 1, kv_heads: 1, head_dim: 64, vocab: 64, kv_rows: false };
 
 #[derive(Deserialize)]
 struct Vectors {
@@ -75,24 +74,15 @@ fn input(g: &Group, c: &Case, t: usize) -> BlockFmaInput {
 
 /// The statement of a group with these committed outputs, and its openings.
 fn statement(g: &Group, outputs: &[u16]) -> (Statement, Opened) {
-    let elements: Vec<usize> = (0..g.cases.len()).collect();
-    let st = Statement {
-        dims: DIMS,
-        tokens: 500,
-        layer: 0,
-        op: Op::Gemm(Proj::Gate, elements),
-        w_root: [0; 8],
-        w_key: b3tree::key_commitment(&key(W_KEY)),
-        r2_root: [0; 8],
-        r2_key: b3tree::key_commitment(&key(R2_KEY)),
-    };
-    let mut out = vec![0; DIMS.ffn];
-    out[..outputs.len()].copy_from_slice(outputs);
-    let data = Data { r2: vec![g.a.clone(), out], rows: g.cases.iter().enumerate().map(|(n, c)| (n, c.b.clone())).collect() };
-    let c = commit(&st, &data);
-    let st = with_roots(&st, &c);
-    let o = job::opened(&st, &parse(&openings(&st, &c))).unwrap();
-    (st, o)
+    let st = common::statement(DIMS, Op::Gemm(Proj::Gate), Some(0), (0..g.cases.len()).map(|n| vec![n]).collect());
+    let uses = st.uses();
+    let mut data = Data::random(st.layouts(), &uses.concat());
+    data.set(&uses[0][0], &g.a);
+    for ((u, c), &y) in uses.iter().zip(&g.cases).zip(outputs) {
+        data.set(&u[1], &c.b);
+        data.set(&u[2], &[y]);
+    }
+    opened(&st, &data)
 }
 
 fn outputs(g: &Group) -> Vec<u16> {
@@ -146,7 +136,7 @@ fn vectors_reproduced() {
             for t in 0..v.k / NFMA {
                 let input = input(g, c, t);
                 assert_eq!(input.acc, acc);
-                let (row, out) = witness::row::<Val>(&input).unwrap();
+                let (row, out) = witness::row::<Val>(&input);
                 assert_eq!(out, c.states[t], "{} / {}: block {t}: {out:#010x}, emulator {:#010x}", g.name, c.name, c.states[t]);
                 acc = out;
 
@@ -157,7 +147,7 @@ fn vectors_reproduced() {
                 if u(n.of) == 1 {
                     seen.overflow[u(n.sign) as usize] += 1;
                 }
-                seen.inf_accumulator += u(r.acc_in.inf) as usize;
+                seen.inf_accumulator += u(r.acc_in.top) as usize;
                 let d = core::iter::once(&m.acc).chain(&m.prods).map(|t| u(t.d)).max().unwrap();
                 seen.distance_above_255 += (d > 255) as usize;
                 for &x in input.a.iter().chain(&input.b) {
@@ -287,14 +277,14 @@ fn wrong_cases_rejected() {
             0
         }),
         ("max normals overflow to +inf, then further blocks", "a normal accumulator for +inf", |r, _| {
-            r.fma.acc_in.inf = Val::ZERO;
+            r.fma.acc_in.top = Val::ZERO;
             0 // unused: not the last block
         }),
         ("exact cancellation with the accumulator", "+inf, a zero term, for the accumulator 1.0", |r, input| {
             // the row of the block on a +inf accumulator, with the true accumulator's pattern
             let acc = r.fma.acc_in.fp32.pattern_columns();
             let fake = BlockFmaInput { acc: 0x7F80_0000, ..input.clone() };
-            let out = witness::fill_row(&mut r.fma, &fake).unwrap();
+            let out = witness::fill_row(&mut r.fma, &fake);
             let f = &mut r.fma.acc_in.fp32;
             (f.sign, f.biased, f.frac) = (acc[0], acc[1], [acc[2], acc[3]]);
             (f.nz, f.nz_inv) = (Val::ONE, acc[1].inverse());
@@ -316,7 +306,7 @@ fn wrong_cases_rejected() {
         // the last block sends the claimed result, committed as the output
         let (st, open) = if t + 1 == blocks {
             let mut out = outputs(g);
-            out[i] = epilogue::fill(&mut cols.epilogue, claimed);
+            out[i] = epilogue::fill(&mut cols.out, claimed);
             println!("{name}: claims {claim}: {claimed:#010x} (emulator {:#010x}), output {:#06x}", g.cases[i].states[t], out[i]);
             let (st, o) = statement(g, &out);
             let [_, open] = poc::traces(&st, &o).unwrap();
@@ -334,7 +324,7 @@ fn wrong_cases_rejected() {
 /// non-zero term rather than the floor -200: every distance, alignment and the result
 /// follow, only `floor_d` cannot (max_exp + 200 < 0).
 fn refill_with_max(r: &mut BlockFmaCols<Val>, input: &BlockFmaInput) {
-    let (acc_sign, acc_exp, acc_sig) = decode::fp32_parts(input.acc).unwrap();
+    let (acc_sign, acc_exp, acc_sig) = decode::fp32_parts(input.acc);
     let prods: Vec<(i64, i64, i64)> = (0..NFMA)
         .map(|i| {
             let ((sa, ea, ma), (sb, eb, mb)) = (extract_parts(input.a[i]), extract_parts(input.b[i]));
