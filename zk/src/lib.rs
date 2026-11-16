@@ -4,9 +4,10 @@
 //! residual add. The attention block: its RMSNorm, the q, k, v and o projections, QK-norm,
 //! RoPE, and FlashAttention's scores, running maximum, softmax, output accumulation and
 //! final division (`rope.rs`, `state.rs`, `soft.rs`, `value.rs`, `norm.rs`, with the gadgets
-//! `fma.rs`, `ex2.rs` and `rcp.rs`). Every input and output is opened inside the proof from
-//! the PoC's keyed BLAKE3 commitments (`poc.rs`), and the statements of a token share proofs
-//! (`bundle.rs`). The command line is `main.rs` and `job.rs`.
+//! `fma.rs`, `ex2.rs` and `rcp.rs`). And around the layers: the embedding lookup at a private
+//! row (`embed.rs`), the final norm and the LM head. Every input and output is opened inside
+//! the proof from the PoC's keyed BLAKE3 commitments (`poc.rs`), and the statements of a token
+//! share proofs (`bundle.rs`). The command line is `main.rs` and `job.rs`.
 
 pub mod air;
 pub mod align;
@@ -17,6 +18,7 @@ pub mod blake3_rows;
 pub mod bundle;
 pub mod cols;
 pub mod decode;
+pub mod embed;
 pub mod epilogue;
 pub mod ex2;
 pub mod export;

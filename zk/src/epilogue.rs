@@ -1,8 +1,10 @@
 //! The epilogue, `fp32_to_bf16_rne(bits)`: the CUTLASS conversion of an FP32 result to
 //! BF16 (round to nearest, ties to even), as the PoC's `f32_to_bf16` (`poc/bf16.py`):
 //!
+//! ```text
 //!     rounding_bias = 0x7FFF + ((bits >> 16) & 1)
 //!     return ((bits + rounding_bias) >> 16) & 0xFFFF
+//! ```
 //!
 //! Constraints: bits = (2h + lsb)·2^16 + lo splits the pattern, so lsb = (bits >> 16) & 1;
 //! lo + rounding_bias = carry·2^16 + rest gives (bits + rounding_bias) >> 16 = hi + carry,

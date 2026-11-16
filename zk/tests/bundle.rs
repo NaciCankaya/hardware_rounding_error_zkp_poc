@@ -1,4 +1,5 @@
-//! Bundles (`bundle.rs`): several statements of a token in one proof.
+//! Bundles (`bundle.rs`): several statements of a token in one proof, the operations around the
+//! layers among them (the embedding lookup, whose AIR opens a row of W itself).
 
 mod common;
 
@@ -6,7 +7,7 @@ use std::time::Instant;
 
 use common::*;
 use poc_zk::bundle::{self, Bundle};
-use poc_zk::poc::{Op, Opened, PART_STREAMS, Proj, QWEN3_4B, Qk, Statement};
+use poc_zk::poc::{Op, Opened, PART_STREAMS, PocAir, Proj, QWEN3_4B, Qk, Statement};
 use poc_zk::rmsnorm;
 use poc_zk::stark::{self, HIDDEN_FRI, Val};
 
@@ -191,6 +192,75 @@ fn malformed() {
     assert!(PART_STREAMS > 2 + 2 * QWEN3_4B.heads && PART_STREAMS > 255);
 }
 
+/// The operations around the layers, with others of their layers: the embedding lookup and
+/// RMSNorm of its row, the last layer's residual add into R1's hidden state, the final norm of
+/// it, the LM head, and an RMSNorm of the same shape as the final norm.
+fn around() -> Vec<(usize, Op)> {
+    let last = QWEN3_4B.layers - 1;
+    vec![
+        (0, Op::Embed),
+        (0, Op::Rms1),
+        (0, Op::Silu(vec![3, 700])),
+        (last, Op::Res(vec![3, 700])),
+        (last, Op::FinalNorm),
+        (last, Op::LmHead(vec![3, 151_935])),
+        (last, Op::Rms),
+    ]
+}
+
+/// The operations around the layers share a proof with others: the AIRs hold and every bus
+/// balances. The embedding lookup's AIR starts from W's key under its index in the bundle's
+/// openings, and from no other; the final norm's trace in place of the RMSNorm's sends under
+/// that part's names; a bundle takes one embedding lookup at most. Proofs are of their bundle
+/// only.
+#[test]
+fn around_the_layers() {
+    let (b, opened) = bundle(around());
+    let (traces, _) = b.witness(&opened).unwrap();
+    assert_eq!(check(&b, traces.clone()), (true, true));
+    // the final norm's trace and the last layer's RMSNorm's, swapped
+    let mut swapped = traces.clone();
+    swapped.swap(4, 6);
+    assert_eq!(check(&b, swapped), (true, false));
+    // the embedding lookup's AIR under another key's index: the rows that start from the key
+    // receive one that no row sends
+    let (mut airs, _) = b.airs().unwrap();
+    let PocAir::Embed(embed) = &mut airs[0].air else { panic!("the first part is the lookup") };
+    embed.key += 1;
+    let (rows, balanced) = stark::check_batch(&airs, traces.clone(), &vec![vec![]; airs.len()]);
+    assert!(rows.iter().all(Vec::is_empty) && !balanced);
+    // two lookups
+    let twice = Bundle { parts: vec![b.parts[0].clone(), b.parts[1].clone(), b.parts[0].clone()] };
+    assert_eq!(twice.check().unwrap_err().kind(), "statement");
+
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let t = Instant::now();
+    let proof = bundle::prove(HIDDEN_FRI, &config, &b, &opened).unwrap();
+    let proving = t.elapsed();
+    bundle::verify(HIDDEN_FRI, &config, &b, &proof).unwrap();
+    println!("{} parts, {} compressions: prove {proving:.2?}, proof {:.1} MB", b.parts.len(), b.compressions().unwrap(), postcard::to_allocvec(&proof).unwrap().len() as f64 / 1e6);
+    let change = |k: usize, f: &dyn Fn(&mut Statement)| {
+        let mut parts = b.parts.clone();
+        f(&mut parts[k]);
+        Bundle { parts }
+    };
+    let mut parts = b.parts.clone();
+    parts.swap(0, 1);
+    let others = [
+        ("another order", Bundle { parts }),
+        ("without the lookup", Bundle { parts: b.parts[1..].to_vec() }),
+        ("another W root of the lookup", change(0, &|st| st.w_root[0] ^= 1)),
+        ("another R1 root of the lookup", change(0, &|st| st.r1_root[0] ^= 1)),
+        ("another token of the lookup", change(0, &|st| st.token += 1)),
+        ("another root of the final norm", change(4, &|st| st.r1_root[0] ^= 1)),
+        ("another element of the LM head", change(5, &|st| st.op = Op::LmHead(vec![3, 151_934]))),
+        ("another element of the last residual add", change(3, &|st| st.op = Op::Res(vec![3, 701]))),
+    ];
+    for (what, other) in others {
+        assert!(bundle::verify(HIDDEN_FRI, &config, &other, &proof).is_err(), "{what}");
+    }
+}
+
 /// Proven security of large bundles: many parts, many columns, tall openings.
 #[test]
 fn security() {
@@ -203,6 +273,8 @@ fn security() {
         ("64 gate parts of 4", blank_bundle((0..64).map(|k| (k % 36, Op::Gemm(Proj::Gate, spread(4, d.ffn)))).collect())),
         ("128 soft parts", blank_bundle((0..128).map(|k| (k % 36, Op::Soft(k % 32, vec![k]))).collect())),
         ("16 full gate parts", blank_bundle((0..16).map(|k| (k, Op::Gemm(Proj::Gate, spread(32, d.ffn)))).collect())),
+        ("around the layers", blank_bundle(around())),
+        ("the lookup and 31 LM heads at their cap", blank_bundle([(0, Op::Embed)].into_iter().chain((0..31).map(|_| (d.layers - 1, Op::LmHead(spread(28, d.vocab))))).collect())),
     ];
     for (what, b) in cases {
         let (airs, heights) = b.airs().unwrap();

@@ -57,7 +57,7 @@ const ALONE: (usize, usize) = (0, 1);
 /// A job file with the caps (rows, parts) of its bundles; none: the default.
 fn write_bundled(dir: &Path, name: &str, batches: Vec<Value>, caps: Option<(usize, usize)>) -> PathBuf {
     let path = dir.join(name);
-    let dims = json!({"layers": 36, "hidden": 2560, "ffn": 9728, "heads": 32, "kv_heads": 8, "head_dim": 128, "kv_rows": false});
+    let dims = json!({"layers": 36, "hidden": 2560, "ffn": 9728, "heads": 32, "kv_heads": 8, "head_dim": 128, "vocab": 151_936, "kv_rows": false});
     let mut jobs = json!({"dims": dims, "tokens": 500, "batches": batches});
     if let Some((rows, parts)) = caps {
         jobs["bundle"] = json!({"rows": rows, "parts": parts});
@@ -232,5 +232,68 @@ fn bundles() {
     without[1]["absent"] = json!(true);
     assert_eq!(verdicts("without.json", without, None).iter().map(|v| v.0).collect::<Vec<_>>(), vec![true, false, true]);
     assert!(rejected(&verdicts("with.json", statements, None)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A job file of token 385, with the default caps of its bundles.
+fn write_token(dir: &Path, name: &str, batches: Vec<Value>) -> PathBuf {
+    let path = write_bundled(dir, name, batches, None);
+    let mut jobs: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    jobs["token"] = json!(385);
+    std::fs::write(&path, jobs.to_string()).unwrap();
+    path
+}
+
+/// A batch of a job file for a statement that reads R1 as well: its roots, and the PoC's offsets
+/// of the leaves it reads there (`r1.Layout`): (group, leaf, byte offset).
+fn batch_r1(dir: &Path, name: &str, st: &Statement, openings: &[(Option<usize>, Vec<Value>)], leaves: Vec<(String, usize, usize)>) -> Value {
+    let mut b = batch(dir, name, st.op.name(), st.op.elements(), st, openings);
+    let hex32 = |cv| hex(&cv_bytes(&cv));
+    b["roots"]["R1"] = json!(hex32(st.r1_root));
+    b["roots"]["R1key"] = json!(hex32(st.r1_key));
+    b["layout"]["flat"] = json!({"R1": {"bytes": st.dims.flat_bytes(st.tokens, true), "leaves": leaves}});
+    b
+}
+
+/// The elements around the layers as jobs: the embedding lookup (layer 0, no elements; its row
+/// is the prover's), the last layer's residual add into R1's hidden state, the final norm of it
+/// and the LM head (the last layer's), proven in one bundle and verified from public data; a job
+/// whose R1 layout puts the token id or the hidden state elsewhere is not a statement.
+#[test]
+fn around_the_layers() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli_around_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let last = poc_zk::poc::QWEN3_4B.layers - 1;
+    let mut batches = vec![];
+    for (name, layer, op) in [("embed", 0, Op::Embed), ("res", last, Op::Res(vec![3, 700])), ("final_norm", last, Op::FinalNorm), ("lm_head", last, Op::LmHead(vec![3, 151_935]))] {
+        let st = blank(layer, op, 500, 385, 0);
+        let c = commit(&st, &data(&st));
+        let st = with_roots(&st, &c);
+        let (d, leaf) = (st.dims, st.token - st.ctx);
+        let hidden = d.flat_hidden(st.tokens) + 2 * d.hidden * leaf;
+        let leaves = match &st.op {
+            Op::Embed => vec![("tokens".into(), leaf, 4 * leaf)],
+            Op::LmHead(_) => vec![],
+            _ => vec![("hidden".into(), leaf, hidden)],
+        };
+        let b = if leaves.is_empty() { batch(&dir, name, name, st.op.elements(), &st, &openings(&st, &c)) } else { batch_r1(&dir, name, &st, &openings(&st, &c), leaves) };
+        batches.push(b);
+    }
+    let jobs = write_token(&dir, "prove.json", batches.clone());
+    let (code, results, bundles) = run_all(&["prove"], &jobs);
+    assert_eq!((code, bundles), (0, json!([[0, 1, 2, 3]])));
+    assert!(results.iter().all(|r| r["ok"] == json!(true)), "{results:?}");
+    let statements: Vec<Value> = batches.iter().map(|b| public(b, b["elements"].clone())).collect();
+    let (code, results) = run(&["verify"], &write_token(&dir, "verify.json", statements.clone()));
+    assert_eq!(code, 0);
+    assert!(results.iter().all(|r| r["ok"] == json!(true)), "{results:?}");
+    // R1's token id and hidden state elsewhere than the PoC's layout puts them
+    let mut moved = statements.clone();
+    moved[0]["layout"]["flat"]["R1"]["leaves"][0][2] = json!(4 * 386);
+    moved[2]["layout"]["flat"]["R1"]["leaves"][0][2] = json!(2048 + 5120 * 384);
+    let (code, results) = run(&["verify"], &write_token(&dir, "moved.json", moved));
+    assert_eq!(code, 0);
+    let kinds: Vec<&str> = results.iter().map(|r| r["error"]["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, vec!["statement", "proof", "statement", "proof"], "{results:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

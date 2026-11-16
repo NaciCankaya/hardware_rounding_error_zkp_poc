@@ -26,6 +26,16 @@
 //! stay inside `OpenAir`, where rows are named by their index. A key is committed once per
 //! proof (`poc::Public`), and every part that opens under it starts from that row.
 //!
+//! The embedding lookup (`embed.rs`) is the one operation whose AIR uses these too: its rows
+//! start from W's key, received on `KEY_BUS` under the key's index in this proof's openings
+//! (`Statement::open_into` returns it, and its row counts them), its row's tree is linked on a
+//! bus of its own (`embed::LINKS`), and it sends the tensor digest it computes on `CV_BUS` as
+//! node `EXTERNAL`, which its part's openings receive at `embed.w`'s entry of W's list. Neither
+//! name is a part's, so a bundle holds at most one embedding lookup (`check`): the one
+//! `EmbedAir` of the proof is the only one to send on `LINKS` and on node `EXTERNAL`, and its
+//! part's openings the only ones to receive `EXTERNAL`. A token has one lookup, and its batches
+//! are one bundle's at most.
+//!
 //! The parts do not share openings yet: a tensor that two parts read is opened twice. Sharing
 //! them needs one name per tensor value, whichever operation reads it.
 
@@ -36,7 +46,7 @@ use p3_matrix::dense::RowMajorMatrix;
 
 use crate::b3tree::Compression;
 use crate::blake3_open::{Builder, OpenAir};
-use crate::poc::{self, Error, Opened, PART_STREAMS, PocAir, Public, Statement};
+use crate::poc::{self, Error, Op, Opened, PART_STREAMS, PocAir, Public, Statement};
 use crate::stark::{self, FriChoice, HiddenProof, HidingConfig, Val};
 use crate::{hidden, rmsnorm};
 
@@ -200,6 +210,9 @@ impl Bundle {
         if self.parts.is_empty() {
             return Err(Error::Statement("a bundle of no statements".into()));
         }
+        if self.parts.iter().filter(|st| st.op == Op::Embed).count() > 1 {
+            return Err(Error::Statement("a bundle of two embedding lookups".into()));
+        }
         self.parts.iter().enumerate().try_for_each(|(k, st)| st.check().map_err(|e| e.within(&self.label(k))))
     }
 
@@ -208,17 +221,19 @@ impl Bundle {
         self.parts.iter().map(Statement::dummy).collect()
     }
 
-    /// The openings of every part, their compressions for `opened`, and the public rows.
-    fn openings(&self, opened: &[Opened]) -> Result<(OpenAir, Vec<Compression>, Public), Error> {
+    /// The openings of every part, their compressions for `opened`, the public rows, and per
+    /// part the index of W's key if its operation's AIR starts from it.
+    fn openings(&self, opened: &[Opened]) -> Result<(OpenAir, Vec<Compression>, Public, Vec<Option<usize>>), Error> {
         if opened.len() != self.parts.len() {
             return Err(Error::Opening(format!("openings of {} statements for a bundle of {}", opened.len(), self.parts.len())));
         }
         let (mut b, mut public) = (Builder::default(), Public::default());
+        let mut keys = Vec::with_capacity(self.parts.len());
         for (k, (st, o)) in self.parts.iter().zip(opened).enumerate() {
-            st.open_into(&mut b, &mut public, o, Self::base(k), &self.label(k))?;
+            keys.push(st.open_into(&mut b, &mut public, o, Self::base(k), &self.label(k))?);
         }
         let (open, compressions) = b.finish();
-        Ok((open, compressions, public))
+        Ok((open, compressions, public, keys))
     }
 
     /// The compressions of the bundle's openings: the rows of its `OpenAir` before padding.
@@ -230,8 +245,8 @@ impl Bundle {
     /// [every part's operation, the openings] and their heights.
     pub fn airs(&self) -> Result<(Vec<Member>, Vec<usize>), Error> {
         self.check()?;
-        let mut airs: Vec<Member> = self.parts.iter().enumerate().map(|(k, st)| Member { air: st.op_air(), base: Some(Self::base(k) as u64) }).collect();
-        let (open, _, _) = self.openings(&self.dummies())?;
+        let (open, _, _, keys) = self.openings(&self.dummies())?;
+        let mut airs: Vec<Member> = self.parts.iter().zip(keys).enumerate().map(|(k, (st, key))| Member { air: st.op_air(key), base: Some(Self::base(k) as u64) }).collect();
         airs.push(Member { air: PocAir::Open(open), base: None });
         let heights = airs.iter().map(|a| a.air.height()).collect();
         Ok((airs, heights))
@@ -241,7 +256,7 @@ impl Bundle {
     /// prover that ignores them could prove from. The AIRs reject them unless those hold.
     pub fn traces(&self, opened: &[Opened]) -> Result<Vec<RowMajorMatrix<Val>>, Error> {
         self.check()?;
-        let (open, compressions, _) = self.openings(opened)?;
+        let (open, compressions, ..) = self.openings(opened)?;
         let mut traces = self.parts.iter().zip(opened).map(|(st, o)| Ok(st.op_trace(o)?.0)).collect::<Result<Vec<_>, Error>>()?;
         traces.push(open.trace(compressions));
         Ok(traces)
@@ -265,7 +280,7 @@ impl Bundle {
     /// The parts' traces and the openings, with the prover's checks.
     fn checked(&self, opened: &[Opened]) -> Result<(Vec<RowMajorMatrix<Val>>, OpenAir, Vec<Compression>), Error> {
         self.check()?;
-        let (open, compressions, public) = self.openings(opened)?;
+        let (open, compressions, public, _) = self.openings(opened)?;
         let mut traces = Vec::with_capacity(self.parts.len() + 1);
         for (k, (st, o)) in self.parts.iter().zip(opened).enumerate() {
             let (trace, relation) = st.op_trace(o).map_err(|e| e.within(&self.label(k)))?;

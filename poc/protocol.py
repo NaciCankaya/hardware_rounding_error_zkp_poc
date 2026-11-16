@@ -7,8 +7,8 @@ notebook, from the command line, or from a Slurm job:
   prover    commit2           FA2 interiors through the emulator; commit R2 per challenged token
 
 Every commitment (W, R1, R0, R2) is one keyed BLAKE3 hash of one message (poc/b3commit.py).
-  verifier  challenge2        pick elements
-  prover    prove             one proof per sampled element: zero-knowledge for the MLP's (poc/zk.py), else placeholder
+  verifier  challenge2        pick elements (and layer-0 spot checks)
+  prover    prove             zero-knowledge proofs of the sampled elements and the spot checks' (poc/zk.py)
   verifier  verify            check every proof against the public roots
 
 run_dir/public is what the verifier sees; run_dir/private is the prover's.
@@ -85,6 +85,7 @@ def init(run, **overrides):
     assert cfg["context_len"] % S.BLOCK == 0, f"context_len must be a multiple of {S.BLOCK}"
     assert not cfg["context_len"] or (cfg["r1_kv"] and not cfg["cheat"] and not cfg["cheat_prefix"]
                                       and not cfg["layer0_checks"]), "context_len: honest prover with KV in R1 only"
+    assert not cfg["layer0_checks"] or cfg["r1_kv"], "layer0_checks: the key/value rows in round one (r1_kv) only"
     _dump(run, "config.json", cfg)
     key_path = _p(run, "private", "prover_key.bin")
     if not os.path.exists(key_path):
@@ -424,20 +425,21 @@ class Prover:
         return fn(self.trees[tree], self.read[tree], self.keys[tree], self.tok.layouts[tree], tree, group, start, count)
 
     def layer0(self, j):
-        """Proof that the committed layer-0 key/value rows of token j follow from its committed token id."""
+        """The elements of the layer-0 spot check of token j (poc/layer0.py), with the check's commitment of what they
+        compute in between in R2's place: [(statement, proof)] as `prove` makes them."""
         M = self.cfg["seq_len"]
-        assert self.kv, "layer-0 spot checks need the key/value rows in round one"
-        self.tok = S.Token(self.d, M, j, self.rope["cos"][j], self.rope["sin"][j])   # only W / R1 layouts used
+        assert self.kv and not self.ctx, "layer-0 spot checks need the key/value rows in round one"
+        self.tok = S.Token(self.d, M, j, self.rope["cos"][j], self.rope["sin"][j], layer0=True)
         tid = int(self.r1["tokens"][j])
-        witness = {"inputs": [self.open(r) for r in L0.input_refs(self.d, j, tid)],
-                   "outputs": [self.open(r) for r in L0.output_refs(self.d, j)], "token_id": tid}
-        statement = {"check": "layer0", "token": j, "M": M,
-                     "roots": {k: self.roots[k] for k in L0_ROOTS}}
-        return statement, placeholder.prove(statement, witness)
+        values = L0.interior(self.E, self.d, M, lambda g: self.ck.group(g)[tid] if g == "embed.w" else self.ck.group(g))
+        self.read["R2"], self.keys["R2"] = values.__getitem__, BC.key(self.key, f"L0/{j}")
+        self.trees["R2"], _ = commit(self.keys["R2"], self.tok.layouts["R2"], self.read["R2"])
+        self.roots.update(R2=self.trees["R2"].root, R2key=BC.key_commitment(self.keys["R2"]))
+        return [self.prove(s) for s in L0.specs(self.d)]
 
     def prove(self, spec):
         spec = tuple(spec)
-        aux = {"token_id": int(self.r1["tokens"][self.tok.t])} if spec[0] == "embed" else None
+        aux = {"token_id": int(self.r1["tokens"][self.tok.t - self.tok.ctx])} if spec[0] == "embed" else None
         out = self.tok.output(spec)
         witness = {"inputs": [self.open(r) for r in self.tok.inputs(spec, aux)],
                    "output": self.open((out[0], out[1], out[2], 1)), "aux": aux}
@@ -459,9 +461,14 @@ def prove(run):
         with open(_p(run, "proofs", f"token_{t}.pkl"), "wb") as f:
             pickle.dump(proofs, f)
     l0 = load(run, "challenge2.json").get("layer0_tokens", [])
+    checks = []
+    for j in l0:
+        elements = P.layer0(j)
+        proofs, zs[f"layer0_{j}"] = zk.prove_token(run, P.cfg, P.tok, elements)
+        checks.append(({"check": "layer0", "token": j, "M": P.cfg["seq_len"], "roots": proofs[0][0]["roots"]}, proofs))
     if l0:
         with open(_p(run, "proofs", "layer0.pkl"), "wb") as f:
-            pickle.dump([P.layer0(j) for j in l0], f)
+            pickle.dump(checks, f)
     return {"proofs": n, "layer0_proofs": len(l0), "fa2_rows_recomputed": rec, "prove_seconds": time.time() - t0, "zk": zs}
 
 
@@ -514,9 +521,8 @@ def challenge2(run):
 
 
 def verify(run):
-    from .emu import Emulator
     cfg = load(run, "config.json")
-    E, t0 = Emulator(cfg["gpu_profile"]), time.time()
+    t0 = time.time()
     r1pub = load(run, "round1.json")
     wpub = json.load(open(os.path.join(config.path(cfg["weights_dir"]), "root.json")))
     roots = {"W": wpub["root"], "Wkey": wpub["key_commitment"], "R1": r1pub["root"], "R1key": r1pub["key_commitment"]}
@@ -527,7 +533,7 @@ def verify(run):
     if cfg.get("context_len"):
         roots.update(R0=r1pub["r0_root"], R0key=r1pub["r0_key_commitment"])
     r2 = load(run, "round2.json")["tokens"]
-    by_kind, by_system, n = {}, {"zk": 0, "placeholder": 0}, 0
+    by_kind, by_system, n = {}, {"zk": 0, "placeholder": 0}, 0     # every element is the zero-knowledge proof's
     rope = np.load(os.path.join(run, "public", "rope.npz"))
     rope_ok, rope_bad, rope_amb = RP.check(rope["cos"], rope["sin"], offset=cfg.get("context_len", 0))   # its own tables
     if not rope_ok:
@@ -540,13 +546,13 @@ def verify(run):
         if [tuple(st["element"]) for st, _ in proofs] != [tuple(s) for s in specs]:
             failures.append({"token": int(t), "reason": "proofs do not cover the challenged elements"})
             continue
-        zk_checked = zk.verify_token(run, cfg, tok, specs, want, proofs)
+        checked = zk.verify_token(run, cfg, tok, specs, want, proofs)
         for statement, proof in proofs:
             n += 1
             kind, spec = statement["element"][0], tuple(statement["element"])
             ok, reason = (False, "statement names different commitment roots") if statement["roots"] != want \
-                else zk_checked[spec] if spec in zk_checked else placeholder.verify(statement, proof, tok, E)
-            by_system["zk" if spec in zk_checked else "placeholder"] += 1
+                else checked.get(spec, (False, "not checked by a zero-knowledge proof"))
+            by_system["zk"] += int(spec in checked)
             c = by_kind.setdefault(kind, [0, 0])
             c[0] += 1
             c[1] += int(not ok)
@@ -559,12 +565,20 @@ def verify(run):
             l0_proofs = pickle.load(f)
         if [st["token"] for st, _ in l0_proofs] != l0_tokens:
             failures.append({"reason": "layer-0 proofs do not cover the challenged tokens"})
-        tok0 = _token(run, cfg, 0)
-        for statement, proof in l0_proofs:
-            j = statement["token"]
-            ok, reason = (False, "statement names different commitment roots") \
-                if statement["roots"] != {k: roots[k] for k in L0_ROOTS} \
-                else placeholder.verify_layer0(statement, proof, tok0, E, rope["cos"][j], rope["sin"][j])
+        specs = L0.specs(_dims(cfg))
+        for statement, proofs in l0_proofs:
+            j, want = statement["token"], statement["roots"]       # R2: the check's commitment, the prover's
+            tok = S.Token(_dims(cfg), cfg["seq_len"], j, rope["cos"][j], rope["sin"][j], layer0=True)
+            if set(want) != {*L0_ROOTS, "R2", "R2key"} or any(want[k] != roots[k] for k in L0_ROOTS):
+                ok, reason = False, "statement names different commitment roots"
+            else:
+                checked = zk.verify_token(run, cfg, tok, specs, want, proofs)
+                bad = [(s, why) for s, (good, why) in checked.items() if not good]
+                if set(checked) != set(map(tuple, specs)):          # every element of the check, and no other
+                    ok, reason = False, "the zero-knowledge proofs do not check the check's elements"
+                else:
+                    ok = not bad
+                    reason = f"{len(bad)} of {len(specs)} elements not proven, the first {list(bad[0][0])}: {bad[0][1]}" if bad else ""
             l0[0] += 1
             l0[1] += int(not ok)
             if not ok:

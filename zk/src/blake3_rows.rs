@@ -1,4 +1,5 @@
-//! Rows of `p3_blake3_air::Blake3Air` for given compressions.
+//! Rows of `p3_blake3_air::Blake3Air` for given compressions, and its constraints on rows
+//! that carry more columns after its own (`embed.rs`).
 //!
 //! Adapted from p3-blake3-air 0.8.0's `generation.rs` (MIT OR Apache-2.0). Its public
 //! `generate_trace_rows` fixes counter = row index, block_len = trace height and flags = 0,
@@ -7,7 +8,8 @@
 use core::array;
 
 use p3_air::utils::u32_to_bits_le;
-use p3_blake3_air::{Blake3Cols, Blake3State, FullRound, NUM_BLAKE3_COLS};
+use p3_air::{Air, AirBuilder, WindowAccess};
+use p3_blake3_air::{Blake3Air, Blake3Cols, Blake3State, FullRound, NUM_BLAKE3_COLS};
 use p3_field::{PrimeCharacteristicRing, PrimeField64};
 use p3_matrix::dense::RowMajorMatrix;
 use p3_maybe_rayon::prelude::*;
@@ -24,6 +26,64 @@ pub fn generate<F: PrimeField64>(inputs: &[Compression]) -> RowMajorMatrix<F> {
     assert!(prefix.is_empty() && suffix.is_empty() && rows.len() == inputs.len());
     rows.par_iter_mut().zip(inputs).for_each(|(row, c)| fill(row, c));
     trace
+}
+
+/// `Blake3Air`'s constraints on the first `NUM_BLAKE3_COLS` columns of every row.
+pub fn eval<AB: AirBuilder>(builder: &mut AB) {
+    Blake3Air {}.eval(&mut Prefix { inner: builder });
+}
+
+/// The builder of an AIR whose rows start with `Blake3Air`'s columns, seen with those only.
+struct Prefix<'a, AB> {
+    inner: &'a mut AB,
+}
+
+/// The first `NUM_BLAKE3_COLS` columns of a window.
+#[derive(Clone)]
+struct PrefixWindow<W>(W);
+
+impl<T, W: WindowAccess<T>> WindowAccess<T> for PrefixWindow<W> {
+    fn current_slice(&self) -> &[T] {
+        &self.0.current_slice()[..NUM_BLAKE3_COLS]
+    }
+
+    fn next_slice(&self) -> &[T] {
+        &self.0.next_slice()[..NUM_BLAKE3_COLS]
+    }
+}
+
+impl<AB: AirBuilder> AirBuilder for Prefix<'_, AB> {
+    type F = AB::F;
+    type Expr = AB::Expr;
+    type Var = AB::Var;
+    type PreprocessedWindow = AB::PreprocessedWindow;
+    type MainWindow = PrefixWindow<AB::MainWindow>;
+    type PublicVar = AB::PublicVar;
+    type PeriodicVar = AB::PeriodicVar;
+
+    fn main(&self) -> Self::MainWindow {
+        PrefixWindow(self.inner.main())
+    }
+
+    fn preprocessed(&self) -> &Self::PreprocessedWindow {
+        self.inner.preprocessed()
+    }
+
+    fn is_first_row(&self) -> Self::Expr {
+        self.inner.is_first_row()
+    }
+
+    fn is_last_row(&self) -> Self::Expr {
+        self.inner.is_last_row()
+    }
+
+    fn is_transition(&self) -> Self::Expr {
+        self.inner.is_transition()
+    }
+
+    fn assert_zero<I: Into<Self::Expr>>(&mut self, x: I) {
+        self.inner.assert_zero(x);
+    }
 }
 
 fn fill<F: PrimeField64>(row: &mut Blake3Cols<F>, c: &Compression) {
