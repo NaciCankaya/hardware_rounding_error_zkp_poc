@@ -13,7 +13,10 @@
 //! | `RcpRom` | `RCP_ROM` | (segment, C0, C1, C2) of MUFU.RCP's interpolator | 2^7, padded to 2^8 |
 //!
 //! `WithTables` puts the tables next to the AIRs of a statement; `table_traces` counts how
-//! often each entry is looked up, from the lookups the AIRs declare.
+//! often each entry is looked up, from the lookups the AIRs declare. `WithTables` also masks
+//! every AIR and table, and adds the mask's table, `mask::MaskAir`, whose counts are no
+//! entries' counts but sums of random masks (`mask.rs`): no table here, and nothing here
+//! counts them.
 
 use p3_air::{Air, BaseAir, DebugConstraintBuilder, WindowAccess};
 use p3_field::{ExtensionField, Field, PrimeField64};
@@ -26,6 +29,7 @@ use p3_maybe_rayon::prelude::*;
 use std::sync::OnceLock;
 
 use crate::decode::parts_entry;
+use crate::mask::{self, MASK_KEYS, MaskAir, Own};
 use crate::range::LIMB_BITS;
 use crate::silu::silu;
 
@@ -180,25 +184,29 @@ where
     TABLES.into_iter().filter(|t| buses.iter().any(|b| b == t.bus().name())).collect()
 }
 
-/// The AIRs of a statement, and the tables they look up in.
+/// The AIRs of a statement, the tables they look up in, and the mask's table: the AIRs of its
+/// proof. Every AIR and table is masked (`mask.rs`): its own columns, then `MASK_KEYS` columns
+/// of the multiplicities of its lookups on `MASK`, which `MaskAir` provides.
 #[derive(Clone, Debug)]
 pub enum WithTables<A> {
     Air(A),
     Table(TableAir),
+    Mask(MaskAir),
 }
 
 impl<A> WithTables<A> {
-    /// `airs`, then `tables`.
+    /// `airs`, then `tables`, then the mask's table.
     pub fn new(airs: impl IntoIterator<Item = A>, tables: &[Table]) -> Vec<Self> {
-        airs.into_iter().map(Self::Air).chain(tables.iter().map(|&t| Self::Table(TableAir(t)))).collect()
+        airs.into_iter().map(Self::Air).chain(tables.iter().map(|&t| Self::Table(TableAir(t)))).chain([Self::Mask(MaskAir)]).collect()
     }
 }
 
 impl<F: Field, A: BaseAir<F>> BaseAir<F> for WithTables<A> {
     fn width(&self) -> usize {
         match self {
-            Self::Air(a) => a.width(),
-            Self::Table(t) => BaseAir::<F>::width(t),
+            Self::Air(a) => a.width() + MASK_KEYS,
+            Self::Table(t) => BaseAir::<F>::width(t) + MASK_KEYS,
+            Self::Mask(m) => BaseAir::<F>::width(m),
         }
     }
 
@@ -206,6 +214,7 @@ impl<F: Field, A: BaseAir<F>> BaseAir<F> for WithTables<A> {
         match self {
             Self::Air(a) => a.num_public_values(),
             Self::Table(t) => BaseAir::<F>::num_public_values(t),
+            Self::Mask(m) => BaseAir::<F>::num_public_values(m),
         }
     }
 
@@ -213,6 +222,7 @@ impl<F: Field, A: BaseAir<F>> BaseAir<F> for WithTables<A> {
         match self {
             Self::Air(a) => a.preprocessed_width(),
             Self::Table(t) => BaseAir::<F>::preprocessed_width(t),
+            Self::Mask(m) => BaseAir::<F>::preprocessed_width(m),
         }
     }
 
@@ -220,6 +230,7 @@ impl<F: Field, A: BaseAir<F>> BaseAir<F> for WithTables<A> {
         match self {
             Self::Air(a) => a.preprocessed_trace(),
             Self::Table(t) => t.preprocessed_trace(),
+            Self::Mask(m) => m.preprocessed_trace(),
         }
     }
 
@@ -227,6 +238,7 @@ impl<F: Field, A: BaseAir<F>> BaseAir<F> for WithTables<A> {
         match self {
             Self::Air(a) => a.main_next_row_columns(),
             Self::Table(t) => BaseAir::<F>::main_next_row_columns(t),
+            Self::Mask(m) => BaseAir::<F>::main_next_row_columns(m),
         }
     }
 
@@ -234,6 +246,7 @@ impl<F: Field, A: BaseAir<F>> BaseAir<F> for WithTables<A> {
         match self {
             Self::Air(a) => a.preprocessed_next_row_columns(),
             Self::Table(t) => BaseAir::<F>::preprocessed_next_row_columns(t),
+            Self::Mask(m) => BaseAir::<F>::preprocessed_next_row_columns(m),
         }
     }
 
@@ -241,19 +254,32 @@ impl<F: Field, A: BaseAir<F>> BaseAir<F> for WithTables<A> {
         match self {
             Self::Air(a) => a.max_constraint_degree(),
             Self::Table(t) => BaseAir::<F>::max_constraint_degree(t),
+            Self::Mask(m) => BaseAir::<F>::max_constraint_degree(m),
         }
     }
 }
 
-impl<AB: InteractionBuilder, A: Air<AB>> Air<AB> for WithTables<A>
+/// An AIR or table sees its own columns (`mask::Own`) and is masked after them.
+impl<AB: InteractionBuilder, A> Air<AB> for WithTables<A>
 where
     AB::F: Field,
+    A: for<'a> Air<Own<'a, AB>>,
 {
     fn eval(&self, builder: &mut AB) {
-        match self {
-            Self::Air(a) => a.eval(builder),
-            Self::Table(t) => t.eval(builder),
-        }
+        let own = match self {
+            Self::Air(a) => {
+                let width = BaseAir::<AB::F>::width(a);
+                a.eval(&mut Own::new(builder, width));
+                width
+            }
+            Self::Table(t) => {
+                let width = BaseAir::<AB::F>::width(t);
+                t.eval(&mut Own::new(builder, width));
+                width
+            }
+            Self::Mask(m) => return m.eval(builder),
+        };
+        mask::eval(builder, own);
     }
 }
 

@@ -236,6 +236,22 @@ sections after this one): every element kind.
   and MUFU.RSQ, SiLU (its table computed from the formula at build time and checked against the
   H100's, `data/h100_tables.sha256`), the product and the residual add. Keys, values and paths stay
   private.
+- **The lookups' terminals are masked:** a proof also publishes one LogUp terminal per AIR, the
+  sum of its lookups' fractions under the proof's public challenges. A table's is a function of
+  how often each entry is looked up, an operation's of the values it sends: in a small batch, of
+  a few private values (one SiLU: its input), so anyone could confirm a guess of them. Every AIR,
+  the tables included, therefore also looks up the 5 keys of a bus of its own, with
+  multiplicities the prover draws at random for each AIR and proof, and a table of the 5 keys
+  counts their sums (`zk/src/mask.rs`). Each published terminal is then uniformly random: 5 keys
+  because the challenge field has degree 5 over Goldilocks, so their fractions span it (with 4,
+  a guess is still confirmed); the keys' table's terminal is minus the others' sum. The keys are
+  constants and the table's preprocessed, so a mask balances no other message.
+  `zk/tests/mask.rs` recovers a SiLU's input from the SiLU table's terminal without masks and
+  with masks of 4 keys, finds every input consistent with 5, and rejects masks that do not
+  balance. Each AIR has 5 more columns and one more LogUp column for it, and a proof one more
+  AIR: 1.1–1.4% more bytes (one SiLU 10.29 → 10.41 MB, two `gate` rows 11.21 → 11.36 MB, an
+  RMSNorm row 10.97 → 11.12 MB). The other sizes and times in this README were measured
+  before.
 - **Batches:** one statement covers up to 32 `gate` or `up` elements, 8 `down`, 64 `silu`, `mul` or
   `res`, or one RMSNorm row, of one layer and token, in challenge order (`zk_caps` in the run
   config changes the caps). The verifier forms the batches itself from the challenge.
@@ -281,12 +297,15 @@ sections after this one): every element kind.
   (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
   rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
   each bundle in a child process and starts it again after 300 s per 4,096 BLAKE3 compressions
-  (`--timeout`), up to 3 times.
+  (`--timeout`), up to 3 times. Tests that prove in parallel threads hit it far more often (2
+  of 4 runs of `cargo test --release --test poc` hang, with or without the terminals' masks
+  above), so the tests run with `--test-threads=1`.
 
 ```
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
                                           # build.rs runs python3 (or POC_PYTHON), standard library only
 cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
+                                          # the masks of the lookups' terminals (tests/mask.rs),
                                           # the embedding lookup at a private row (tests/embed.rs),
                                           # the GEMM's edge cases (tests/full_range.rs), the product's and
                                           # the residual add's (tests/pointwise.rs), RMSNorm's (tests/rmsnorm.rs)
@@ -607,9 +626,10 @@ Three kinds of tests, each for another question:
   has its argument in the circuit's test, and for the multiply-add's alignment a solver checks
   it (`research/fma_alignment_check.py`: over every exponent distance the constraints fix the
   mode, the caps and the shift, and 11 of the 17 are needed for that).
-- **Do the pieces fit?** Tampered openings, statements the proof is not for, and the package's
-  cheat and tamper sets through the real prover and verifier (`zk/tests/poc.rs`,
-  `zk/tests/bundle.rs`, `tests/test_zk_mlp.py`).
+- **Do the pieces fit?** Tampered openings, statements the proof is not for, masks of the
+  terminals that do not balance, and the package's cheat and tamper sets through the real
+  prover and verifier (`zk/tests/poc.rs`, `zk/tests/bundle.rs`, `zk/tests/mask.rs`,
+  `tests/test_zk_mlp.py`).
 
 ### Are the constraints complete? One output per input
 

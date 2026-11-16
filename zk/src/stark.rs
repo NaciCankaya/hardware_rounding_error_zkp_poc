@@ -1,7 +1,8 @@
 //! STARK configuration: Goldilocks with its degree-5 extension as the challenge field,
 //! Keccak-256 Merkle commitments and Fiat-Shamir, FRI, zero-knowledge. Every statement is a
 //! p3-batch-stark proof of its AIRs together with the lookup tables of `table.rs` they look
-//! up in. Security is computed by p3-uni-stark's proven (no-conjecture) analysis,
+//! up in, every AIR's LogUp terminal masked with randomness that cancels in the batch
+//! (`mask.rs`). Security is computed by p3-uni-stark's proven (no-conjecture) analysis,
 //! Johnson-bound list decoding.
 
 use p3_air::{Air, BaseAir, DebugConstraintBuilder};
@@ -24,6 +25,7 @@ use p3_uni_stark::{AirLayout, ConjecturedSecurity, OpeningShape, ProvenSecurity,
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+use crate::mask::{self, Mask, MaskAir, Own};
 use crate::table::{self, Table, WithTables};
 
 pub type Val = Goldilocks;
@@ -36,7 +38,8 @@ type Challenger = SerializingChallenger64<Val, HashChallenger<u8, ByteHash, 32>>
 type Dft = Radix2DitParallel<Val>;
 
 // Zero knowledge: Merkle leaves salted with random field elements, and the trace and
-// FRI batch masked with random codewords (p3-fri's HidingFriPcs). Both draw from the OS.
+// FRI batch masked with random codewords (p3-fri's HidingFriPcs). Both draw from the OS, as
+// the masks of the lookup terminals do, which the PCS does not cover (`mask.rs`).
 type HidingValMmcs = MerkleTreeHidingMmcs<Val, u8, FieldHash, Compress, StdRng, 2, 32, SALT_ELEMS>;
 type HidingChallengeMmcs = ExtensionMmcs<Val, Challenge, HidingValMmcs>;
 type HidingPcs = HidingFriPcs<Val, Dft, HidingValMmcs, HidingChallengeMmcs, StdRng>;
@@ -99,26 +102,40 @@ fn hiding_config_from(f: FriChoice, mmcs_rng: StdRng, pcs_rng: StdRng) -> Hiding
 
 // ---------------------------------------------------------------- batches with the tables
 
-/// Everything p3-batch-stark needs of an AIR under the configuration `SC`.
+/// Everything p3-batch-stark needs of an AIR under the configuration `SC`: alone, to count its
+/// lookups in the tables, and masked (`WithTables`, which shows it its own columns), to prove.
 pub trait BatchAir<SC: StarkGenericConfig>:
+    CheckAir
+    + for<'a, 'b> Air<Own<'b, DebugConstraintBuilder<'a, Val, Challenge>>>
+    + for<'a, 'b> Air<Own<'b, ProverConstraintFolderWithLookups<'a, SC>>>
+    + for<'a, 'b> Air<Own<'b, VerifierConstraintFolderWithLookups<'a, SC>>>
+{
+}
+
+impl<SC: StarkGenericConfig, A> BatchAir<SC> for A where
+    A: CheckAir
+        + for<'a, 'b> Air<Own<'b, DebugConstraintBuilder<'a, Val, Challenge>>>
+        + for<'a, 'b> Air<Own<'b, ProverConstraintFolderWithLookups<'a, SC>>>
+        + for<'a, 'b> Air<Own<'b, VerifierConstraintFolderWithLookups<'a, SC>>>
+{
+}
+
+/// Everything the debug checks of a statement need of an AIR (`check_batch`).
+pub trait CheckAir:
     BaseAir<Val>
     + Air<InteractionSymbolicBuilder<Val, Challenge>>
+    + for<'a> Air<Own<'a, InteractionSymbolicBuilder<Val, Challenge>>>
     + for<'a> Air<DebugConstraintBuilder<'a, Val>>
-    + for<'a> Air<DebugConstraintBuilder<'a, Val, Challenge>>
-    + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
-    + for<'a> Air<VerifierConstraintFolderWithLookups<'a, SC>>
     + Clone
     + Sync
 {
 }
 
-impl<SC: StarkGenericConfig, A> BatchAir<SC> for A where
+impl<A> CheckAir for A where
     A: BaseAir<Val>
         + Air<InteractionSymbolicBuilder<Val, Challenge>>
+        + for<'a> Air<Own<'a, InteractionSymbolicBuilder<Val, Challenge>>>
         + for<'a> Air<DebugConstraintBuilder<'a, Val>>
-        + for<'a> Air<DebugConstraintBuilder<'a, Val, Challenge>>
-        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
-        + for<'a> Air<VerifierConstraintFolderWithLookups<'a, SC>>
         + Clone
         + Sync
 {
@@ -139,30 +156,41 @@ fn tables_of<A: Air<InteractionSymbolicBuilder<Val, Challenge>>>(airs: &[A]) -> 
     table::tables_of::<Val, Challenge, A>(airs)
 }
 
-/// The public values of a batch: those of the AIRs, then none for each table.
+/// The public values of a batch: those of the AIRs, then none for each table and the mask's.
 fn with_table_publics(publics: Vec<Vec<Val>>, tables: &[Table]) -> Vec<Vec<Val>> {
-    publics.into_iter().chain(tables.iter().map(|_| vec![])).collect()
+    publics.into_iter().chain(tables.iter().map(|_| vec![])).chain([vec![]]).collect()
 }
 
-/// The traces of a batch: the AIRs' traces and the tables counting their lookups.
+/// The traces of a batch: the AIRs' traces and the tables counting their lookups, each with
+/// its mask columns (`mask()` for each, in this order), then the mask's table.
 fn with_tables<A>(
     airs: &[A],
     traces: Vec<RowMajorMatrix<Val>>,
     publics: &[Vec<Val>],
     tables: &[Table],
+    mut mask: impl FnMut() -> Mask,
 ) -> Vec<RowMajorMatrix<Val>>
 where
     A: Air<InteractionSymbolicBuilder<Val, Challenge>> + for<'a> Air<DebugConstraintBuilder<'a, Val>> + Sync,
 {
     let instances: Vec<_> = airs.iter().zip(&traces).zip(publics).map(|((a, t), p)| (a, t, p.as_slice())).collect();
     let counts = table::table_traces::<Val, Challenge, A>(&instances, tables);
-    traces.into_iter().chain(counts).collect()
+    let masks: Vec<Mask> = (0..traces.len() + counts.len()).map(|_| mask()).collect();
+    let mut all: Vec<_> = traces.into_iter().chain(counts).zip(&masks).map(|(t, m)| mask::with_columns(t, m)).collect();
+    all.push(MaskAir.trace(&masks));
+    all
 }
 
 /// Log2 of the extended trace heights of a batch (zk doubles them): the AIRs at
-/// `heights`, then the tables.
+/// `heights`, then the tables and the mask's.
 fn degree_bits(heights: &[usize], tables: &[Table]) -> Vec<usize> {
-    heights.iter().map(|h| h.trailing_zeros() as usize).chain(tables.iter().map(|t| t.log_height())).map(|h| h + 1).collect()
+    heights
+        .iter()
+        .map(|h| h.trailing_zeros() as usize)
+        .chain(tables.iter().map(|t| t.log_height()))
+        .chain([MaskAir.log_height()])
+        .map(|h| h + 1)
+        .collect()
 }
 
 /// The preprocessed commitment and lookup layout of a batch.
@@ -174,8 +202,28 @@ fn setup<A: BatchAir<HidingConfig>>(f: FriChoice, airs: &[WithTables<A>], degree
 pub type HiddenProof = BatchProof<HidingConfig>;
 
 /// Proves a statement: `airs` on `traces` with their public values, together with the
-/// tables they use, zero-knowledge.
+/// tables they use, zero-knowledge, every terminal masked with fresh randomness (`mask.rs`).
 pub fn prove_hidden_batch<A: BatchAir<HidingConfig>>(
+    f: FriChoice,
+    config: &HidingConfig,
+    airs: &[A],
+    traces: Vec<RowMajorMatrix<Val>>,
+    publics: Vec<Vec<Val>>,
+) -> HiddenProof {
+    let traces = batch_traces(airs, traces, &publics, mask::fresh);
+    prove_batch_traces(f, config, airs, traces, publics)
+}
+
+/// The traces a proof of `airs` on `traces` commits: the AIRs' and their tables', each
+/// followed by its mask columns with `mask()` (`mask::fresh` for a proof; tests give others),
+/// then the mask's table.
+pub fn batch_traces<A: CheckAir>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>], mask: impl FnMut() -> Mask) -> Vec<RowMajorMatrix<Val>> {
+    let tables = tables_of(airs);
+    with_tables(airs, traces, &with_table_publics(publics.to_vec(), &tables), &tables, mask)
+}
+
+/// Proves a statement from the traces of `batch_traces` (no check that the masks balance).
+pub fn prove_batch_traces<A: BatchAir<HidingConfig>>(
     f: FriChoice,
     config: &HidingConfig,
     airs: &[A],
@@ -184,9 +232,9 @@ pub fn prove_hidden_batch<A: BatchAir<HidingConfig>>(
 ) -> HiddenProof {
     let tables = tables_of(airs);
     let publics = with_table_publics(publics, &tables);
-    let heights: Vec<usize> = traces.iter().map(|t| t.height()).collect();
-    let traces = with_tables(airs, traces, &publics, &tables);
+    let heights: Vec<usize> = traces[..airs.len()].iter().map(|t| t.height()).collect();
     let all = WithTables::new(airs.iter().cloned(), &tables);
+    assert_eq!(traces.len(), all.len(), "the traces of `batch_traces`");
     let prover_data = setup(f, &all, &degree_bits(&heights, &tables)).unwrap();
     let trace_refs: Vec<_> = traces.iter().collect();
     prove_batch(config, &StarkInstance::new_multiple(&all, &trace_refs, &publics), &prover_data).unwrap()
@@ -194,7 +242,8 @@ pub fn prove_hidden_batch<A: BatchAir<HidingConfig>>(
 
 /// Verifies a statement: `airs` with traces of `heights` rows and their public values.
 /// The caller builds the AIRs, and with them every preprocessed column, from the public
-/// statement.
+/// statement; the tables, the mask's table and every AIR's lookups of the mask's keys are the
+/// verifier's own (`WithTables::new`), so a proof without them is not of this batch.
 pub fn verify_hidden_batch<A: BatchAir<HidingConfig>>(
     f: FriChoice,
     config: &HidingConfig,
@@ -211,6 +260,68 @@ pub fn verify_hidden_batch<A: BatchAir<HidingConfig>>(
     let all = WithTables::new(airs.iter().cloned(), &tables);
     let common = setup(f, &all, &degree_bits)?.common;
     verify_batch(config, &all, proof, &with_table_publics(publics, &tables), &common).map_err(|e| format!("{e:?}"))
+}
+
+/// The lookups of a proof as its verifier sees them: per AIR of the batch (`WithTables::new`:
+/// the AIRs, their tables, the mask's table), its lookups as the setup packs them and their
+/// challenges, which the verifier draws from the proof's transcript.
+pub struct Terminals<A> {
+    pub airs: Vec<WithTables<A>>,
+    pub publics: Vec<Vec<Val>>,
+    pub lookups: Vec<Lookups<Val>>,
+    pub challenges: Vec<Vec<Challenge>>,
+}
+
+impl<A: BaseAir<Val>> Terminals<A> {
+    /// The terminal that AIR `i` of the batch publishes for `trace` (as `batch_traces` gives
+    /// it), if it has lookups. Anyone can compute it for a guessed trace: the masks hide it.
+    pub fn of(&self, i: usize, trace: &RowMajorMatrix<Val>) -> Option<Challenge> {
+        use p3_lookup::{LogUpGadget, LookupProtocol};
+        let pre = self.airs[i].preprocessed_trace();
+        LogUpGadget::new().generate_permutation::<Val, Challenge>(trace, &pre, &self.publics[i], &self.lookups[i], &self.challenges[i]).1.map(|t| t.0)
+    }
+}
+
+/// `Terminals` of a proof of `airs` with traces of `heights` rows and their public values,
+/// from public data only, as `verify_hidden_batch` replays the transcript up to the lookups'
+/// challenges.
+pub fn terminals<A: BatchAir<HidingConfig>>(
+    f: FriChoice,
+    config: &HidingConfig,
+    airs: &[A],
+    heights: &[usize],
+    publics: Vec<Vec<Val>>,
+    proof: &HiddenProof,
+) -> Result<Terminals<A>, String> {
+    use p3_batch_stark::{BatchShape, BatchVerifierTranscript, Commitment};
+    use p3_lookup::LogUpGadget;
+
+    let tables = tables_of(airs);
+    let degree_bits = degree_bits(heights, &tables);
+    if proof.degree_bits != degree_bits {
+        return Err(format!("proof has degree bits {:?}, expected {degree_bits:?}", proof.degree_bits));
+    }
+    let all = WithTables::new(airs.iter().cloned(), &tables);
+    let common = setup(f, &all, &degree_bits)?.common;
+    let shape = BatchShape {
+        trace_widths: all.iter().map(BaseAir::<Val>::width).collect(),
+        public_value_counts: all.iter().map(BaseAir::<Val>::num_public_values).collect(),
+        preprocessed_widths: (0..all.len()).map(|i| common.preprocessed.as_ref().and_then(|g| g.instances[i].as_ref()).map_or(0, |m| m.width)).collect(),
+        has_preprocessed_commitment: common.preprocessed.is_some(),
+        num_lookup_instances: common.lookups.iter().filter(|l| !l.is_empty()).count(),
+        lookup_pow_bits: config.lookup_proof_of_work_bits(),
+        has_randomization_commitment: config.is_zk() == 1,
+        ood_pow_bits: config.ood_proof_of_work_bits(),
+    };
+    let mut challenger = config.initialise_challenger();
+    let mut transcript = BatchVerifierTranscript::<Challenger, Val, Challenge, Commitment<HidingConfig>>::new(&mut challenger, shape);
+    transcript.instance_bindings(&proof.degree_bits);
+    let publics = with_table_publics(publics, &tables);
+    transcript.main_phase(proof.commitments.main.clone(), &publics);
+    transcript.preprocessed_phase(common.preprocessed.as_ref().map(|g| g.commitment.clone()));
+    let challenges = transcript.lookup_phase(&common.lookups, &LogUpGadget::new(), proof.lookup_pow_witness).map_err(|e| format!("{e:?}"))?;
+    transcript.abort();
+    Ok(Terminals { airs: all, publics, lookups: common.lookups, challenges })
 }
 
 /// Proven and conjectured security (bits) of a statement: `airs` at `heights`, with their
@@ -278,14 +389,7 @@ pub fn security_hidden_batch<A: BatchAir<HidingConfig>>(
 
 /// Debug check of a statement's AIRs on their traces, with the tables: per AIR, the
 /// rows that break a constraint, and whether every bus balances.
-pub fn check_batch<A>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>]) -> (Vec<Vec<usize>>, bool)
-where
-    A: BaseAir<Val>
-        + Air<InteractionSymbolicBuilder<Val, Challenge>>
-        + for<'a> Air<DebugConstraintBuilder<'a, Val>>
-        + Clone
-        + Sync,
-{
+pub fn check_batch<A: CheckAir>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>]) -> (Vec<Vec<usize>>, bool) {
     let (failures, buses) = check(airs, traces, publics, false);
     let rows = failures
         .into_iter()
@@ -303,37 +407,23 @@ pub type Failures = Vec<Vec<(usize, usize)>>;
 
 /// `check_batch` in detail: per AIR, the constraints that fail, and the first bus that does
 /// not balance, by name (`local` for the lookups within an AIR).
-pub fn check_batch_failures<A>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>]) -> (Failures, Result<(), String>)
-where
-    A: BaseAir<Val>
-        + Air<InteractionSymbolicBuilder<Val, Challenge>>
-        + for<'a> Air<DebugConstraintBuilder<'a, Val>>
-        + Clone
-        + Sync,
-{
+pub fn check_batch_failures<A: CheckAir>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>]) -> (Failures, Result<(), String>) {
     check(airs, traces, publics, true)
 }
 
-fn check<A>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>], name_bus: bool) -> (Failures, Result<(), String>)
-where
-    A: BaseAir<Val>
-        + Air<InteractionSymbolicBuilder<Val, Challenge>>
-        + for<'a> Air<DebugConstraintBuilder<'a, Val>>
-        + Clone
-        + Sync,
-{
+fn check<A: CheckAir>(airs: &[A], traces: Vec<RowMajorMatrix<Val>>, publics: &[Vec<Val>], name_bus: bool) -> (Failures, Result<(), String>) {
     use p3_lookup::debug_util::{LookupDebugInstance, check_lookups};
     use p3_lookup::{Kind, Lookup};
 
     let tables = tables_of(airs);
     let publics = with_table_publics(publics.to_vec(), &tables);
-    let traces = with_tables(airs, traces, &publics, &tables);
     let failures = airs
         .iter()
         .zip(&traces)
         .zip(&publics)
         .map(|((air, trace), pv)| p3_air::check_all_constraints(air, trace, pv, None).failures.iter().map(|f| (f.row, f.constraint)).collect())
         .collect();
+    let traces = with_tables(airs, traces, &publics, &tables, mask::fresh);
     let all = WithTables::new(airs.iter().cloned(), &tables);
     let lookups: Vec<Lookups<Val>> = all.iter().map(Lookups::from_air::<Challenge, _>).collect();
     let pre: Vec<_> = all.iter().map(BaseAir::<Val>::preprocessed_trace).collect();
