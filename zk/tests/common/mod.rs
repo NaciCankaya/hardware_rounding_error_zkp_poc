@@ -11,6 +11,8 @@ use poc_zk::epilogue::fp32_to_bf16_rne;
 use poc_zk::hidden;
 use poc_zk::job::{self, PocOpening};
 use poc_zk::poc::{Op, Opened, QWEN3_4B, Qk, R2, Statement, W, bf16_bytes};
+#[allow(unused_imports)]
+pub use poc_zk::poc::Proj;
 use poc_zk::rope;
 use poc_zk::norm;
 use poc_zk::soft;
@@ -119,20 +121,43 @@ pub struct Hier {
     pub top: Tree,
 }
 
+/// The values of a group of a hierarchical commitment: all of them, as one message or in rows of
+/// `k` values; or of a matrix of `n` rows of `k` values only the rows given, the digests of the
+/// others random (a matrix too large to hash whole in a test: the embedding).
+pub enum Content {
+    Values(Vec<u16>, Option<usize>),
+    Rows { n: usize, k: usize, rows: BTreeMap<usize, Vec<u16>> },
+}
+
 impl Hier {
     /// `groups`: (index, name, values, values per row in row mode).
     pub fn new(tree: &'static str, key: Cv, n: usize, seed: u64, groups: Vec<(usize, String, Vec<u16>, Option<usize>)>) -> Self {
+        Self::of(tree, key, n, seed, groups.into_iter().map(|(i, name, values, row)| (i, name, Content::Values(values, row))).collect())
+    }
+
+    /// `groups`: (index, name, content).
+    pub fn of(tree: &'static str, key: Cv, n: usize, seed: u64, groups: Vec<(usize, String, Content)>) -> Self {
         let mut top = bytes(seed, 32 * n);
         let groups: BTreeMap<usize, Group> = groups
             .into_iter()
-            .map(|(i, name, values, row)| {
-                let (tree, rows) = match row {
-                    Some(k) => {
+            .map(|(i, name, content)| {
+                let (tree, rows) = match content {
+                    Content::Values(values, Some(k)) => {
                         let rows: Vec<Vec<u8>> = values.chunks(k).map(bf16_bytes).collect();
                         let digests = rows.iter().flat_map(|r| cv_bytes(&Tree::new(&key, r.clone()).root())).collect();
                         (Tree::new(&key, digests), Some(rows))
                     }
-                    None => (Tree::new(&key, bf16_bytes(&values)), None),
+                    Content::Values(values, None) => (Tree::new(&key, bf16_bytes(&values)), None),
+                    Content::Rows { n, k, rows: given } => {
+                        let mut digests = bytes(seed + 1, 32 * n);
+                        let mut rows = vec![vec![]; n];
+                        for (&r, values) in &given {
+                            assert_eq!(values.len(), k);
+                            rows[r] = bf16_bytes(values);
+                            digests[32 * r..32 * r + 32].copy_from_slice(&cv_bytes(&Tree::new(&key, rows[r].clone()).root()));
+                        }
+                        (Tree::new(&key, digests), Some(rows))
+                    }
                 };
                 top[32 * i..32 * i + 32].copy_from_slice(&cv_bytes(&tree.root()));
                 (i, Group { name, tree, rows })
@@ -192,6 +217,10 @@ fn bf16_at(msg: &[u8], offset: usize, n: usize) -> Vec<u16> {
 pub fn flat_spot(st: &Statement) -> Option<(bool, usize)> {
     let d = st.dims;
     match &st.op {
+        _ if d.kv_rows && matches!(st.op, Op::Score(..) | Op::GemmV(_) | Op::Rope(Qk::K, _) | Op::Value(..)) => None,
+        Op::Embed => Some((false, 2 * st.id_value())),
+        Op::FinalNorm => Some((false, 2 * st.hidden_value(17))),
+        Op::Res(e) if st.layer + 1 == d.layers => Some((false, 2 * st.hidden_value(e[0]))),
         Op::Score(h, e) => Some(st.kv_row(false, d.kv_group(*h), e[0])),
         Op::GemmV(e) => Some((false, st.kv_row(true, e[0] / d.head_dim, st.token).1 + 2 * (e[0] % d.head_dim))),
         Op::Rope(Qk::K, e) => Some((false, 2 * st.key_value(e[0]))),
@@ -205,6 +234,11 @@ pub fn data(st: &Statement) -> Data {
     data_with(st, 0)
 }
 
+/// The token id of the embedding lookup's data, by its salt.
+pub fn token_id(st: &Statement, salt: u64) -> usize {
+    (5807 + 7919 * salt as usize) % st.dims.vocab
+}
+
 /// `data` from other random tensors: `salt` = 0 gives `data`'s.
 pub fn data_with(st: &Statement, salt: u64) -> Data {
     let bf16 = |seed: u64, n: usize| bf16(seed + 1000 * salt, n);
@@ -214,8 +248,32 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
     let (b1, b0) = st.flats();
     let mut r1 = b1.map_or(vec![], |n| bf16_bytes(&bf16(21, n / 2)));
     let r0 = b0.map_or(vec![], |n| bf16_bytes(&bf16(22, n / 2)));
-    let rows: BTreeMap<usize, Vec<u16>> = st.weights().map_or(BTreeMap::new(), |(w, rows)| rows.iter().map(|&n| (n, bf16(100 + n as u64, d.w_shape(w).1))).collect());
+    // with the key and value rows in R2: the tensor of a KV head's key or value rows, and where
+    // position p's row starts in it
+    let kv = |value: bool, g: usize, p: usize| {
+        let (tensor, at) = st.kv_tensor(value, g, p);
+        (tensors.iter().position(|&t| t == tensor).unwrap(), at)
+    };
+    let mut rows: BTreeMap<usize, Vec<u16>> = st.weights().map_or(BTreeMap::new(), |(w, rows)| rows.iter().map(|&n| (n, bf16(100 + n as u64, d.w_shape(w).1))).collect());
     match &st.op {
+        Op::Embed => {
+            // R1's token id, the row of embed.w at it, and R2's embed that row
+            let id = token_id(st, salt);
+            let at = 2 * st.id_value();
+            r1[at..at + 4].copy_from_slice(&(id as u32).to_le_bytes());
+            rows.insert(id, bf16(100 + id as u64, d.hidden));
+            r2[0] = rows[&id].clone();
+        }
+        Op::FinalNorm => {
+            let x = bf16_at(&r1, 2 * st.hidden_value(0), d.hidden);
+            r2[0] = rmsnorm::trace::<Val>(&x, &rows[&0]).unwrap().y;
+        }
+        Op::Res(e) if st.layer + 1 == d.layers => {
+            for &j in e {
+                let at = 2 * st.hidden_value(j);
+                r1[at..at + 2].copy_from_slice(&add(r2[0][j], r2[1][j]).to_le_bytes());
+            }
+        }
         Op::Rms | Op::Rms1 => r2[1] = rmsnorm::trace::<Val>(&r2[0], &rows[&0]).unwrap().y,
         Op::QkNorm(_, e) => {
             for &h in e {
@@ -224,7 +282,7 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
                 r2[1][lo..hi].copy_from_slice(&y);
             }
         }
-        Op::Gemm(_, e) => {
+        Op::Gemm(_, e) | Op::LmHead(e) => {
             let a: Vec<&[u16]> = vec![r2[0].as_slice(); e.len()];
             let b: Vec<&[u16]> = e.iter().map(|n| rows[n].as_slice()).collect();
             let (_, results) = hidden::kwalk_trace::<Val>(&a, &b, 1).unwrap();
@@ -240,6 +298,11 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
             let b: Vec<&[u16]> = e.iter().map(|n| rows[n].as_slice()).collect();
             let (_, results) = hidden::kwalk_trace::<Val>(&a, &b, 1).unwrap();
             for (&n, &r) in e.iter().zip(&results) {
+                if d.kv_rows {
+                    let (t, at) = kv(true, n / d.head_dim, st.token);
+                    r2[t][at + n % d.head_dim] = fp32_to_bf16_rne(r);
+                    continue;
+                }
                 let at = st.kv_row(true, n / d.head_dim, st.token).1 + 2 * (n % d.head_dim);
                 r1[at..at + 2].copy_from_slice(&fp32_to_bf16_rne(r).to_le_bytes());
             }
@@ -252,6 +315,10 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
                 let out = add(mul(x, st.cos[i]), mul(y, rope::sine(st.sin[i], i, n)));
                 match qk {
                     Qk::Q => r2[1][j] = out,
+                    Qk::K if d.kv_rows => {
+                        let (t, at) = kv(false, j / n, st.token);
+                        r2[t][at + i] = out;
+                    }
                     Qk::K => r1[2 * st.key_value(j)..2 * st.key_value(j) + 2].copy_from_slice(&out.to_le_bytes()),
                 }
             }
@@ -308,6 +375,10 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
             for b in order {
                 let block = value::block(b, keys);
                 let row = |i: usize| {
+                    if d.kv_rows {
+                        let (t, at) = kv(true, d.kv_group(*h), norm::BLOCK * b + i);
+                        return r2[t][at..at + n].to_vec();
+                    }
                     let (cached, offset) = st.kv_row(true, d.kv_group(*h), norm::BLOCK * b + i);
                     bf16_at(if cached { &r0 } else { &r1 }, offset, n)
                 };
@@ -327,6 +398,10 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
             let keys: Vec<Vec<u16>> = e
                 .iter()
                 .map(|&key| {
+                    if d.kv_rows {
+                        let (t, at) = kv(false, d.kv_group(*h), key);
+                        return r2[t][at..at + d.head_dim].to_vec();
+                    }
                     let (cached, offset) = st.kv_row(false, d.kv_group(*h), key);
                     bf16_at(if cached { &r0 } else { &r1 }, offset, d.head_dim)
                 })
@@ -334,8 +409,10 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
             let a: Vec<&[u16]> = vec![q.as_slice(); e.len()];
             let b: Vec<&[u16]> = keys.iter().map(Vec::as_slice).collect();
             let (_, results) = hidden::kwalk_trace::<Val>(&a, &b, 1).unwrap();
+            // the scores: the last tensor (after the key rows, with them in R2)
+            let out = r2.len() - 1;
             for (&n, &r) in e.iter().zip(&results) {
-                (r2[1][2 * n], r2[1][2 * n + 1]) = (r as u16, (r >> 16) as u16);
+                (r2[out][2 * n], r2[out][2 * n + 1]) = (r as u16, (r >> 16) as u16);
             }
         }
     }
@@ -358,10 +435,15 @@ pub const R0_KEY: u64 = 4;
 
 pub fn commit(st: &Statement, data: &Data) -> Committed {
     let (d, l) = (st.dims, st.layer);
-    let tensors = st.tensors().into_iter().zip(&data.r2).map(|(g, v)| (d.r2_index(l, g), g.name(l), v.clone(), None)).collect();
-    let r2 = Hier::new("R2", key(R2_KEY), d.r2_groups(), 5, tensors);
+    let tensors = st.tensors().into_iter().zip(&data.r2).map(|(g, v)| (st.r2_index(g), g.name(l), v.clone(), None)).collect();
+    let r2 = Hier::new("R2", key(R2_KEY), st.r2_groups(), 5, tensors);
     let w = st.weights().map(|(w, _)| {
         let (n, k) = d.w_shape(w);
+        // the embedding: the rows read, the other rows' digests random
+        if w == W::Embed {
+            let content = Content::Rows { n, k, rows: data.rows.clone() };
+            return Hier::of("W", key(W_KEY), d.w_groups(), 6, vec![(d.w_index(l, w), w.name(l), content)]);
+        }
         let mut values = bf16(7, n * k);
         for (&r, row) in &data.rows {
             values[r * k..(r + 1) * k].copy_from_slice(row);
@@ -382,11 +464,23 @@ pub fn with_roots(st: &Statement, c: &Committed) -> Statement {
 pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>)> {
     let (d, l) = (st.dims, st.layer);
     // the PoC's leaves: one value, except the rows of the norms and their weights
-    let r2 = |g: R2, start: usize, count: usize, leaf: usize| c.r2.open(d.r2_index(l, g), start, count, leaf);
+    let r2 = |g: R2, start: usize, count: usize, leaf: usize| c.r2.open(st.r2_index(g), start, count, leaf);
     let w = |w: W, start: usize| c.w.as_ref().unwrap().open(d.w_index(l, w), start, 1, 2 * d.w_shape(w).1);
     let one = |g: R2, j: usize| r2(g, j, 1, 2);
-    let row = |g: R2| if matches!(g, R2::Rms1 | R2::Rms2) { r2(g, 0, 1, 2 * d.hidden) } else { r2(g, 0, d.r2_values(g), 2) };
+    let row = |g: R2| if matches!(g, R2::Rms1 | R2::Rms2 | R2::FinalNorm) { r2(g, 0, 1, 2 * d.hidden) } else { r2(g, 0, d.r2_values(g), 2) };
+    // the token's hidden state in R1, from value j on
+    let hidden = |j: usize, n: usize| c.r1.as_ref().unwrap().open("hidden", st.token - st.ctx, 2 * st.hidden_value(j), 2 * st.hidden_value(j + n));
     match &st.op {
+        Op::Embed => {
+            // the row committed whole: the data's, at R1's token id as the prover opens it
+            let rows = c.w.as_ref().unwrap().groups[&d.w_index(l, W::Embed)].rows.as_ref().unwrap();
+            let id = rows.iter().position(|r| !r.is_empty()).unwrap();
+            let (at, r1) = (2 * st.id_value(), c.r1.as_ref().unwrap());
+            vec![(None, vec![r1.open("tokens", st.token - st.ctx, at, at + 4), w(W::Embed, id), r2(R2::Prev, 0, 1, 2 * d.hidden)])]
+        }
+        Op::FinalNorm => vec![(None, vec![hidden(0, d.hidden), w(W::Norm, 0), row(R2::FinalNorm)])],
+        Op::LmHead(e) => e.iter().map(|&n| (Some(n), vec![row(R2::FinalNorm), w(W::Embed, n), one(R2::Logits, n)])).collect(),
+        Op::Res(e) if l + 1 == d.layers => e.iter().map(|&j| (Some(j), vec![one(R2::Res1, j), one(R2::Down, j), hidden(j, 1)])).collect(),
         Op::Rms => vec![(None, vec![row(R2::Res1), w(W::Rms2, 0), row(R2::Rms2)])],
         Op::Rms1 => vec![(None, vec![row(R2::Prev), w(W::Rms1, 0), row(R2::Rms1)])],
         Op::QkNorm(qk, e) => {
@@ -402,10 +496,13 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
         Op::Res(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Res1, j), one(R2::Down, j), one(R2::Res2, j)])).collect(),
         Op::Res1(e) => e.iter().map(|&j| (Some(j), vec![one(R2::Prev, j), one(R2::OProj, j), one(R2::Res1, j)])).collect(),
         Op::GemmV(e) => {
-            let (r1, n) = (c.r1.as_ref().unwrap(), d.head_dim);
+            let n = d.head_dim;
             let out = |j: usize| {
+                if d.kv_rows {
+                    return r2(R2::Val(j / n), st.token, 1, 2 * n);
+                }
                 let at = st.kv_row(true, j / n, st.token).1;
-                r1.open(&format!("v/{l}/{}", j / n), st.token - st.ctx, at, at + 2 * n)
+                c.r1.as_ref().unwrap().open(&format!("v/{l}/{}", j / n), st.token - st.ctx, at, at + 2 * n)
             };
             e.iter().map(|&j| (Some(j), vec![row(R2::Rms1), w(W::V, j), out(j)])).collect()
         }
@@ -446,6 +543,10 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
                 let block = value::block(b, st.token + 1);
                 let mut o = vec![r2(R2::Soft(*h), norm::BLOCK * b, block.keys, 6)];
                 for key in norm::BLOCK * b..norm::BLOCK * b + block.keys {
+                    if d.kv_rows {
+                        o.push(r2(R2::Val(g), key, 1, 2 * n));
+                        continue;
+                    }
                     let (cached, at) = st.kv_row(true, g, key);
                     let flat = if cached { c.r0.as_ref() } else { c.r1.as_ref() }.unwrap();
                     o.push(flat.open(&format!("v/{l}/{g}"), if cached { key } else { key - st.ctx }, at, at + 2 * n));
@@ -463,6 +564,7 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
             let (n, norm) = (d.head_dim, qk.io().1);
             let out = |j: usize| match qk {
                 Qk::Q => one(R2::QRope, j),
+                Qk::K if d.kv_rows => r2(R2::Key(j / n), st.token, 1, 2 * n),
                 Qk::K => {
                     let at = st.kv_row(false, j / n, st.token).1;
                     c.r1.as_ref().unwrap().open(&format!("k/{l}/{}", j / n), st.token - st.ctx, at, at + 2 * n)
@@ -473,6 +575,9 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
         Op::Score(h, e) => {
             let n = d.head_dim;
             let key = |pos: usize| {
+                if d.kv_rows {
+                    return r2(R2::Key(d.kv_group(*h)), pos, 1, 2 * n);
+                }
                 let (cached, at) = st.kv_row(false, d.kv_group(*h), pos);
                 let flat = if cached { c.r0.as_ref() } else { c.r1.as_ref() }.unwrap();
                 flat.open(&format!("k/{l}/{}", d.kv_group(*h)), if cached { pos } else { pos - st.ctx }, at, at + 2 * n)
@@ -513,12 +618,18 @@ pub fn blank(layer: usize, op: Op, tokens: usize, token: usize, ctx: usize) -> S
         r0_key: kc(R0_KEY),
         cos,
         sin,
+        layer0: false,
     }
 }
 
 /// `setup` for token `token` of a request of `tokens` tokens after a cached context of `ctx`.
 pub fn setup_at(layer: usize, op: Op, tokens: usize, token: usize, ctx: usize) -> (Statement, Data, Opened) {
-    let st = blank(layer, op, tokens, token, ctx);
+    setup_st(&blank(layer, op, tokens, token, ctx))
+}
+
+/// `setup` for a statement of zero roots (`blank`, changed).
+pub fn setup_st(st: &Statement) -> (Statement, Data, Opened) {
+    let st = st.clone();
     let data = data(&st);
     let c = commit(&st, &data);
     let st = with_roots(&st, &c);

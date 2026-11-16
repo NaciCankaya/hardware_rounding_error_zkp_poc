@@ -1,4 +1,4 @@
-# Sampled replay of GPU inference — everything except the zero-knowledge proof
+# Sampled replay of GPU inference, with zero-knowledge proofs of its elements
 
 Floating-point rounding errors produced by ML hardware are understandable and predictable, with
 full-software emulation. The emulator and its validation are in
@@ -8,8 +8,11 @@ verification protocol on it.
 
 A proof of concept for verifying GPU inference bit for bit by sampling: the prover commits to its
 computation, the verifier samples small pieces of it, and each sampled piece is proven to be
-exactly what the hardware and software stack computes. The proof itself is a **placeholder**
-(`poc/placeholder.py`); everything around it is real.
+exactly what the hardware and software stack computes. Every element kind and the layer-0 spot
+checks have real zero-knowledge proofs (`zk/`, [below](#zero-knowledge-proofs-of-the-mlp-elements)).
+The **placeholder** (`poc/placeholder.py`), which hands the witness over in plaintext, is left as
+the plaintext reference the proofs are tested against; no verdict depends on it. Everything
+around the proofs is real.
 
 **Scenario:** prefill inference, Qwen3-4B, one H100, stock HuggingFace transformers with cuBLAS and
 FlashAttention-2 2.8.3, batch 1. Decode is out of scope.
@@ -25,7 +28,7 @@ Start with `poc.ipynb`. It runs the whole protocol and is checked in with its ou
 | 2 | verifier | | Challenge tokens (uniformly). |
 | 3 | prover | GPU, then CPU | Rerun the prefill, keep the challenged tokens' rows, and rebuild R1's BLAKE3 tree on the CPU (it must reproduce the root). Recompute FlashAttention's interior with the emulator. Commit every interior value of each challenged token (tree **R2**, one per token). |
 | 4 | verifier | | Challenge elements, each with probability proportional to its work; and, optionally, layer-0 spot checks on tokens drawn from the whole sequence. |
-| 5 | prover | CPU | One proof per sampled element (**placeholder**). |
+| 5 | prover | CPU | Zero-knowledge proofs of the sampled elements, and of the elements of each layer-0 spot check (`zk/`). |
 | 6 | verifier | CPU | Check every proof against the roots of W, R1 and R2 (W: the root recorded at round one), and the RoPE tables against its own. |
 
 Why R1 holds keys and values: a token's forward pass reads the keys and values of every earlier
@@ -178,7 +181,8 @@ there.
 **Layer-0 spot checks** (`poc/layer0.py`, setting `layer0_checks`) close this variant. The verifier draws
 tokens from the whole sequence, not only challenged ones, and the prover proves that each one's
 committed layer-0 key and value rows follow from its committed token id and its position: embedding
-lookup, RMSNorm, `k_proj`/`v_proj`, QK-norm, RoPE. One check is about 5.2M multiply-accumulates
+lookup, RMSNorm, `k_proj`/`v_proj`, QK-norm, RoPE, each element of it proven in zero knowledge
+([below](#layer-0-spot-checks-in-zero-knowledge)). One check is about 5.2M multiply-accumulates
 (0.13% of a token's work), so a verifier can afford many: with c checks, a replaced or shifted
 prefix of P tokens out of M is caught with probability 1 − (1 − P/M)^c (about 94% for 46 of 500
 with 30 checks). The RoPE tables come from the verifier: `poc/rope.py` computes them from the
@@ -197,7 +201,8 @@ falsified positions; a short hidden prompt is a small fraction. Not demonstrated
 
 ## The placeholder
 
-`prove(statement, witness)` and `verify(statement, proof, tok, E)` in `poc/placeholder.py`.
+`prove(statement, witness)` and `verify(statement, proof, tok, E)` in `poc/placeholder.py`: what
+every proof is about, and its plaintext check.
 
 - **Statement (public):** `{"token", "M", "element", "roots": {"W", "Wkey", "R1", "R1key", "R2",
   "R2key"}}`, plus `R0`, `R0key` with a cached context (`…key` is the unkeyed BLAKE3 hash of that
@@ -209,14 +214,20 @@ falsified positions; a short hidden prompt is a small fraction. Not demonstrated
   the stated key commitment, and the output equals the element's relation applied to the inputs.
 
 The placeholder hands over the witness in plaintext and the verifier recomputes the relation with
-the emulator. Nothing else depends on how these two functions work.
+the emulator. No verdict depends on it any more: `protocol.prove` hands the witness that
+`placeholder.prove` holds to `poc/zk.py`, and `protocol.verify` checks zero-knowledge proofs only
+(its verdict's `by_system` counts every element as `zk`). `verify`, and `verify_layer0` for a whole
+layer-0 spot check, remain the plaintext reference of the relations, which the tests hold the
+proofs to (`tests/test_zk_mlp.py`, `scripts/check_vectors.py`).
 
 ## Zero-knowledge proofs of the MLP elements
 
 The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, called from
 `poc/zk.py`): `("rms", l, 2)`, `("gemm", l, "gate" | "up" | "down", n)`, `("silu", l, j)`,
-`("mul", l, j)` and `("res", l, 2, j)`, except the last layer's `res2`, whose output is R1's
-`hidden`. Every other element kind still uses the placeholder.
+`("mul", l, j)` and `("res", l, 2, j)`; the last layer's `res2` writes the token's row of R1's
+`hidden`, opened from R1 as the attention block's key and value rows are (below). So have the
+attention block's elements, the elements around the layers and the layer-0 spot checks (the
+sections after this one): every element kind.
 
 - **What a proof shows:** with the same statement and witness as the placeholder's, the openings
   hash to the W and R2 roots under keys that hash to the key commitments (keyed BLAKE3 inside the
@@ -257,11 +268,15 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
   against the H100's tables (`exhaustive_rsq` in `zk/tests/rmsnorm.rs`, ignored by default,
   needs `POC_TABLES`). `prove` reports an element outside (or one whose relation does not
   hold) and gives it no proof, so it fails verification; the rest of its batch is proven. Of
-  the 1,506 covered elements of the test vectors' honest run, none is outside.
+  the 2,570 elements of the test vectors' honest run, every one of them covered now, none is
+  outside (`poc-zk check`).
 - **Files:** `prove` writes one proof per bundle, `proofs/zk_<t>/<i>.bin` (i the bundle's first
-  batch), and puts `{"system": "zk", "batch": i}` in place of a covered element's placeholder
-  proof; `verify` checks them with `poc-zk verify` from public data only and counts the elements
-  per proof system (`by_system`).
+  batch; `zk_layer0_<j>/` for the layer-0 spot check of token j), and puts `{"system": "zk",
+  "batch": i}` in place of an element's placeholder proof, or `{"system": "zk", "batch": i,
+  "error": kind}` for one it could not prove: the kind only, since the reason may hold private
+  values (the token id of an embedding lookup); the reason stays in the prover's summary.
+  `verify` checks them with `poc-zk verify` from public data only and counts the elements per
+  proof system (`by_system`: every one `zk`).
 - **A known hang:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
   (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
   rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
@@ -272,6 +287,7 @@ The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, 
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
                                           # build.rs runs python3 (or POC_PYTHON), standard library only
 cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
+                                          # the embedding lookup at a private row (tests/embed.rs),
                                           # the GEMM's edge cases (tests/full_range.rs), the product's and
                                           # the residual add's (tests/pointwise.rs), RMSNorm's (tests/rmsnorm.rs)
 POC_VECTORS=PACKAGE python -m pytest -s tests/test_zk_mlp.py    # on the test-vector package (POC_ZK_FULL=1: every batch)
@@ -321,8 +337,10 @@ The same statement, batching and proof system cover every element of the attenti
   request's for cached positions: chunks of the one message with their paths to the public root, in
   the same opening circuit. Their statement also names the roots and key commitments of R1 and R0,
   the token's position, the request's tokens and the context length, which fix where the rows are.
-  In the protocol variant without key and value rows in round one (`r1_kv: false`) the four keep
-  the placeholder.
+  In the protocol variant without key and value rows in round one (`r1_kv: false`) the four open
+  them in R2, where the token's round two commits them (a tensor per layer, KV head and kind, of
+  the positions up to the token's, `slices.r2_groups(kv_rows=True)`); the circuits are the same,
+  only the openings differ.
 - **FP32 values:** a score reaches the opening circuit as the two 16-bit halves of its pattern.
 - **RoPE's constants:** the statement carries the public cosine and sine of the token's position;
   the sign of the rotated value is moved into the sine, which is exact for every value but NaN.
@@ -342,8 +360,8 @@ The same statement, batching and proof system cover every element of the attenti
 - **The output accumulation** rejects an accumulator that is subnormal or NaN after its rescale
   (the block FMA takes ±0, normal numbers and ±inf), and **the final division** a softmax sum
   that is not a positive normal number (for a zero sum the PoC divides by 1).
-- **Still on the placeholder,** outside the attention block: the last layer's `res2`,
-  `final_norm`, `lm_head`, `embed` and the layer-0 checks.
+- **Around the layers,** the last layer's `res2`, `final_norm`, `lm_head` and `embed`, and the
+  layer-0 spot checks have proofs too (below, after the bundles).
 
 Measured on the test vectors' honest run, the first batch of each operation per token, one proof per
 batch, one at a time on 12 cores (Intel Xeon Platinum 8480CL):
@@ -373,9 +391,13 @@ other work on the node; the bundles are described below):
 The bit-flip run fails on exactly the flipped element ("value 1234 of L5/gate is committed as
 0xbf65, the operation gives 0xbf6d"), which gets no proof; the other elements of its batch are
 proven without it. The hidden-prefix run fails on the one element that is false in it, which the
-placeholder still checks. A proof of a bundle takes 35 s (median; at most 56 s) and at most 5.2 GB.
+placeholder still checked then. A proof of a bundle takes 35 s (median; at most 56 s) and at most 5.2 GB.
 The prover's hang (above) hit 4 of the 479 bundle proofs and 15 of the 918 single ones; each was
-proven on a later attempt.
+proven on a later attempt. These runs predate the proofs around the layers: their placeholder
+elements (`embed`, `final_norm`, `lm_head`, the last layer's `res2`) are now proven in zero
+knowledge too, token 20's embedding lookup among them (its proof fails: the test vectors' set,
+below), so their counts, batches, bundles and times are no longer those of `prove`; they have not
+been measured again.
 
 ### Bundles: batches that share a proof
 
@@ -418,6 +440,122 @@ the opening circuits to 744,448 rows; the default caps give 138 proofs and 550,9
 
 
 
+### Around the layers: the embedding lookup, the last residual add, the final norm, the LM head
+
+The elements outside the layers, and the last layer's residual add, which writes R1:
+
+| Element | Operation | Cap per batch |
+|---|---|---|
+| `("embed",)` | the row of `embed.w` at the token id, which is R1's: R2's `embed` is that row (at a private row, below) | 1 |
+| `("res", L-1, 2, j)` | residual add; the output is value j of the token's row of R1's `hidden` | 64 |
+| `("final_norm",)` | RMSNorm of the token's row of R1's `hidden`, weight `norm.w` | one row |
+| `("lm_head", n)` | K-walk and BF16 epilogue of `final_norm` and row n of `embed.w` (the tied LM head) | 28 |
+
+- **Statement:** as the attention block's, with R1's root and key commitment where they read R1:
+  the token id at its position, and the hidden state, chunks of R1's one message whose place the
+  token's position and the request's tokens fix (the token ids, padded to whole chunks, then the
+  hidden states; in both protocol variants). The three without a layer take the layer whose
+  elements they follow: the embedding lookup layer 0, the final norm and the LM head the last one
+  (`poc/zk.py`, which gives them those bundles); a statement of another layer is rejected. The
+  operation circuits are the ones above (RMSNorm, the K-walk, the residual add), but for the
+  embedding lookup's.
+- **The embedding lookup at a private row** (`zk/src/embed.rs`): the opened row is row `token_id`
+  of `embed.w`, the token id being R1's, and neither is revealed. `embed.w` is committed row by
+  row, so the row's digest is entry `token_id` of the list of 151,936 row digests (4,748 chunks
+  under 13 levels), whose chunk and path a public schedule would give away. The operation's own
+  AIR opens it with the same rows for every index: the row (80 block compressions and 4 parents
+  up to its digest D; its words are R2's `embed`), chunk c = `token_id` / 32 of the list (16
+  blocks) and its path, one row per level, up to the list's root, which the openings place into
+  W's list of tensor digests (node `EXTERNAL` on their bus of chaining values). The index is in
+  columns, the same on every row: c's bits are the counter of the chunk's blocks (counter
+  binding) and the side of the node at each level (direction bits = index bits); the token id's
+  halves, received from R1, are 32c + 2j + h, with j one-hot over the chunk's blocks and h the
+  half of block j where D is received (offset selection), and the token id is below the
+  vocabulary. BLAKE3's tree carries the odd last node of a level up instead of hashing it; the
+  path carries c's node exactly where it is the level's last and even (c's bits from that level
+  up are those of n − 1, whose bit there is 0), the level's row computing a compression nothing
+  reads. Every index thus has the same 13 level rows and 16 block rows (rows past the end of a
+  shorter last chunk are dummies too), and the proof reveals nothing about the id; by collision
+  resistance of the compression, the opened row is the token id's and no other. Its rows start
+  from W's key, received from the openings' row of W's key commitment, which counts them. An AIR
+  of its own keeps the other operations' openings unchanged: their circuits and columns are the
+  same.
+- **In a bundle:** the lookup's AIR is a part like the others, its streams named by its part. Its
+  key is the index of W's key in the bundle's openings, its row's tree has a bus of its own, and
+  it sends the list's root as node `EXTERNAL`: names that are not a part's, so a bundle holds at
+  most one lookup (a token has one). Its 113 compressions are its own AIR's rows, not counted in
+  the bundle's caps, which bound the openings.
+- **The LM head's cap:** a row costs its 84 compressions, the chunk of the list of row digests
+  that holds its digest (16 blocks, 13 levels) and its logit's chunk of R2's `logits` (16 and 9),
+  wherever the rows lie: 28 rows keep the openings within 4,096 compressions (at most 3,970, with
+  no node of a path shared; 29 could need 4,108), as 32 `gate` rows do.
+- **Scope:** the embedding lookup takes every row of a vocabulary of up to 2^20 rows; the others
+  are RMSNorm, the GEMM and the residual add with their scope above.
+- **Tested:** `zk/tests/embed.rs` proves and verifies the lookup for vocabularies of every shape of
+  the list's tree (one chunk, a partial last chunk, a last block of one digest, the model's), rows
+  in its perfect and in its irregular part (levels that carry a node up), the first and the last,
+  and checks that the preprocessed columns are the same for every row of a vocabulary; and forged
+  witnesses, each rejected by the one constraint or bus that excludes it (another row than the
+  token id's, the token id in another index's halves, a node on the other side, another counter,
+  another entry of the chunk, a level that carries its node or not against the tree, an entry
+  past the vocabulary, a list root other than W's entry, among others). `zk/tests/poc.rs`,
+  `bundle.rs` and `cli.rs` take the four elements through the tampering, statement-binding,
+  bundle and job checks of the others.
+
+On the test vectors: the honest run's 2 embedding lookups, 2 final norms and 196 LM-head rows pass
+`poc-zk check`, and the first batch of each proves and verifies with the other operations' in the
+token's bundles (`tests/test_zk_mlp.py`); the run has no element of the last layer's residual add,
+which `test_offsets` proves and verifies on random data at small dimensions, committed with the
+PoC's own code. In the hidden-prefix set, token 20's lookup gets no proof (its relation fails: R2's
+`embed` is the hidden text's row, not that of R1's token id), and the proof says so by the kind of
+failure only; every other element of the set is proven.
+
+Measured at the caps (synthetic data, one run each of `cargo test --release --test poc bench --
+--ignored` with `POC_OP` `embed`, `final_norm`, `lm_head` and `POC_N` 28, `res2last` and 64), one
+proof at a time on the 4 cores above, in a session where 32 `gate` elements took 11.4 s (6.1 s
+above, on the same machine at another time): the embedding lookup 0.7 s at 0.4 GB peak memory,
+19.1 MB (two AIRs of BLAKE3 rows: the openings' 153 compressions and the lookup's 113); the final
+norm 2.6 s at 1.8 GB, 11.0 MB; 28 LM-head rows 10.5 s at 4.5 GB, 11.2 MB (3,699 compressions); 64
+residual adds of the last layer 2.2 s at 1.6 GB, 10.6 MB; each verifies in 0.19–0.25 s. 128 bits
+proven security hold for each at its cap, alone and in bundles (`security` in `zk/tests/poc.rs` and
+`zk/tests/bundle.rs`), and for the four elements that read the key and value rows with them in R2.
+
+### Layer-0 spot checks in zero knowledge
+
+A check of token j is the elements of j that compute its layer-0 key and value rows from its token
+id (`layer0.specs`): the embedding lookup, `rms1`, all 1,024 outputs of `k_proj` and of `v_proj`,
+QK-norm of the 8 key heads and RoPE of the 1,024 key values, 3,082 elements, each proven as a
+sampled element is (above), the RoPE tables of position j as for a challenged token. What they pass
+to one another, which nothing committed before the challenge holds for an unchallenged token (the
+embedding row, `rms1`, `k_proj`, `k_norm`), the prover commits in a commitment of the check's own,
+in R2's place (`slices.l0_groups`: those four tensors, key tag `L0/<j>`), whose root and key
+commitment come with the proofs (`proofs/layer0.pkl`). The root is chosen after the challenge, but
+every element of the check is proven against it, so it only binds the values one proof writes to
+those another reads; it reveals nothing about them. The roots of W and R1 are the verifier's own: a
+check under any other is rejected. A check holds iff all its elements are proven.
+
+- **Statements:** a job file of the check's token says so (`"layer0": true`); its statements take
+  the check's commitment's four tensors for R2's, and are rejected for any other operation, layer,
+  a cached context, or the key and value rows in R2 (`layer0_checks` needs them in round one).
+- **Batches and bundles:** the caps of a challenged token's batches: 32 `k` or `v` outputs, one
+  QK-norm head row, 64 RoPE values. The check's 3,082 elements are 90 batches in 65 bundles: a
+  batch of 32 consecutive outputs of `k_proj` or `v_proj` is about 2,840 compressions, a bundle
+  of its own; the lookup and `rms1` share the first `k` batch's, the 8 QK-norm rows and 13 of the
+  16 RoPE batches the last `v` batch's (4,007 compressions), and the other 3 RoPE batches one more.
+  So no larger caps are needed for the whole rows a check proves: the small batches share proofs.
+
+Measured on the test vectors' check of token 269 (honest run), every element proven and verified
+through `zk.prove_token` and `zk.verify_token`, one proof at a time on the 4 cores above (in the
+same session as the measurements of the section before): 65 proofs, 751 MB, 10.5 minutes to prove (9.7 s
+per proof, median; at most 12.0 s), 15.5 s to verify, 4.9 GB peak memory. `poc-zk check` of the
+check's 3,082 elements takes 6 s. The honest run's three checks hold; the hidden-prefix run's
+checks of tokens 1 and 33, inside the replaced prefix, fail in the elements that write R1's rows
+(1,022 and 1,024 outputs of `v_proj`, 1,022 and 1,021 of RoPE: the committed rows are the hidden
+text's), every other element holding, and those of tokens 51 and 71 hold (`test_layer0` in
+`tests/test_zk_mlp.py`, which also proves and verifies the first batch of every operation of one
+check per set, and changes one value of `k_proj` in a check's commitment: the two elements that
+write and read it fail).
+
 ### How the circuits' constraints are tested
 
 Three kinds of tests, each for another question:
@@ -432,10 +570,14 @@ Three kinds of tests, each for another question:
   fitted to it. The test checks that it breaks this constraint and nothing else, so without the
   constraint it would pass (`zk/src/faults.rs`; the `tests` module of `state.rs`, `soft.rs`,
   `value.rs`, `norm.rs`, `rope.rs` and `fma.rs`, and of the gadgets they share with the MLP,
-  `fp32.rs`, `bf16_add.rs`, `epilogue.rs` and `decode.rs`; `zk/tests/mufu.rs` for EX2 and RCP). Some of
+  `fp32.rs`, `bf16_add.rs`, `epilogue.rs` and `decode.rs`; `zk/tests/mufu.rs` for EX2 and RCP;
+  `every_constraint_is_needed` in `zk/tests/embed.rs` for the embedding lookup, whose witnesses
+  are of the whole statement, the openings with W committing what the forged trace hashes to, so
+  that every bus balances too but where named). Some of
   these are real attacks: a sign "bit" of 1/2 hides a score from the running maximum, a flag of
-  1/2 makes any sum cancel to zero, an exponent of -5 with the sign bit passes 2^124 off as tiny.
-  Mutation testing confirms it: with each constraint removed in turn, a test fails.
+  1/2 makes any sum cancel to zero, an exponent of -5 with the sign bit passes 2^124 off as tiny;
+  a pick of the lookup's digest at another entry of its chunk than the token id's opens another
+  row. Mutation testing confirms it: with each constraint removed in turn, a test fails.
 
   | Circuit | Constraints removed in turn | A test fails | Implied by the others |
   |---|---|---|---|
@@ -452,11 +594,14 @@ Three kinds of tests, each for another question:
   | `bf16_add.rs` | 36 | 36 | 3: bits of the cases |
   | `epilogue.rs` | 7 | 7 | |
   | `decode.rs` | 13 | 13 | 1: the accumulator's inf flag is a bit |
+  | `embed.rs` (the embedding lookup) | 24 | 24 | none; but j one-hot also follows from the bus of the row's digest (received once) with the bits of j and h, and 3 fix columns nothing else reads (bits of c and e past the tree's levels, of V − 1 − i past its width) |
 
   For the four shared gadgets the tests the MLP came with noticed 9 of 61, 4 of 37, 0 of 7 and 0
   of 4 (of the first 4 tried) removals: they compare results with the reference, which a missing
   constraint does not change. Their new tests name each constraint's place in `eval`, so they
-  also notice the removal of an implied one.
+  also notice the removal of an implied one. The embedding lookup's forged witnesses (the other
+  tests of `zk/tests/embed.rs`) noticed 20 of its 24 removals: not j one-hot, nor the three on
+  columns nothing else reads.
 
   A constraint in the last column follows from the others, so no witness breaks it alone; each
   has its argument in the circuit's test, and for the multiply-add's alignment a solver checks
@@ -532,7 +677,10 @@ Limits, in the order of their weight:
   schedule and the bus; the check of a first row takes a value that every row repeats (RMSNorm's
   r) from the row after it.
 - The openings are not checked: Plonky3's BLAKE3 circuit and `blake3_open.rs` around it (the
-  chaining of compressions, the tree, the keys).
+  chaining of compressions, the tree, the keys), nor the embedding lookup's AIR (`embed.rs`),
+  which is an opening too. The final norm, the LM head and the last layer's residual add are the
+  circuits of `rms`, `gate` and `res` above, of the same shapes; the check was not run again for
+  them.
 - It says nothing about the honest value being the right one. That is what the comparisons with
   the reference and the hardware are for.
 
@@ -695,8 +843,8 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
   model. cuBLAS must not pick a split-K kernel; the round-one job reports the kernels it saw.
 - RoPE's cos/sin tables are produced on the GPU and checked against the verifier's own (above); at
   about 1e-4 of the entries either BF16 neighbour is accepted.
-- Layer-0 spot checks are off by default (`layer0_checks: 0`); each one's placeholder witness is
-  about 10 MB (all of `k_proj` and `v_proj`).
+- Layer-0 spot checks are off by default (`layer0_checks: 0`); each one is 3,082 elements in 65
+  proofs (above), and needs the key and value rows in round one.
 - FlashAttention's interior values are emulator values, validated through the output match.
 - R1 is hashed on the GPU. W and R2 are hashed on the CPU with BLAKE3 compiled by numba (about
   0.5 GB/s on 10 cores; `blake3.FAST = False` switches to the numpy / pure-Python reference, which
@@ -707,6 +855,6 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
   false`).
 - The placeholder hands the commitment's key to the verifier in plaintext with every opening. With
   the key and the sibling chaining values of the opened paths, anyone can test guesses for unopened
-  chunks; per-leaf salts would not have this property. In the real proof
-  the key, chunks and paths are private witness, so this only matters if values are ever opened in
-  plaintext without a proof.
+  chunks; per-leaf salts would not have this property. In the real proof, which is what `prove`
+  now gives for every element, the key, chunks and paths are private witness, so this only matters
+  if values are ever opened in plaintext without a proof.

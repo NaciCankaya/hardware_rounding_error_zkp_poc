@@ -1,4 +1,6 @@
-//! The MLP's elements against the PoC's commitments, paths inside the proof.
+//! The elements against the PoC's commitments, paths inside the proof: the MLP's, the attention
+//! block's, and those around the layers (the embedding lookup, the last layer's residual add,
+//! the final norm, the LM head), also as elements of a layer-0 spot check.
 
 mod common;
 
@@ -101,10 +103,22 @@ fn index_formulas() {
                     assert_eq!(r2[d.r2_index(l, g)], g.name(l));
                 }
             }
-            for t in [W::Q, W::K, W::V, W::O, W::Gate, W::Up, W::Down, W::Rms1, W::Rms2, W::QNorm, W::KNorm] {
+            for t in [W::Q, W::K, W::V, W::O, W::Gate, W::Up, W::Down, W::Rms1, W::Rms2, W::QNorm, W::KNorm, W::Norm, W::Embed] {
                 assert_eq!(w[d.w_index(l, t)], t.name(l));
             }
+            for g in [R2::FinalNorm, R2::Logits] {
+                assert_eq!(r2[d.r2_index(l, g)], g.name(l));
+            }
         }
+        assert_eq!((d.w_shape(W::Embed), d.w_shape(W::Norm)), ((d.vocab, d.hidden), (1, d.hidden)));
+        assert_eq!((d.r2_values(R2::FinalNorm), d.r2_values(R2::Logits)), (d.hidden, d.vocab));
+    }
+    // a layer-0 spot check's commitment: `slices.l0_groups`
+    let st = Statement { layer0: true, ..blank(0, Op::Rms1, 500, 385, 0) };
+    assert_eq!(st.r2_groups(), 4);
+    for (i, g) in ["embed", "L0/rms1", "L0/k_proj", "L0/k_norm"].iter().enumerate() {
+        assert_eq!(poc::L0_GROUPS[i].name(0), *g);
+        assert_eq!(st.r2_index(poc::L0_GROUPS[i]), i);
     }
 }
 
@@ -165,6 +179,26 @@ fn ops() -> Vec<Op> {
     ])
 }
 
+/// The elements around the layers, at the layers they take: the embedding lookup, the last
+/// layer's residual add into R1's hidden state, the final norm of it, and the LM head (the first
+/// and the last row of the embedding).
+fn around() -> Vec<(usize, Op)> {
+    let last = QWEN3_4B.layers - 1;
+    let all = vec![(0, Op::Embed), (last, Op::Res(vec![3, 4, 40, 700, 2559])), (last, Op::FinalNorm), (last, Op::LmHead(vec![0, 3, 151_935]))];
+    let names = std::env::var("POC_OPS");
+    all.into_iter().filter(|(_, op)| names.as_ref().is_err() || names.as_ref().unwrap().split(',').any(|n| n == op.name())).collect()
+}
+
+/// The statements of the tests: the operations in layer 20, those around the layers, and those
+/// that read or write the key and value rows with them in R2 (the protocol variant without them
+/// in round one).
+fn cases() -> Vec<Statement> {
+    let kv_rows = |op| Statement { dims: Dims { kv_rows: true, ..QWEN3_4B }, ..blank(20, op, 500, 385, 0) };
+    let in_r2 = only(vec![Op::GemmV(vec![5, 133, 1023]), Op::Score(7, vec![0, 3, 200, 385]), Op::Rope(Qk::K, vec![5, 69, 1023]), Op::Value(7, vec![24, 20, 21, 0])]);
+    let at = |(layer, op)| blank(layer, op, 500, 385, 0);
+    ops().into_iter().map(|op| (20, op)).chain(around()).map(at).chain(in_r2.into_iter().map(kv_rows)).collect()
+}
+
 /// The openings of `data`, committed with its own roots.
 fn open(st: &Statement, data: &Data) -> (Statement, Opened) {
     let c = commit(st, data);
@@ -173,8 +207,9 @@ fn open(st: &Statement, data: &Data) -> (Statement, Opened) {
 
 #[test]
 fn constraints_and_tampering() {
-    for op in ops() {
-        let (st, data, o) = setup(20, op.clone());
+    for blank in cases() {
+        let (layer, op) = (blank.layer, blank.op.clone());
+        let (st, data, o) = setup_st(&blank);
         assert_eq!(check(&st, &o), (vec![vec![], vec![]], true), "{op:?}");
         assert!(poc::witness(&st, &o).is_ok(), "{op:?}");
 
@@ -201,7 +236,8 @@ fn constraints_and_tampering() {
             assert!(poc::witness(&st, &o_bad).is_err(), "{op:?}: tensor {t}");
             assert!(rejected(&st, &o_bad), "{op:?}: tensor {t}");
             // committed as such: the output no longer is the relation's (the outputs of the value
-            // projection and of the keys' RoPE are in R1: below)
+            // projection, of the keys' RoPE and of the last layer's residual add are in R1: below;
+            // a change to the embedding lookup's input row is one to its output)
             if t + 1 == data.r2.len() && !matches!(op, Op::GemmV(_) | Op::Rope(Qk::K, _)) {
                 assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))), "{op:?}");
                 assert!(rejected(&own, &o_bad), "{op:?}: output committed as such");
@@ -232,7 +268,7 @@ fn constraints_and_tampering() {
             assert!(matches!(poc::witness(&st, &bad), Err(Error::Opening(_))) && rejected(&st, &bad), "{op:?}: R1 key");
         }
         // the statement of another layer, root, token or operation
-        let mut other = vec![Statement { layer: 21, ..st.clone() }, Statement { r2_root: st.r2_key, ..st.clone() }];
+        let mut other = vec![Statement { layer: layer ^ 1, ..st.clone() }, Statement { r2_root: st.r2_key, ..st.clone() }];
         if o.w.is_some() {
             other.push(Statement { w_root: st.w_key, ..st.clone() });
         }
@@ -253,7 +289,15 @@ fn constraints_and_tampering() {
         if o.r1.is_some() {
             other.push(Statement { r1_root: st.r1_key, ..st.clone() });
             other.push(Statement { token: st.token + 1, ..st.clone() });
-            other.push(Statement { tokens: st.tokens + 1, ..st.clone() });
+            // the request's length places the key and value rows; the hidden states only from
+            // one chunk of token ids to the next (`Dims::flat_hidden`), and the token ids not at
+            // all: for the embedding lookup it is the same claim on the same message, whose
+            // length BLAKE3 binds only through the right edge of its tree
+            match &op {
+                Op::Embed => {}
+                Op::FinalNorm | Op::Res(_) if layer + 1 == st.dims.layers => other.push(Statement { tokens: st.tokens + 256, ..st.clone() }),
+                _ => other.push(Statement { tokens: st.tokens + 1, ..st.clone() }),
+            }
         }
         other.push(Statement {
             op: match &op {
@@ -273,9 +317,16 @@ fn constraints_and_tampering() {
                 Op::Silu(e) => Op::Silu(e.iter().map(|n| n ^ 1).collect()),
                 Op::Mul(e) => Op::Res(e.clone()),
                 Op::Res(e) => Op::Res(e.iter().map(|n| n ^ 1).collect()),
+                Op::Embed => Op::Embed,
+                Op::FinalNorm => Op::LmHead(vec![3]),
+                Op::LmHead(e) => Op::LmHead(e.iter().map(|n| n ^ 1).collect()),
             },
             ..st.clone()
         });
+        // the key and value rows in the other commitment: R2 rather than R1, or R1 rather than R2
+        if matches!(op, Op::GemmV(_) | Op::Score(..) | Op::Rope(Qk::K, _) | Op::Value(..)) {
+            other.push(Statement { dims: Dims { kv_rows: !st.dims.kv_rows, ..st.dims }, ..st.clone() });
+        }
         for (i, other) in other.iter().enumerate() {
             assert!(*other == st || rejected(other, &o), "{op:?}: statement {i}");
         }
@@ -386,6 +437,10 @@ fn export() {
             Op::State(_, e) => (vec![1], Some(e.iter().map(|&t| (4 * t, 4 * t + 4)).collect())),
             Op::Soft(_, e) => (vec![2], Some(e.iter().map(|&k| (3 * k, 3 * k + 3)).collect())),
             Op::Value(_, e) => (vec![0], Some(e.iter().map(|&b| (2 * n * b, 2 * n * (b + 1))).collect())),
+            // not among `ops`: the BLAKE3 rows of the embedding lookup are an opening's
+            Op::FinalNorm => all(poc_zk::rmsnorm::STREAM_Y),
+            Op::LmHead(e) => all(1 + e.len()),
+            Op::Embed => continue,
         };
         poc_zk::export::export_trace(&format!("op_{i:02}_{}", op.name()), &air, &trace, "commitment data words", &streams, ranges.as_deref());
     }
@@ -557,9 +612,13 @@ fn exclusions() {
     assert!(matches!(Statement { tokens: 15, ..st }.exclusions(&o), Err(Error::OutOfScope(_))));
 }
 
-fn run(op: Op) -> Statement {
+fn run_at(layer: usize, op: Op) -> Statement {
+    run_st(&blank(layer, op, 500, 385, 0))
+}
+
+fn run_st(blank: &Statement) -> Statement {
     let config = stark::hiding_config(HIDDEN_FRI);
-    let (st, _, o) = setup(20, op);
+    let (st, _, o) = setup_st(blank);
     let (_, compressions) = poc::witness(&st, &o).unwrap();
     let t = Instant::now();
     let proof = poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap();
@@ -571,7 +630,7 @@ fn run(op: Op) -> Statement {
     let mut bad = st.clone();
     bad.r2_root[0] ^= 1;
     assert!(poc::verify(HIDDEN_FRI, &config, &bad, &proof).is_err());
-    let bad = Statement { layer: 19, ..st.clone() };
+    let bad = Statement { layer: st.layer ^ 1, ..st.clone() };
     assert!(poc::verify(HIDDEN_FRI, &config, &bad, &proof).is_err());
     // the proof of other elements of the same operation and shape
     if !st.op.elements().is_empty() {
@@ -583,8 +642,8 @@ fn run(op: Op) -> Statement {
 
 #[test]
 fn prove_and_verify() {
-    for op in ops() {
-        run(op);
+    for st in cases() {
+        run_st(&st);
     }
 }
 
@@ -593,7 +652,7 @@ fn prove_and_verify() {
 fn security() {
     let d = QWEN3_4B;
     let spread = |n: usize, len: usize| (0..n).map(|i| i * (len / n)).collect::<Vec<usize>>();
-    for op in [
+    for st in [
         Op::Rms,
         Op::Gemm(Proj::Gate, spread(32, d.ffn)),
         Op::Gemm(Proj::Down, spread(8, d.hidden)),
@@ -618,8 +677,19 @@ fn security() {
         Op::Soft(31, spread(48, 500)),
         Op::Norm(spread(16, d.heads)),
         Op::Value(31, (0..8).collect()),
-    ] {
-        let st = blank(0, op, 500, 499, 0);
+        Op::Embed,
+    ]
+    .into_iter()
+    .map(|op| (0, op))
+    // the operations of the last layer: the residual add into R1's hidden state, the final
+    // norm and the LM head
+    .chain([Op::Res(spread(64, d.hidden)), Op::Res(vec![2559]), Op::FinalNorm, Op::LmHead(spread(28, d.vocab)), Op::LmHead(spread(1, d.vocab))].map(|op| (d.layers - 1, op)))
+    .map(|(layer, op)| blank(layer, op, 500, 499, 0))
+    // the key and value rows in R2
+    .chain(
+        [Op::GemmV(spread(32, d.kv_dim())), Op::Score(31, spread(64, 500)), Op::Rope(Qk::K, spread(64, d.kv_dim())), Op::Value(31, (0..8).collect())]
+            .map(|op| Statement { dims: Dims { kv_rows: true, ..d }, ..blank(0, op, 500, 499, 0) }),
+    ) {
         let (airs, heights) = st.airs().unwrap();
         let (proven, conjectured) = stark::security_hidden_batch(HIDDEN_FRI, &airs, &heights).unwrap();
         println!("{:?} ({} elements), heights {heights:?}: proven {} bits, conjectured {}", poc_name(&st.op), st.op.elements().len(), proven.security_bits(), conjectured.security_bits);
@@ -651,6 +721,9 @@ fn poc_name(op: &Op) -> &'static str {
         Op::Soft(..) => "soft",
         Op::Norm(_) => "norm",
         Op::Value(..) => "value",
+        Op::Embed => "embed",
+        Op::FinalNorm => "final_norm",
+        Op::LmHead(_) => "lm_head",
     }
 }
 
@@ -684,7 +757,69 @@ fn bench() {
         "krope" => Op::Rope(Qk::K, spread(d.kv_dim())),
         "qnorm" => Op::QkNorm(Qk::Q, vec![n % d.heads]),
         "knorm" => Op::QkNorm(Qk::K, vec![n % d.kv_heads]),
+        "embed" => Op::Embed,
+        "final_norm" => Op::FinalNorm,
+        "lm_head" => Op::LmHead(spread(d.vocab)),
+        // the last layer's: into R1's hidden state
+        "res2last" => return drop(run_at(d.layers - 1, Op::Res(spread(d.hidden)))),
         other => panic!("POC_OP={other}"),
     };
-    run(op);
+    let layer = if matches!(op, Op::FinalNorm | Op::LmHead(_)) { d.layers - 1 } else if op == Op::Embed { 0 } else { 20 };
+    run_at(layer, op);
+}
+
+/// The elements of a layer-0 spot check (`Statement::layer0`): R2 is the check's commitment of
+/// four tensors (embed, rms1, k_proj, k_norm), which the statements open at their places there,
+/// and the key and value rows are R1's. Each holds and is proven; the proof is not one of the
+/// token's statement (R2 of all the token's tensors). Other operations, layers, a cached
+/// context or the key and value rows in R2 are no element of a check.
+#[test]
+fn layer0_check() {
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let ops = [Op::Embed, Op::Rms1, Op::Gemm(Proj::K, vec![5, 1023]), Op::GemmV(vec![5, 1023]), Op::QkNorm(Qk::K, vec![7]), Op::Rope(Qk::K, vec![5, 1023])];
+    for op in only(ops.to_vec()) {
+        let st = Statement { layer0: true, ..blank(0, op.clone(), 500, 385, 0) };
+        let (st, o) = open(&st, &data(&st));
+        assert_eq!(check(&st, &o), (vec![vec![], vec![]], true), "{op:?}");
+        assert!(st.tensors().iter().all(|g| poc::L0_GROUPS.contains(g)) && o.r2_top.len() == 32 * 4, "{op:?}");
+        let proof = poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap();
+        poc::verify(HIDDEN_FRI, &config, &st, &proof).unwrap();
+        let token = Statement { layer0: false, ..st.clone() };
+        assert!(rejected(&token, &o) && poc::verify(HIDDEN_FRI, &config, &token, &proof).is_err(), "{op:?}: the token's R2");
+        assert!(poc::verify(HIDDEN_FRI, &config, &Statement { r2_root: st.r2_key, ..st.clone() }, &proof).is_err(), "{op:?}: another root");
+    }
+    let spot = |layer: usize, op: Op, ctx: usize, kv_rows: bool| Statement { layer0: true, dims: Dims { kv_rows, ..QWEN3_4B }, ..blank(layer, op, 500, 385, ctx) };
+    for (what, st) in [
+        ("q", spot(0, Op::Gemm(Proj::Q, vec![3]), 0, false)),
+        ("the queries' RoPE", spot(0, Op::Rope(Qk::Q, vec![3]), 0, false)),
+        ("rms1 of layer 1", spot(1, Op::Rms1, 0, false)),
+        ("a cached context", spot(0, Op::Rms1, 16, false)),
+        ("the key and value rows in R2", spot(0, Op::Rms1, 0, true)),
+        ("the LM head", spot(QWEN3_4B.layers - 1, Op::LmHead(vec![3]), 0, false)),
+    ] {
+        assert!(matches!(st.check(), Err(Error::Statement(_))), "{what}");
+    }
+}
+
+/// Statements around the layers that are not the PoC's: the embedding lookup of another layer
+/// than 0 or of a vocabulary the AIR does not take (more than 2^20 rows), the final norm and the
+/// LM head of another layer than the last, an LM head row past the vocabulary.
+#[test]
+fn malformed_statements_around() {
+    let last = QWEN3_4B.layers - 1;
+    for (what, st) in [
+        ("embed in layer 1", blank(1, Op::Embed, 500, 385, 0)),
+        ("embed of 2^20 + 1 rows", Statement { dims: Dims { vocab: (1 << 20) + 1, ..QWEN3_4B }, ..blank(0, Op::Embed, 500, 385, 0) }),
+        ("embed of no row", Statement { dims: Dims { vocab: 0, ..QWEN3_4B }, ..blank(0, Op::Embed, 500, 385, 0) }),
+        ("embed after the request", blank(0, Op::Embed, 500, 500, 0)),
+        ("final_norm in layer 34", blank(last - 1, Op::FinalNorm, 500, 385, 0)),
+        ("lm_head in layer 0", blank(0, Op::LmHead(vec![3]), 500, 385, 0)),
+        ("lm_head past the vocabulary", blank(last, Op::LmHead(vec![151_936]), 500, 385, 0)),
+        ("lm_head of no row", blank(last, Op::LmHead(vec![]), 500, 385, 0)),
+        ("res2 of the last layer after the request", blank(last, Op::Res(vec![3]), 500, 500, 0)),
+    ] {
+        assert!(matches!(st.check(), Err(Error::Statement(_))), "{what}: {:?}", st.check());
+        assert!(matches!(st.airs(), Err(Error::Statement(_))), "{what}: AIRs built");
+    }
+    assert!(matches!(blank(last, Op::FinalNorm, 15, 10, 0).check(), Err(Error::OutOfScope(_))));
 }
