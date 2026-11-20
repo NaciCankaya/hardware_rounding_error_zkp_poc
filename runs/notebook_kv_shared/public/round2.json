@@ -1,35 +1,35 @@
 {
  "replay_reproduces_round1_root": true,
- "r1_rebuild_seconds_cpu": 0.12909770011901855,
+ "r1_rebuild_seconds_cpu": 0.38552284240722656,
  "tokens": {
   "20": {
-   "root": "863c9bcd2a1204ac240838899f8d708a424102bc61cd1ed8cf77a3627ffd85f0",
-   "key_commitment": "36080aaddcd5f76b959212567cb592bb6641dc1207051b45200aa3818d259d5e",
+   "root": "220bf5ad6af679a0bbd9196ffcae540170828672de88c411f5377eaf00eff2cc",
+   "key_commitment": "f861c3b5dbdab3c22b02277c66311ae08b8c8436d870594e704c75ed8110fa16",
    "groups": 5186,
    "leaves": 2305130,
    "chunks": 10022,
    "data_bytes": 6974464,
    "tree_bytes_kept": 367968,
-   "hash_seconds_python": 0.16225552558898926,
-   "fa2_replay_seconds": 0.222153902053833,
+   "hash_seconds_python": 0.1551060676574707,
+   "fa2_replay_seconds": 0.24114203453063965,
    "fa2_heads_differing_from_hardware": 0,
    "fa2_interior_bytes": 1430784,
-   "hash_seconds_gpu_estimate": 1.8632201176619858e-05
+   "hash_seconds_gpu_estimate": 1.8664382071111805e-05
   },
   "259": {
-   "root": "219e30e36a22756e3a6d9bd0f69de62eb4f3c5408889dc81d48770d314f58d43",
-   "key_commitment": "c37f33cc23e1f002bfb99417ce23055ad3943582b1703ded1a637a23e23352cd",
+   "root": "9ff9664cc49ee94df7ede3c841121a8ff7b8c341859663d5d7f4544f44d11f15",
+   "key_commitment": "362972e2b145c9e0c8bc4cad359659728953ee751d0b9e9f9e38622882841c39",
    "groups": 5186,
    "leaves": 2877674,
    "chunks": 21542,
    "data_bytes": 18611968,
    "tree_bytes_kept": 441696,
-   "hash_seconds_python": 0.24403166770935059,
-   "fa2_replay_seconds": 1.3084015846252441,
+   "hash_seconds_python": 0.23750758171081543,
+   "fa2_replay_seconds": 1.5651226043701172,
    "fa2_heads_differing_from_hardware": 0,
    "fa2_interior_bytes": 13068288,
-   "hash_seconds_gpu_estimate": 4.9721660627800376e-05
+   "hash_seconds_gpu_estimate": 4.9807538163120003e-05
   }
  },
- "gpu_blake3_bytes_per_second": 374323137340.94543
+ "gpu_blake3_bytes_per_second": 373677734061.9744
 }

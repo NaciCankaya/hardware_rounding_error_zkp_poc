@@ -7,12 +7,16 @@ import subprocess
 from . import config as C
 
 
+THREADS_PER_PROOF = 4      # poc-zk proves cpus // THREADS_PER_PROOF bundles at a time, each on this many threads
+
+
 def submit(phase, run, sets=(), gpu=False, cpus=16, mem="64G", minutes=60, wait=True):
     """Returns the phase's log text (if wait), or the Slurm job id / local process."""
     run = os.path.abspath(run)
     os.makedirs(os.path.join(run, "logs"), exist_ok=True)
     log = os.path.join(run, "logs", f"{phase}.log")
-    env = {**C.job_env(), "OMP_NUM_THREADS": str(cpus)}
+    env = {**C.job_env(), "OMP_NUM_THREADS": str(cpus), "RAYON_NUM_THREADS": str(min(cpus, THREADS_PER_PROOF)),
+           "POC_ZK_WORKERS": str(max(1, cpus // THREADS_PER_PROOF))}
     argv = [C.PYTHON, "-u", "-m", "poc.cli", phase, run] + [a for s in sets for a in ("--set", s)]
     if C.RUNNER == "local":
         full = {**{k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}, **env}

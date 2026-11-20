@@ -1,0 +1,106 @@
+{
+ "root": "e257ecae14e8ecfada6523f1f11bbc4f07b7803e1a309860fadb47d38493f545",
+ "kernel_error_flag": 0,
+ "bounds_checked_kernel_same_root": true,
+ "repeat_roots_identical": true,
+ "data_bytes": 4882560000,
+ "forward_seconds": 1.4766400498338044,
+ "forward_keeping_tensors_seconds": 1.4795201439410448,
+ "serve_seconds": 1.484055601991713,
+ "timing_rounds": 15,
+ "timings_seconds": {
+  "plain": [
+   1.4766400498338044,
+   1.474637009203434,
+   1.4791212901473045,
+   1.4799889014102519,
+   1.475057729985565,
+   1.4738292461261153,
+   1.4808953581377864,
+   1.4760622289031744,
+   1.4762269742786884,
+   1.4818184990435839,
+   1.4776593777351081,
+   1.4767013969831169,
+   1.4784967158921063,
+   1.4744880232028663,
+   1.4747502552345395
+  ],
+  "keep": [
+   1.4795201439410448,
+   1.4774880288168788,
+   1.47768700029701,
+   1.4796247519552708,
+   1.4769933153875172,
+   1.4815808599814773,
+   1.4801251227036119,
+   1.4749441561289132,
+   1.4782787011936307,
+   1.4796170378103852,
+   1.4740240490064025,
+   1.4805778418667614,
+   1.4804630540311337,
+   1.476058776024729,
+   1.4807071313261986
+  ],
+  "serve": [
+   1.4843263919465244,
+   1.4840276576578617,
+   1.4828040711581707,
+   1.4851140631362796,
+   1.4847850990481675,
+   1.484055601991713,
+   1.4830962349660695,
+   1.4855606514029205,
+   1.4845606507733464,
+   1.4840299258939922,
+   1.482367378193885,
+   1.4835659358650446,
+   1.48447468271479,
+   1.483418466988951,
+   1.487267954275012
+  ]
+ },
+ "hash_gpu_seconds_median": 0.0030603840351104738,
+ "hash_gpu_seconds_min": 0.002819999933242798,
+ "hash_gpu_bytes_per_second": 1595407616816.8708,
+ "key_commitment": "da1e9f0e8688cce06d2f427307afd6032c9fb9262eb6b89c13c41c2b83745128",
+ "chunks": 4768125,
+ "kernels": {
+  "down_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_TNT"
+  ],
+  "gate_proj": [
+   "Memset +nvjet_sm90_tst_192x192_64x4_1x2_h_bz_coopB_TNN"
+  ],
+  "k_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_TNT"
+  ],
+  "lm_head": [
+   "Memset +nvjet_sm90_tst_192x192_64x4_2x1_v_bz_coopB_TNN"
+  ],
+  "o_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_TNT"
+  ],
+  "q_proj": [
+   "Memset +nvjet_sm90_tst_320x128_64x3_1x2_h_bz_coopB_TNT"
+  ],
+  "up_proj": [
+   "Memset +nvjet_sm90_tst_192x192_64x4_1x2_h_bz_coopB_TNN"
+  ],
+  "v_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_TNT"
+  ],
+  "fa2": [
+   "flash::flash_fwd_kernel"
+  ],
+  "in_emulator_domain": true
+ },
+ "gpu": "NVIDIA H100 80GB HBM3",
+ "M": 32000,
+ "first_tokens": "Call me Ishmael. Some years ago\u2014never mind how long precisely\u2014",
+ "weights": {
+  "root": "c02b95f032f87f7975c0896d7c1e1f89b51f98f86b6da6e502c816ed2e149029",
+  "key_commitment": "00bae10a6187c07d44749209181db2e4e6deb05886fc0cc6ff16cc66b14123b0"
+ }
+}

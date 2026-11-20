@@ -35,6 +35,10 @@
    0
   ]
  },
+ "by_system": {
+  "zk": 2802,
+  "placeholder": 0
+ },
  "weights_root_recorded_at_round_one": false,
  "layer0_checks": [
   0,
@@ -45,5 +49,5 @@
  "rope_ambiguous_entries": 248,
  "failures": [],
  "n_failures": 0,
- "verify_seconds": 5.802481174468994
+ "verify_seconds": 27.846510410308838
 }

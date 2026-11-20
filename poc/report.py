@@ -2,6 +2,7 @@
 import json
 import os
 import pickle
+import re
 
 from . import b3commit as BC
 from . import protocol as P
@@ -91,13 +92,31 @@ def verdict(run):
     return v
 
 
+def proving(run):
+    """The prover's work, from its log (logs/prove.log): proofs, BLAKE3 compressions they open, proof bytes, time."""
+    text = open(os.path.join(run, "logs", "prove.log")).read()
+    found = [(int(m[1]), float(m[2]), float(m[3])) for m in
+             re.finditer(r"(\d+) compressions\): proved in ([\d.]+) s, ([\d.]+) MB", text)]
+    wall = re.search(r'"prove_seconds": ([\d.]+)', text)
+    print(f"{len(found)} proofs (one per bundle) of {sum(c for c, _, _ in found):,} BLAKE3 compressions of openings; "
+          f"{sum(b for _, _, b in found) / 1e3:.2f} GB of proofs; {sum(s for _, s, _ in found) / 3600:.2f} h of proving "
+          f"summed over proofs" + (f", {float(wall[1]) / 60:.0f} min end to end" if wall else ""))
+    return found
+
+
 def one_proof(run, token, index=0):
-    """Size and shape of one statement and its (placeholder) proof."""
+    """Size and shape of one statement and its proof."""
     with open(os.path.join(run, "proofs", f"token_{token}.pkl"), "rb") as f:
         st, proof = pickle.load(f)[index]
-    w = proof["witness"]
     print("statement (public):", json.dumps({**st, "roots": {k: v[:16] + "…" for k, v in st["roots"].items()}}))
     print(f"proof system: {proof['system']}")
+    if proof["system"] == "zk":
+        files = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(run, "proofs", f"zk_{token}")) for f in fs]
+        print(f"   batch {proof['batch']} of this token: a STARK (Plonky3) proves every element of its batch, with the other "
+              f"batches of its bundle, against the roots above; it holds no input, output or opening.")
+        print(f"   this token: {len(files)} proofs, {sum(map(os.path.getsize, files)) / 1e6:.0f} MB")
+        return st, proof
+    w = proof["witness"]
     for name, o in [(f"input {i}", o) for i, o in enumerate(w["inputs"])] + [("output", w["output"])]:
         what = f"{o['tree']}:{o['group']}[{o['start']}:+{o['count']}]"
         ch = f"{len(o['chunks'])} chunk(s), path {len(o['chunks'][0][2])}"
