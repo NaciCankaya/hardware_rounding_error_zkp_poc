@@ -13,8 +13,10 @@
 //! batches shared them (`job::shared`). `--workers` (default 1)
 //! runs that many bundles at a time. `prove` proves each bundle in a child process
 //! (`poc-zk prove-one JOBS I,J,...`), and again if it takes more than `--timeout` seconds
-//! (default 300) for every 4,096 compressions of its openings (`job::timeout`,
-//! `job::prove_isolated`).
+//! (default 60) for every 4,096 compressions of its openings (`job::timeout`,
+//! `job::prove_isolated`). 60 s: the slowest of 528 proofs of 4,096 compressions or fewer took
+//! 18.5 s, 16 at a time on 32 cores of a Xeon 8480CL with the build of `.cargo/config.toml`;
+//! a slower machine or a generic build (49 s there) needs a larger `--timeout`.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,7 +29,7 @@ const USAGE: &str = "usage: poc-zk prove|check|verify|plan JOBS [--workers N] [-
 /// The command, the job file, and the options --workers and --timeout.
 fn parse(args: &[String]) -> Option<(&str, &Path, usize, u64)> {
     let [cmd, jobs, options @ ..] = args else { return None };
-    let (mut workers, mut timeout) = (1, 300);
+    let (mut workers, mut timeout) = (1, 60);
     for pair in options.chunks(2) {
         let value = pair.get(1)?.parse().ok().filter(|&v| v > 0)?;
         match pair[0].as_str() {

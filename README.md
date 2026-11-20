@@ -293,17 +293,23 @@ sections after this one): every element kind.
   values (the token id of an embedding lookup); the reason stays in the prover's summary.
   `verify` checks them with `poc-zk verify` from public data only and counts the elements per
   proof system (`by_system`: every one `zk`).
-- **A known hang:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
+- **A hang, fixed:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
   (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
-  rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
-  each bundle in a child process and starts it again after 300 s per 4,096 BLAKE3 compressions
-  (`--timeout`), up to 3 times. Tests that prove in parallel threads hit it far more often (2
-  of 4 runs of `cargo test --release --test poc` hang, with or without the terminals' masks
-  above), so the tests run with `--test-threads=1`.
+  rarely a proof deadlocked on it (once in about 290 proofs; 7 of 271 attempts in the honest 500-token
+  prove phase, 18–19 Nov), its threads spinning. Tests that prove in parallel threads hit it far more
+  often (2 of 4 runs of `cargo test --release --test poc` hung, with or without the terminals' masks
+  above). `zk/vendor/p3-fri` is p3-fri 0.8.0 with Plonky3 0.9.0-rc.2's fix: it locks only to seed a
+  local RNG (`zk/vendor/p3-fri/VENDORED.txt`, `[patch.crates-io]` in `zk/Cargo.toml`). Three runs of
+  that prove phase, 396 proofs, had no hang (20 Nov); the unpatched verifier accepts their proofs.
+  `poc-zk prove` still proves each bundle in a child process and starts it again after 60 s per 4,096
+  BLAKE3 compressions (`--timeout`; the slowest proof took 18.5 s), up to 3 times, and the tests still
+  run with `--test-threads=1`.
 
 ```
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
-                                          # build.rs runs python3 (or POC_PYTHON), standard library only
+                                          # build.rs runs python3 (or POC_PYTHON), standard library only;
+                                          # for the CPU it is built on (zk/.cargo/config.toml: AVX-512 where
+                                          # there is one, 2.4x faster proofs): build where it runs
 cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
                                           # the masks of the lookups' terminals (tests/mask.rs),
                                           # the embedding lookup at a private row (tests/embed.rs),
@@ -411,7 +417,7 @@ The bit-flip run fails on exactly the flipped element ("value 1234 of L5/gate is
 0xbf65, the operation gives 0xbf6d"), which gets no proof; the other elements of its batch are
 proven without it. The hidden-prefix run fails on the one element that is false in it, which the
 placeholder still checked then. A proof of a bundle takes 35 s (median; at most 56 s) and at most 5.2 GB.
-The prover's hang (above) hit 4 of the 479 bundle proofs and 15 of the 918 single ones; each was
+The prover's hang (above, fixed since) hit 4 of the 479 bundle proofs and 15 of the 918 single ones; each was
 proven on a later attempt. These runs predate the proofs around the layers: their placeholder
 elements (`embed`, `final_norm`, `lm_head`, the last layer's `res2`) are now proven in zero
 knowledge too, token 20's embedding lookup among them (its proof fails: the test vectors' set,
@@ -849,7 +855,8 @@ as written by the H100 kernels, captured with the predictor repository's tools r
 repository's GPU code (`zk_testdata_L20_S500_H100`, 5 GB, `POC_BUNDLE`): 5,855 elements of every
 kind, 0 mismatches; 0 of 352 FlashAttention rows differ.
 
-`emulator/` is an unmodified copy of the bit-exact emulator (`emulator/VENDORED.txt`).
+`emulator/` is an unmodified copy of the bit-exact emulator (`emulator/VENDORED.txt`);
+`zk/vendor/p3-fri/` is Plonky3's p3-fri 0.8.0 with one fix (`zk/vendor/p3-fri/VENDORED.txt`).
 `data/moby_dick.txt` is the prompt text (public domain); `data/blake3_test_vectors.json` are the
 official BLAKE3 test vectors. Licence: Apache-2.0 (`LICENSE`); third-party code and data, with
 their licences, are listed in `THIRD_PARTY_NOTICES.md`.

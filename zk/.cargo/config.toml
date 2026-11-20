@@ -1,0 +1,6 @@
+# Build for the CPU that runs poc-zk.  Plonky3's packed Goldilocks arithmetic and Keccak use AVX2 / AVX-512 only
+# when the compiler may emit them; the default target (generic x86-64) leaves them out.  On the Xeon 8480CL of
+# the PoC (2026-11-19) a proof was 2.4x faster, and a generic build verifies the proofs (same format).
+# A binary built here may not start on an older CPU: build on the machine (or CPU type) that runs it.
+[build]
+rustflags = ["-C", "target-cpu=native"]

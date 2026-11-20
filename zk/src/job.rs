@@ -634,7 +634,9 @@ pub fn timeout(per_cap: Duration, rows: usize) -> Duration {
 /// again if it has not finished after `timeout`. Plonky3 0.8.0's hiding PCS holds a spin
 /// lock on its RNG across parallel work (`HidingFriPcs::get_quotient_ldes`), while the
 /// prover computes the AIRs' quotients in parallel: rarely, the thread holding the lock
-/// takes over another AIR's work, which then waits for the lock forever, spinning.
+/// took over another AIR's work, which then waited for the lock forever, spinning. The
+/// vendored p3-fri (`vendor/p3-fri`) has Plonky3 0.9.0-rc.2's fix; the child process and the
+/// timeout stay, against a proof that does not finish for any other reason.
 pub fn prove_isolated(path: &Path, list: &[usize], timeout: Duration) -> Vec<Value> {
     let t = Instant::now();
     let failed = |reason: String| -> Vec<Value> {

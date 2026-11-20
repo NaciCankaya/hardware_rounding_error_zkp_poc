@@ -30,3 +30,8 @@ debug = false
 
 [dev-dependencies]
 blake3 = "1"
+
+# p3-fri 0.8.0 with Plonky3 0.9.0-rc.2's fix of a deadlock in the hiding PCS (vendor/p3-fri, see the note at
+# the top of its src/hiding_pcs.rs). Remove when moving to Plonky3 0.9.
+[patch.crates-io]
+p3-fri = { path = "vendor/p3-fri" }
