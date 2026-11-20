@@ -1,0 +1,54 @@
+{
+ "run": "runs/q32_16k_c70",
+ "context": 16000,
+ "confidence": 0.7,
+ "bound": 0.001,
+ "tokens": [
+  "8300",
+  "15999"
+ ],
+ "lamW": {
+  "8300": 1203.9728043259358,
+  "15999": 1203.972804325936
+ },
+ "sampled": {
+  "8300": 1191,
+  "15999": 1164
+ },
+ "accepted": true,
+ "proof_lines": 298,
+ "proof_lines_parsed": 298,
+ "hangs": 0,
+ "not_proved": 0,
+ "compressions_parsed": 1066396,
+ "proof_s": 4398.0,
+ "max_proof_s": 37.43,
+ "rusage": {
+  "wall_s": 358.37491035461426,
+  "python_cpu_s": 61.36345,
+  "python_user_s": 55.868395,
+  "python_sys_s": 5.495055,
+  "children_cpu_s": 15105.626415,
+  "children_user_s": 13767.430665,
+  "children_sys_s": 1338.19575,
+  "python_max_rss_kb": 9621484,
+  "env": {
+   "OMP_NUM_THREADS": "1",
+   "OPENBLAS_NUM_THREADS": "1",
+   "MKL_NUM_THREADS": "1",
+   "RAYON_NUM_THREADS": "4",
+   "POC_ZK_WORKERS": "16",
+   "NUMBA_NUM_THREADS": "1"
+  }
+ },
+ "prove_job": "7187",
+ "slurm_cpu_s": 15167.0,
+ "slurm_elapsed_s": 362.0,
+ "predicted": {
+  "drawn": 1102760.266023859,
+  "sampled": 1091085.2411642303
+ },
+ "model": "Qwen3-32B",
+ "cpus": 64,
+ "compressions_total": 1066396
+}

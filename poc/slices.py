@@ -53,6 +53,7 @@ class Dims:
     head_dim: int = 128
     vocab: int = 151936
     eps: float = 1e-6
+    tied: bool = True        # the LM head reads the embedding's weight (Qwen3-4B); False: its own (Qwen3-32B)
 
     @property
     def q_dim(self):
@@ -87,6 +88,8 @@ def w_groups(d):
         g[f"L{l}/q_norm.w"] = g[f"L{l}/k_norm.w"] = (1, U2, d.head_dim)
     g["norm.w"] = (1, U2, d.hidden)
     g["embed.w"] = (d.vocab, U2, d.hidden)                 # tied: also the LM head
+    if not d.tied:
+        g["lm_head.w"] = (d.vocab, U2, d.hidden)
     return g
 
 
@@ -96,6 +99,8 @@ def w_param_name(group):
         return "model.norm.weight"
     if group == "embed.w":
         return "model.embed_tokens.weight"
+    if group == "lm_head.w":
+        return "lm_head.weight"
     layer, name = group[1:].split("/")
     name = name[:-2]
     sub = {"rms1": "input_layernorm", "rms2": "post_attention_layernorm",
@@ -442,7 +447,7 @@ class Token:
                 else ("R2", f"L{l}/rms2", 0, 1) if proj in ("gate", "up") else ("R2", f"L{l}/rms1", 0, 1)
             return [x, ("W", f"L{l}/{proj}.w", n, 1)]
         if k == "lm_head":
-            return [("R2", "final_norm", 0, 1), ("W", "embed.w", s[1], 1)]
+            return [("R2", "final_norm", 0, 1), ("W", "embed.w" if d.tied else "lm_head.w", s[1], 1)]
         if k == "qk_norm":
             _, l, which, h = s
             return [("R2", f"L{l}/{which}_proj", D * h, D), ("W", f"L{l}/{which}_norm.w", 0, 1)]

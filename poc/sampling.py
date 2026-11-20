@@ -28,7 +28,9 @@ def _solve(target, f):
     return hi
 
 
-def plan(tok, phi, weighting="work", phi_bits=None):
+def plan(tok, phi, weighting="work", phi_bits=None, bound=None, confidence=None):
+    """bound, confidence (work weighting): instead of phi, lam = ln(1 / (1 - confidence)) / (bound * total work),
+    so a cheater who fakes a share `bound` of the token's work is caught with probability at least `confidence`."""
     fam = tok.families()
     count = np.array([f[1] for f in fam], np.float64)
     work = np.array([f[2] for f in fam], np.float64)
@@ -39,6 +41,11 @@ def plan(tok, phi, weighting="work", phi_bits=None):
         lam = _solve(phi * total, lambda x: float((count * np.minimum(1.0, x * work) * work).sum()))
         lam_bits = _solve(phi_bits * total_bits, lambda x: float((count * np.minimum(1.0, x * bits) * bits).sum()))
         p = np.minimum(1.0, np.maximum(lam * work, lam_bits * bits))
+    elif bound is not None:
+        assert weighting == "work" and 0 < bound <= 1 and 0 < confidence < 1, (weighting, bound, confidence)
+        lam = math.log(1 / (1 - confidence)) / (bound * total)
+        p = np.minimum(1.0, lam * work)
+        phi = float((count * p * work).sum()) / total
     else:
         weight = {"work": work, "bits": bits, "uniform": np.ones(len(fam))}[weighting]
         lam = _solve(phi * total, lambda x: float((count * np.minimum(1.0, x * weight) * work).sum()))

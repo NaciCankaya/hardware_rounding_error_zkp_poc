@@ -1,0 +1,315 @@
+{
+ "M": 16000,
+ "tokens": [
+  8191,
+  8192,
+  15999
+ ],
+ "kernels": {
+  "down_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_2x1_v_bz_coopA_TNT"
+  ],
+  "gate_proj": [
+   "Memset +nvjet_sm90_tst_320x128_64x3_2x1_v_bz_coopB_TNT"
+  ],
+  "k_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_TNT"
+  ],
+  "lm_head": [
+   "Memset +nvjet_sm90_tst_192x192_64x4_2x1_v_bz_coopB_TNN"
+  ],
+  "o_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_2x1_v_bz_coopA_TNT"
+  ],
+  "q_proj": [
+   "Memset +nvjet_sm90_tst_192x192_64x4_1x2_h_bz_coopB_TNN"
+  ],
+  "up_proj": [
+   "Memset +nvjet_sm90_tst_320x128_64x3_2x1_v_bz_coopB_TNT"
+  ],
+  "v_proj": [
+   "Memset +nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_TNT"
+  ],
+  "fa2": [
+   "flash::flash_fwd_kernel"
+  ],
+  "in_emulator_domain": true
+ },
+ "fa2_rows": 12288,
+ "fa2_rows_differing": 0,
+ "elements": {
+  "embed": {
+   "checked": 3,
+   "mismatches": 0
+  },
+  "fa2_norm": {
+   "checked": 12288,
+   "mismatches": 0
+  },
+  "fa2_score": {
+   "checked": 73707,
+   "mismatches": 0
+  },
+  "fa2_soft": {
+   "checked": 73714,
+   "mismatches": 0
+  },
+  "fa2_state": {
+   "checked": 48765,
+   "mismatches": 0
+  },
+  "fa2_value": {
+   "checked": 49037,
+   "mismatches": 0
+  },
+  "final_norm": {
+   "checked": 3,
+   "mismatches": 0
+  },
+  "gemm": {
+   "checked": 45419,
+   "mismatches": 0
+  },
+  "lm_head": {
+   "checked": 198,
+   "mismatches": 0
+  },
+  "mul": {
+   "checked": 6528,
+   "mismatches": 0
+  },
+  "qk_norm": {
+   "checked": 13824,
+   "mismatches": 0
+  },
+  "res": {
+   "checked": 13012,
+   "mismatches": 0
+  },
+  "rms": {
+   "checked": 384,
+   "mismatches": 0
+  },
+  "rope": {
+   "checked": 12940,
+   "mismatches": 0
+  },
+  "silu": {
+   "checked": 6521,
+   "mismatches": 0
+  }
+ },
+ "per_token": [
+  {
+   "token": 8191,
+   "fa2_rows": 4096,
+   "fa2_rows_differing": 0,
+   "fa2_seconds": 419.07591128349304,
+   "elements": {
+    "embed": {
+     "checked": 1,
+     "mismatches": 0
+    },
+    "fa2_norm": {
+     "checked": 4096,
+     "mismatches": 0
+    },
+    "fa2_score": {
+     "checked": 24568,
+     "mismatches": 0
+    },
+    "fa2_soft": {
+     "checked": 24572,
+     "mismatches": 0
+    },
+    "fa2_state": {
+     "checked": 16234,
+     "mismatches": 0
+    },
+    "fa2_value": {
+     "checked": 16327,
+     "mismatches": 0
+    },
+    "final_norm": {
+     "checked": 1,
+     "mismatches": 0
+    },
+    "gemm": {
+     "checked": 15149,
+     "mismatches": 0
+    },
+    "lm_head": {
+     "checked": 66,
+     "mismatches": 0
+    },
+    "mul": {
+     "checked": 2176,
+     "mismatches": 0
+    },
+    "qk_norm": {
+     "checked": 4608,
+     "mismatches": 0
+    },
+    "res": {
+     "checked": 4341,
+     "mismatches": 0
+    },
+    "rms": {
+     "checked": 128,
+     "mismatches": 0
+    },
+    "rope": {
+     "checked": 4315,
+     "mismatches": 0
+    },
+    "silu": {
+     "checked": 2176,
+     "mismatches": 0
+    }
+   },
+   "first_mismatches": [],
+   "seconds": 433.1011211872101
+  },
+  {
+   "token": 8192,
+   "fa2_rows": 4096,
+   "fa2_rows_differing": 0,
+   "fa2_seconds": 418.157390832901,
+   "elements": {
+    "embed": {
+     "checked": 1,
+     "mismatches": 0
+    },
+    "fa2_norm": {
+     "checked": 4096,
+     "mismatches": 0
+    },
+    "fa2_score": {
+     "checked": 24566,
+     "mismatches": 0
+    },
+    "fa2_soft": {
+     "checked": 24571,
+     "mismatches": 0
+    },
+    "fa2_state": {
+     "checked": 16228,
+     "mismatches": 0
+    },
+    "fa2_value": {
+     "checked": 16353,
+     "mismatches": 0
+    },
+    "final_norm": {
+     "checked": 1,
+     "mismatches": 0
+    },
+    "gemm": {
+     "checked": 15142,
+     "mismatches": 0
+    },
+    "lm_head": {
+     "checked": 66,
+     "mismatches": 0
+    },
+    "mul": {
+     "checked": 2176,
+     "mismatches": 0
+    },
+    "qk_norm": {
+     "checked": 4608,
+     "mismatches": 0
+    },
+    "res": {
+     "checked": 4334,
+     "mismatches": 0
+    },
+    "rms": {
+     "checked": 128,
+     "mismatches": 0
+    },
+    "rope": {
+     "checked": 4312,
+     "mismatches": 0
+    },
+    "silu": {
+     "checked": 2173,
+     "mismatches": 0
+    }
+   },
+   "first_mismatches": [],
+   "seconds": 432.48509764671326
+  },
+  {
+   "token": 15999,
+   "fa2_rows": 4096,
+   "fa2_rows_differing": 0,
+   "fa2_seconds": 468.9748513698578,
+   "elements": {
+    "embed": {
+     "checked": 1,
+     "mismatches": 0
+    },
+    "fa2_norm": {
+     "checked": 4096,
+     "mismatches": 0
+    },
+    "fa2_score": {
+     "checked": 24573,
+     "mismatches": 0
+    },
+    "fa2_soft": {
+     "checked": 24571,
+     "mismatches": 0
+    },
+    "fa2_state": {
+     "checked": 16303,
+     "mismatches": 0
+    },
+    "fa2_value": {
+     "checked": 16357,
+     "mismatches": 0
+    },
+    "final_norm": {
+     "checked": 1,
+     "mismatches": 0
+    },
+    "gemm": {
+     "checked": 15128,
+     "mismatches": 0
+    },
+    "lm_head": {
+     "checked": 66,
+     "mismatches": 0
+    },
+    "mul": {
+     "checked": 2176,
+     "mismatches": 0
+    },
+    "qk_norm": {
+     "checked": 4608,
+     "mismatches": 0
+    },
+    "res": {
+     "checked": 4337,
+     "mismatches": 0
+    },
+    "rms": {
+     "checked": 128,
+     "mismatches": 0
+    },
+    "rope": {
+     "checked": 4313,
+     "mismatches": 0
+    },
+    "silu": {
+     "checked": 2172,
+     "mismatches": 0
+    }
+   },
+   "first_mismatches": [],
+   "seconds": 477.0929505825043
+  }
+ ],
+ "seconds": 477.15531873703003
+}

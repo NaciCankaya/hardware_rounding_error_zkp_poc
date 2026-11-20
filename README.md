@@ -154,6 +154,13 @@ multiply-accumulates in the whole sequence while staying undetected with probabi
 Sampling bounds how much can be wrong, not whether one element is wrong: the single flipped bit in
 the notebook's cheater demo is sampled with probability about 2·10⁻⁶ unless forced.
 
+**By threshold and confidence** (`bound` and `confidence` in the config, in place of `phi`):
+λ = ln(1/(1 − confidence)) / (bound · W) for a challenged token of work W, so faking more than a share
+`bound` of its work is caught with probability at least `confidence`. The expected number of samples,
+ln(1/(1 − confidence)) / bound, is then the same for every model (2,302 for 0.1% at 90%), while `phi`
+gives a larger model more of them: at `phi` = 0.1% Qwen3-32B draws about 3,000 per token, Qwen3-4B
+about 990.
+
 **Combined weighting** (`weighting: "combined"`, `phi_bits`): p = min(1, max(λ_w·work, λ_b·bits)),
 with λ_w set so the work rule alone proves `phi` of the work and λ_b so the bits rule alone samples
 `phi_bits` of the token's output bits. Both bounds hold at once: skipped work at most
@@ -809,6 +816,27 @@ prefill time includes HF's DynamicCache concatenating the 20,000 cached rows in 
 grows with the context is the prover's work after a challenge: the FA2 replay (Python emulator, one
 query row per head and layer) and round two scale linearly with the challenged token's context.
 
+### A larger model: Qwen3-32B (measured)
+
+A run's model is a setting (`init(..., model=...)`): its shapes come from the model's `config.json`
+(`weights.model_dims`, stored in the run's config as `dims`), and a model whose LM head is not tied to
+the embedding commits it as one more weight tensor, `lm_head.w`, which the LM head's elements open
+(`Dims.tied`, in `poc/slices.py` and `zk/src/poc.rs`). Qwen3-4B's runs are unchanged.
+
+- **The emulator holds for Qwen3-32B** (64 layers, hidden 5,120, MLP 25,600, 64 query heads): every
+  element kind recomputed from the H100's own inputs, 0 mismatches in 1,531,351 elements and 61,440
+  FlashAttention rows at 500 and 16,000 tokens (cuBLAS nvjet GEMMs, no split-K). A control with 5
+  flipped bits is caught exactly where expected.
+- **Real proofs, verified**: 8 runs at 500, 4,000 and 16,000 tokens (bound 1%, 0.1% and 0.01% at 90%
+  confidence, 0.1% at 70%), 2 challenged tokens each. At 0.1% and 90%: 2.0–2.6 core-hours per
+  challenged token (0.035–0.046 hours of a 56-core Xeon Platinum 8480CL), 0.015–0.017 CPU-s per BLAKE3
+  compression.
+- **The cost model, fitted on Qwen3-4B alone**, predicted each run's compressions before proving
+  within 0.6–3.0% (9% at 1%). Details, the measured CPU costs of both models and the figures:
+  [`research/proving_cost/`](research/proving_cost/README.md).
+- **Memory**: the weights take 65.5 GB of the H100's 80; the serving step, which keeps every layer's
+  key and value rows on the GPU until they are hashed, ran at 16,000 tokens.
+
 ## Setup
 
 One NVIDIA H100 (every result here is from an H100 80GB HBM3, SXM), CUDA 13, Python 3.12.
@@ -826,7 +854,8 @@ python -m pytest tests                   # CPU: BLAKE3 test vectors, commitment 
 - **FlashAttention 2.8.3**, built from source (tag `v2.8.3`). The results used a build with nvcc
   13.4.92 whose `setup.py` leaves out the backward kernels; the forward kernels are unchanged.
   Install it into the environment, or point `POC_FA2_PATH` at the build.
-- **Model:** `Qwen/Qwen3-4B` from Hugging Face, in the local cache (`HF_HOME`).
+- **Model:** `Qwen/Qwen3-4B` from Hugging Face, in the local cache (`HF_HOME`); `Qwen/Qwen3-32B` for
+  the larger-model runs.
 - **GPU BLAKE3 kernel** (`poc/b3gpu.py`): compiled on first use (nvcc and ninja, `CUDA_HOME`),
   cached in `build/b3gpu/`. `scripts/bringup_b3gpu.sh` runs its self-test under compute-sanitizer
   first, then at full speed.

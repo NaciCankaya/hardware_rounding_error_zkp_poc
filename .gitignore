@@ -6,6 +6,7 @@ local.env
 /runs/*/*
 !/runs/*/public/
 !/runs/weights_qwen3_4b/root.json
+!/runs/weights_qwen3_32b/root.json
 # runs from before the keyed-BLAKE3 commitments, not cited anywhere
 /runs/smoke500/
 /runs/smoke500_cheat/

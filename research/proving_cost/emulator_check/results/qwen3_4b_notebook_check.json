@@ -1,0 +1,69 @@
+{
+ "M": 500,
+ "fa2_rows": 2304,
+ "fa2_rows_differing": 0,
+ "elements": {
+  "embed": {
+   "checked": 2,
+   "mismatches": 0
+  },
+  "fa2_norm": {
+   "checked": 2304,
+   "mismatches": 0
+  },
+  "fa2_score": {
+   "checked": 13737,
+   "mismatches": 0
+  },
+  "fa2_soft": {
+   "checked": 13743,
+   "mismatches": 0
+  },
+  "fa2_state": {
+   "checked": 7638,
+   "mismatches": 0
+  },
+  "fa2_value": {
+   "checked": 8820,
+   "mismatches": 0
+  },
+  "final_norm": {
+   "checked": 2,
+   "mismatches": 0
+  },
+  "gemm": {
+   "checked": 17015,
+   "mismatches": 0
+  },
+  "lm_head": {
+   "checked": 132,
+   "mismatches": 0
+  },
+  "mul": {
+   "checked": 2446,
+   "mismatches": 0
+  },
+  "qk_norm": {
+   "checked": 2880,
+   "mismatches": 0
+  },
+  "res": {
+   "checked": 4867,
+   "mismatches": 0
+  },
+  "rms": {
+   "checked": 144,
+   "mismatches": 0
+  },
+  "rope": {
+   "checked": 4838,
+   "mismatches": 0
+  },
+  "silu": {
+   "checked": 2442,
+   "mismatches": 0
+  }
+ },
+ "seconds": 14.104331731796265,
+ "run": "runs/notebook (Qwen3-4B, 18 Nov 2026), tokens 385 and 434: rows and round-one arrays of its replay, every element checked by check.py's rules (positive control: these elements were proven)"
+}

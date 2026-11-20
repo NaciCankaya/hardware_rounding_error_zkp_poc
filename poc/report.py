@@ -52,7 +52,7 @@ def round2(run):
         print(f"token {t}: root {v['root'][:16]}…  {_fmt_bytes(v['data_bytes'])} in {v['chunks']:,} BLAKE3 chunks "
               f"({v['leaves']:,} leaves; FA2 interior {_fmt_bytes(v['fa2_interior_bytes'])}), tree kept {_fmt_bytes(v['tree_bytes_kept'])}; "
               f"FA2 replay {v['fa2_replay_seconds']:.1f} s, "
-              f"{v['fa2_heads_differing_from_hardware']} of {S.Dims().layers * S.Dims().heads} heads differ from hardware; "
+              f"{v['fa2_heads_differing_from_hardware']} of {P._dims(P.load(run, 'config.json')).layers * P._dims(P.load(run, 'config.json')).heads} heads differ from hardware; "
               f"hashing {v['hash_seconds_python']:.1f} s numpy / {1e3 * v['hash_seconds_gpu_estimate']:.2f} ms at the GPU kernel's rate")
     return r
 
@@ -135,7 +135,7 @@ def extrapolate(run, contexts=(500, 8000, 64000), r1_rate_run=None):
     measured rates.  Data and chunk counts are exact; times scale the measured per-byte and per-key rates.
     GPU hash times use this run's GPU BLAKE3 rate up to its own length and the rate of `r1_rate_run`
     (a long run) beyond it, since the kernel is latency-bound on short messages."""
-    d = S.Dims()
+    d = P._dims(P.load(run, "config.json"))
     r2, r1 = P.load(run, "round2.json"), P.load(run, "round1.json")
     t, v = max(r2["tokens"].items(), key=lambda kv: int(kv[0]))
     m0 = int(t) + 1
