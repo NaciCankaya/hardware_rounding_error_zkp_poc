@@ -112,7 +112,8 @@ def _check(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tables", help="directory with mufu_lg2.npy")
-    ap.add_argument("--raw", help="uint32[2^32]: lg2.approx.ftz.f32 read from the hardware for every input pattern")
+    ap.add_argument("--raw", help="uint32[2^32]: lg2.approx.ftz.f32 read from the hardware for every input pattern "
+                                  "(python -m poc.lg2 dump)")
     ap.add_argument("--workers", type=int, default=16)
     a = ap.parse_args()
     F, t0 = log_table(), time.time()

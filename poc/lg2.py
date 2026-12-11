@@ -4,6 +4,8 @@ logf / __logf as --use_fast_math compiles them (FlashAttention's split-KV decode
     python -m poc.lg2 small                  # the kernels on 2^20 inputs (the compute-sanitizer run)
     python -m poc.lg2 build [OUT.npy]        # measure every input, derive the table, check the emulator
                                              # on every input (default: POC_TABLES/H100/mufu_lg2.npy)
+    python -m poc.lg2 dump OUT.u32           # lg2.approx.ftz.f32 of every input pattern, uint32[2^32] (16 GiB),
+                                             # for research/lg2_datapath.py --raw
 
 What the compiler makes of it (sm_90, nvcc 13.4, cuobjdump -sass):
   lg2.approx.ftz.f32   MUFU.LG2 alone
@@ -282,6 +284,10 @@ def main():
             print(f"{name}: x = 0, 2^-149 -> {[hex(int(y)) for y in o[:2]]}")
     elif cmd == "build":
         build(sys.argv[2] if len(sys.argv) > 2 else os.path.join(config.TABLES, "H100", TABLE))
+    elif cmd == "dump" and len(sys.argv) > 2:
+        with open(sys.argv[2], "wb") as f:
+            for base in range(0, 1 << 32, 1 << 26):
+                f.write(measure(0, base, 1 << 26).tobytes())
     else:
         print(__doc__)
         sys.exit(1)
