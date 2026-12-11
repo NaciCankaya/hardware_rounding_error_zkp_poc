@@ -11,6 +11,7 @@
 //! | `Silu` | `SILU` | (pattern, silu(pattern)) for every BF16 pattern | 2^16 |
 //! | `Ex2Rom` | `EX2_ROM` | (segment, C0, C1, C2) of MUFU.EX2's interpolator | 2^6, padded to 2^8 |
 //! | `RcpRom` | `RCP_ROM` | (segment, C0, C1, C2) of MUFU.RCP's interpolator | 2^7, padded to 2^8 |
+//! | `Lg2Rom` | `LG2_ROM` | (segment, C0, C1, C2) of MUFU.LG2's interpolator | 2^6, padded to 2^8 |
 //!
 //! `WithTables` puts the tables next to the AIRs of a statement; `table_traces` counts how
 //! often each entry is looked up, from the lookups the AIRs declare. `WithTables` also masks
@@ -39,6 +40,7 @@ pub const BF16: LookupBus<'static> = LookupBus::new("extract_parts");
 pub const SILU: LookupBus<'static> = LookupBus::new("silu");
 pub const EX2_ROM: LookupBus<'static> = LookupBus::new("MUFU.EX2 ROM");
 pub const RCP_ROM: LookupBus<'static> = LookupBus::new("MUFU.RCP ROM");
+pub const LG2_ROM: LookupBus<'static> = LookupBus::new("MUFU.LG2 ROM");
 
 /// The fewest rows of a table: the hiding PCS masks every trace with about 250 random rows
 /// (`hidden::MIN_HEIGHT`).
@@ -68,10 +70,12 @@ pub enum Table {
     Ex2Rom,
     /// (segment, C0, C1, C2) of MUFU.RCP's interpolator (`rcp.rs`).
     RcpRom,
+    /// (segment, C0, C1, C2) of MUFU.LG2's interpolator (`lg2.rs`).
+    Lg2Rom,
 }
 
 /// Every table, in the order of a batch.
-pub const TABLES: [Table; 6] = [Table::Range, Table::Pow2, Table::Bf16, Table::Silu, Table::Ex2Rom, Table::RcpRom];
+pub const TABLES: [Table; 7] = [Table::Range, Table::Pow2, Table::Bf16, Table::Silu, Table::Ex2Rom, Table::RcpRom, Table::Lg2Rom];
 
 impl Table {
     pub fn bus(self) -> LookupBus<'static> {
@@ -82,6 +86,7 @@ impl Table {
             Self::Silu => SILU,
             Self::Ex2Rom => EX2_ROM,
             Self::RcpRom => RCP_ROM,
+            Self::Lg2Rom => LG2_ROM,
         }
     }
 
@@ -92,7 +97,7 @@ impl Table {
             Self::Pow2 => 3,
             Self::Bf16 => 4,
             Self::Silu => 2,
-            Self::Ex2Rom | Self::RcpRom => 4,
+            Self::Ex2Rom | Self::RcpRom | Self::Lg2Rom => 4,
         }
     }
 
@@ -108,6 +113,7 @@ impl Table {
             Self::Silu => (0..=u16::MAX).flat_map(|p| [u64::from(p), u64::from(silu(p))]).collect(),
             Self::Ex2Rom => crate::ex2::ROM.iter().enumerate().flat_map(|(s, &(c0, c1, c2))| [s as u64, c0, c1, c2]).collect(),
             Self::RcpRom => crate::rcp::ROM.iter().enumerate().flat_map(|(s, &(c0, c1, c2))| [s as u64, c0, c1, c2]).collect(),
+            Self::Lg2Rom => crate::lg2::ROM.iter().enumerate().flat_map(|(s, &(c0, c1, c2))| [s as u64, c0, c1, c2]).collect(),
         })
     }
 

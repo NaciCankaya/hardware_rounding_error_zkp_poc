@@ -30,6 +30,7 @@ pub mod fp32;
 pub mod gadgets;
 pub mod hidden;
 pub mod job;
+pub mod lg2;
 pub mod mask;
 pub mod max_exponent;
 pub mod mufu;
