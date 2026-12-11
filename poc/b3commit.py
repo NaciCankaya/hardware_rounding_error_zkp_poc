@@ -88,8 +88,11 @@ class Hier:
 
 @functools.lru_cache(maxsize=4)
 def groups_layout(kind, d, t=None, kv_rows=False):
+    """kind: "W", "R2", or "L0", a layer-0 spot check's commitment."""
     from . import slices as S
-    return Hier(S.w_groups(d), rows=True) if kind == "W" else Hier(S.r2_groups(d, t, kv_rows))
+    if kind == "W":
+        return Hier(S.w_groups(d), rows=True)
+    return Hier(S.l0_groups(d) if kind == "L0" else S.r2_groups(d, t, kv_rows))
 
 
 def row_digests(rows, k, batch=1 << 14):

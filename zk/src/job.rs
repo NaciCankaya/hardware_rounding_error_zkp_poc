@@ -5,17 +5,21 @@
 //! A job file:
 //!
 //! ```text
-//! {"dims": {"layers", "hidden", "ffn", "heads", "kv_heads", "head_dim", "kv_rows"},   poc::Dims
+//! {"dims": {"layers", "hidden", "ffn", "heads", "kv_heads", "head_dim", "vocab", "kv_rows"},   poc::Dims
 //!  "tokens": M, "token": t, "ctx": C,                                        the request's tokens, the challenged
 //!                                                                            position, the cached context's length
+//!  "layer0": bool,                                                           the token's layer-0 spot check: R2 is
+//!                                                                            the check's commitment (`poc::L0_GROUPS`)
 //!  "scale": c,                                                               the softmax's c, an FP32 pattern
 //!  "bundle": {"rows": R, "parts": P},                                        the caps of `plan`; default `BUNDLE`
 //!  "batches": [{"layer": l,
 //!               "op": "rms" | "gate" | "up" | "down" | "silu" | "mul" | "res" | "rms1" | "q" | "k" | "v" | "o"
-//!                     | "qnorm" | "knorm" | "res1" | "score" | "qrope" | "krope" | "state" | "soft" | "norm" | "value",   `poc::Op::parse`
+//!                     | "qnorm" | "knorm" | "res1" | "score" | "qrope" | "krope" | "state" | "soft" | "norm" | "value"
+//!                     | "embed" | "final_norm" | "lm_head",                 `poc::Op::parse`; the layer of embed
+//!                                                                            is 0, of final_norm and lm_head the last
 //!               "head": h,                                                   score, state, soft, value
 //!               "rope": {"cos": [...], "sin": [...]},                        qrope, krope: the position's tables
-//!               "elements": [...],                                           none for rms and rms1
+//!               "elements": [...],                                           none for rms, rms1, embed, final_norm
 //!               "challenge": [...],                                          verify: the challenged elements, if more
 //!               "absent": bool,                                              verify: the prover gave no proof of it
 //!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them
@@ -31,8 +35,9 @@
 //! `layout` is the PoC's (`b3commit.Hier`, `r1.Layout`): the number of tensors of R2 and W, the
 //! index of every tensor the statement opens, and for R1 and R0 the message's length and the
 //! byte offset of every leaf read. A statement is rejected unless it is what `poc::Dims` gives. A witness file is `{"elements": [{"element", "openings"}]}`: the
-//! batch's elements in order (`null` for rms), each with its openings as the placeholder's
-//! witness holds them (`b3commit.open_hier`), bytes in hex:
+//! batch's elements in order (`null` for rms, rms1, embed and final_norm), each with its
+//! openings as the placeholder's witness holds them (`b3commit.open_hier`), bytes in hex (the
+//! embedding lookup's: the row of `embed.w` at the token id, which only the prover knows):
 //!
 //! ```text
 //! {"tree", "group", "start", "count", "key",
@@ -86,6 +91,9 @@ pub struct Jobs {
     pub token: usize,
     #[serde(default)]
     pub ctx: usize,
+    /// The token's layer-0 spot check (`poc::Statement::layer0`).
+    #[serde(default)]
+    pub layer0: bool,
     /// FlashAttention's c as the PoC has it, an FP32 pattern (`poc::Dims::scale_log2`).
     #[serde(default)]
     pub scale: Option<u32>,
@@ -240,22 +248,23 @@ impl Batch {
             r0_key: flat(&self.roots.r0_key)?,
             cos: self.rope.as_ref().map_or(vec![], |r| r.cos.clone()),
             sin: self.rope.as_ref().map_or(vec![], |r| r.sin.clone()),
+            layer0: jobs.layer0,
         };
         st.check()?;
         let (d, l) = (&st.dims, st.layer);
         if jobs.scale.is_some_and(|c| c != d.scale_log2()) {
             return Err(Error::Statement(format!("the softmax's c is {:#010x}, the PoC's {:#010x}", d.scale_log2(), jobs.scale.unwrap())));
         }
-        if (self.layout.r2_groups, self.layout.w_groups) != (d.r2_groups(), d.w_groups()) {
+        if (self.layout.r2_groups, self.layout.w_groups) != (st.r2_groups(), d.w_groups()) {
             return Err(Error::Statement(format!(
                 "the PoC's R2 and W have {} and {} tensors, the statement's {} and {}",
                 self.layout.r2_groups,
                 self.layout.w_groups,
-                d.r2_groups(),
+                st.r2_groups(),
                 d.w_groups()
             )));
         }
-        let mut tensors: Vec<(&str, String, usize)> = st.tensors().into_iter().map(|g| ("R2", g.name(l), d.r2_index(l, g))).collect();
+        let mut tensors: Vec<(&str, String, usize)> = st.tensors().into_iter().map(|g| ("R2", g.name(l), st.r2_index(g))).collect();
         tensors.extend(st.weights().map(|(w, _)| ("W", w.name(l), d.w_index(l, w))));
         for (tree, name, i) in tensors {
             let theirs = self.layout.index.get(tree).and_then(|m| m.get(&name));
@@ -275,6 +284,8 @@ impl Batch {
             for (group, leaf, offset) in &theirs.leaves {
                 let parts: Vec<&str> = group.split('/').collect();
                 let ours = match parts.as_slice() {
+                    ["tokens"] => Some(4 * leaf),
+                    ["hidden"] => Some(d.flat_hidden(tokens) + 2 * d.hidden * leaf),
                     [kind @ ("k" | "v"), layer, g] => match (layer.parse::<usize>(), g.parse::<usize>()) {
                         (Ok(layer), Ok(g)) => Some(d.flat_kv_offset(tokens, layer, *kind == "v", *leaf, g)),
                         _ => None,
@@ -300,7 +311,7 @@ pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpen
     let (r1, r0) = st.flats();
     let mut r1 = r1.map(|n| Flat { key: [0; 8], msg: Message::new(n) });
     let mut r0 = r0.map(|n| Flat { key: [0; 8], msg: Message::new(n) });
-    let mut r2_top = Message::new(32 * d.r2_groups());
+    let mut r2_top = Message::new(32 * st.r2_groups());
     let mut w: Option<Weights> = weights.map(|(_, (n, _))| Weights {
         key: [0; 8],
         rows: BTreeMap::new(),

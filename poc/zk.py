@@ -1,12 +1,15 @@
 """Zero-knowledge proofs of sampled elements (zk/, the `poc-zk` binary), in place of the placeholder.
 
 Covered, of the MLP: ("rms", l, 2), ("gemm", l, "gate" | "up" | "down", n), ("silu", l, j), ("mul", l, j)
-and ("res", l, 2, j) except in the last layer (its output is R1's `hidden`).  Of the attention block:
-("rms", l, 1), ("gemm", l, "q" | "k" | "o", n), ("qk_norm", l, "q" | "k", head), ("res", l, 1, j), and,
-("rope", l, "q", j), ("fa2_state", l, head, tile), ("fa2_soft", l, head, key), ("fa2_norm", l, head), and, with the key and value rows in round one (`r1_kv`), ("gemm", l, "v", n),
-("rope", l, "k", j), ("fa2_score", l, head, key) and ("fa2_value", l, head, block), which open R1 and,
-for cached positions, R0.  Every other element keeps the placeholder
-(poc/placeholder.py).
+and ("res", l, 2, j), the last layer's into R1's `hidden`.  Of the attention block: ("rms", l, 1),
+("gemm", l, "q" | "k" | "o", n), ("qk_norm", l, "q" | "k", head), ("res", l, 1, j), ("rope", l, "q", j),
+("fa2_state", l, head, tile), ("fa2_soft", l, head, key), ("fa2_norm", l, head), ("gemm", l, "v", n),
+("rope", l, "k", j), ("fa2_score", l, head, key) and ("fa2_value", l, head, block), which open the key and
+value rows in R1 and, for cached positions, R0 (in R2 without them in round one: `r1_kv`).  Around the
+layers: ("embed",), the lookup at a private row of embed.w (zk/src/embed.rs), ("final_norm",) and
+("lm_head", n); they take the layer whose elements they follow (0 for embed, the last for the others).  And
+the elements of the layer-0 spot checks (poc/layer0.py), whose token's "R2" is the check's own commitment.
+No element keeps the placeholder (poc/placeholder.py), the plaintext reference of the relations.
 
 A *batch* is one statement: covered elements of one operation in one layer of one token (and, for
 FlashAttention's per-head tensors, one head), in challenge order, at most CAPS[operation] of them (an
@@ -20,10 +23,12 @@ where read, R1 and R0, and reveals nothing else.
   prove_token    writes the covered elements' witnesses (their placeholder openings) as job files, runs
                  `poc-zk prove`, and replaces each covered element's proof by {"system": "zk", "batch":
                  i}; the proof of its bundle is <run>/proofs/zk_<t>/<j>.bin, j the bundle's first
-                 batch.  An element that cannot be proven
-                 (outside the circuits' scope, such as a NaN input of RMSNorm or two NaN operands of the
-                 product or the residual add, or a relation that does not hold) gets {"system": "zk", "batch": i, "error": reason} and fails
-                 verification; the other elements of its batch are proven without it.
+                 batch (zk_layer0_<t>/ for the layer-0 spot check of token t).  An element that cannot be
+                 proven (outside the circuits' scope, such as a NaN input of RMSNorm or two NaN operands of the
+                 product or the residual add, or a relation that does not hold) gets {"system": "zk", "batch":
+                 i, "error": kind} and fails verification; the other elements of its batch are proven without it.
+                 The reason, which may hold private values (an operand, a committed value, the token id of an
+                 embedding lookup), is only in the prover's summary.
   verify_token   builds the statements from public data only (the challenge, the roots) and runs
                  `poc-zk verify`.
 
@@ -43,7 +48,8 @@ from . import config
 
 CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64,
         "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64,
-        "qrope": 64, "krope": 64, "state": 32, "soft": 48, "norm": 16, "value": 8}
+        "qrope": 64, "krope": 64, "state": 32, "soft": 48, "norm": 16, "value": 8,
+        "embed": 1, "final_norm": 1, "lm_head": 28}
 
 # The most a bundle holds, as zk/src/job.rs has it (`BUNDLE`): compressions of its openings, batches.
 BUNDLE = {"rows": 4096, "parts": 32}
@@ -52,16 +58,19 @@ BUNDLE = {"rows": 4096, "parts": 32}
 def operation(tok, spec):
     """(operation, layer) of a covered element, or (operation, layer, head) if the operation is on one
     head's tensors; else None.  Elements with the same one share batches."""
-    k = spec[0]
-    if tok.r1_kv:                                             # key and value rows in round one
-        if k == "gemm" and spec[2] == "v":
-            return "v", spec[1]
-        if k == "fa2_score":
-            return "score", spec[1], spec[2]
-        if k == "rope" and spec[2] == "k":
-            return "krope", spec[1]
-        if k == "fa2_value":
-            return "value", spec[1], spec[2]
+    k, last = spec[0], tok.d.layers - 1
+    if k == "embed":
+        return "embed", 0
+    if k in ("final_norm", "lm_head"):
+        return k, last
+    if k == "gemm" and spec[2] == "v":                        # the key and value rows: R1's (R0's), or R2's
+        return "v", spec[1]
+    if k == "fa2_score":
+        return "score", spec[1], spec[2]
+    if k == "rope" and spec[2] == "k":
+        return "krope", spec[1]
+    if k == "fa2_value":
+        return "value", spec[1], spec[2]
     if k == "rope" and spec[2] == "q":
         return "qrope", spec[1]
     if k == "fa2_state":
@@ -80,7 +89,7 @@ def operation(tok, spec):
         return spec[2] + "norm", spec[1]
     if k == "res" and spec[2] == 1:
         return "res1", spec[1]
-    if k == "res" and spec[2] == 2 and spec[1] < tok.d.layers - 1:
+    if k == "res" and spec[2] == 2:
         return "res", spec[1]
     return None
 
@@ -102,14 +111,19 @@ def groups(tok, specs, caps=None):
 
 
 def _index(spec):
-    """The element's index within its operation (none for RMSNorm)."""
-    return None if spec[0] == "rms" else spec[-1]
+    """The element's index within its operation (none for a row: RMSNorm, the embedding lookup, the final norm)."""
+    return None if spec[0] in ("rms", "embed", "final_norm") else spec[-1]
 
 
 def _dims(tok):
     d = tok.d
     return {"layers": d.layers, "hidden": d.hidden, "ffn": d.ffn, "heads": d.heads, "kv_heads": d.kv_heads,
-            "head_dim": d.head_dim, "kv_rows": not tok.r1_kv}
+            "head_dim": d.head_dim, "vocab": d.vocab, "kv_rows": not tok.r1_kv}
+
+
+def _proofs(run, tok):
+    """The directory of the token's proofs: of its layer-0 spot check, or of its challenged elements."""
+    return os.path.abspath(os.path.join(run, "proofs", f"zk_layer0_{tok.t}" if tok.layer0 else f"zk_{tok.t}"))
 
 
 def _batch(tok, op, layer, specs, roots, proof):
@@ -154,7 +168,7 @@ def _run(cmd, tok, batches, where, bundle=None):
     path = os.path.join(where, f"{cmd}.json")
     with open(path, "w") as f:
         scale = int(np.float32(tok.c).view(np.uint32))                                      # the softmax's c, an FP32 pattern
-        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "scale": scale,
+        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "layer0": tok.layer0, "scale": scale,
                    "bundle": {**BUNDLE, **(bundle or {})}, "batches": batches}, f)
     p = subprocess.run([config.ZK, cmd, path, "--workers", str(config.ZK_WORKERS)], stdout=subprocess.PIPE, text=True)
     if p.returncode:
@@ -170,7 +184,7 @@ def prove_token(run, cfg, tok, proofs, cmd="prove"):
     by_spec = {tuple(st["element"]): (st, p) for st, p in proofs}
     batches = groups(tok, by_spec, cfg.get("zk_caps"))
     where = {s: i for i, (_, _, specs) in enumerate(batches) for s in specs}
-    out_dir = os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}"))    # poc-zk reads a relative path from the job file's folder
+    out_dir = _proofs(run, tok)                         # absolute: poc-zk reads a relative path from the job file's folder
     t0, results = time.time(), []
     if batches:
         shutil.rmtree(out_dir, ignore_errors=True)
@@ -202,8 +216,9 @@ def prove_token(run, cfg, tok, proofs, cmd="prove"):
         if why is None:
             out.append((st, {"system": "zk", "batch": i}))
         else:
+            # the reason may hold private values: it stays in the prover's summary
             failed.append({"element": list(s), "kind": why["kind"], "reason": why["reason"]})
-            out.append((st, {"system": "zk", "batch": i, "error": f"{why['kind']}: {why['reason']}"}))
+            out.append((st, {"system": "zk", "batch": i, "error": why["kind"]}))
     unproven = {tuple(f["element"]) for f in failed}
     # a bundle's time and proof size are with its first proven batch
     done = [{"op": op, "layer": layer, "elements": len(specs), "proven": sum(s not in unproven for s in specs),
@@ -233,7 +248,7 @@ def verify_token(run, cfg, tok, specs, roots, proofs):
                 proven.append(s)
         # every batch of the challenge takes its place in the bundles, with the elements the prover
         # proved; the layout is that of all its challenged elements
-        job = _batch(tok, op, layer, batch, roots, os.path.abspath(os.path.join(run, "proofs", f"zk_{tok.t}", f"{i}.bin")))
+        job = _batch(tok, op, layer, batch, roots, os.path.join(_proofs(run, tok), f"{i}.bin"))
         job["challenge"] = job["elements"]
         job["elements"] = [e for e in map(_index, proven) if e is not None]
         job["absent"] = not proven

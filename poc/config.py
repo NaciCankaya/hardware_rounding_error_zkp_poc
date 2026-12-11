@@ -13,7 +13,7 @@ and a variable already in the environment wins over it.
   POC_SLURM_NODE        Slurm node for every job                     default: none
   POC_SLURM_GRES        GPU request of GPU jobs                      default: gpu:1
   POC_BUNDLE            layer-20 capture bundle for tests/test_relations_on_bundle.py (optional)
-  POC_ZK                prover/verifier of the MLP elements (zk/, poc/zk.py)   default: <repo>/zk/target/release/poc-zk
+  POC_ZK                zero-knowledge prover/verifier (zk/, poc/zk.py)        default: <repo>/zk/target/release/poc-zk
   POC_ZK_WORKERS        batches poc-zk proves or verifies at a time          default: 1
   POC_VECTORS           test-vector package for tests/test_zk_mlp.py (optional)
   COMPUTE_SANITIZER     compute-sanitizer binary for scripts/bringup_b3gpu.sh   default: on PATH

@@ -2,7 +2,11 @@
 
 Status, 2026-11-13: approved, with the limits of section 5 accepted as a first version. Steps 1 to 4
 of section 7 are built (based on the MLP's proofs, PR #2); section 9 says what step 4 became and
-what is left. The circuits are still to be reviewed.
+what is left. The circuits are still to be reviewed. Since then the elements around the layers
+(the last layer's `res 2`, `final_norm`, `lm_head`, `embed` at a private row) and the layer-0 spot
+checks are proven too, and the four elements that read the key and value rows also where R2 holds
+them (`r1_kv: false`): no element is left on the placeholder (README, "Around the layers" and
+"Layer-0 spot checks in zero knowledge").
 
 ## 1. Goal and statement
 
@@ -32,7 +36,7 @@ New shared components:
 
 1. **Flat openings** of `R1` and `R0`: chunks of one message with paths to a public root. The opening
    circuit already hashes chunks and paths; this adds the layout (`poc/r1.py`) and partial last chunks.
-   It also unlocks the last layer's `res 2` and `final_norm`.
+   It also unlocks the last layer's `res 2` and `final_norm` (both built since).
 2. **FP32 values on the commitment bus**: sent as two 16-bit halves, which also covers the 6-byte
    `soft` records that straddle word boundaries.
 3. **FP32 signed add and FMA** (one rounding), every finite operand; the existing add covers only
