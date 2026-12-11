@@ -1,0 +1,22 @@
+{
+ "model": "Qwen/Qwen3-4B",
+ "gpu_profile": "H100",
+ "seq_len": 500,
+ "text_file": "data/moby_dick.txt",
+ "text_offset": 26774,
+ "weights_dir": "runs/weights_qwen3_4b",
+ "n_tokens": 2,
+ "phi": 0.001,
+ "weighting": "work",
+ "phi_bits": 0.033,
+ "r1_kv": true,
+ "context_len": 0,
+ "evasion": 0.2,
+ "min_per_kind": 2,
+ "verifier_seed": 7,
+ "force_tokens": [],
+ "force_elements": [],
+ "cheat": null,
+ "cheat_prefix": null,
+ "layer0_checks": 0
+}

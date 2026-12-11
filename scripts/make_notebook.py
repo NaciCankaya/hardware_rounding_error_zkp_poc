@@ -6,7 +6,7 @@ md = lambda s: cells.append({"cell_type": "markdown", "metadata": {}, "source": 
 code = lambda s: cells.append({"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": s.strip("\n")})
 
 md("""
-# Sampled replay of GPU inference: everything except the zero-knowledge proof
+# Sampled replay of GPU inference, with zero-knowledge proofs
 
 Prefill inference of Qwen3-4B on one H100 (stock HuggingFace transformers, cuBLAS, FlashAttention-2), with:
 
@@ -14,16 +14,30 @@ Prefill inference of Qwen3-4B on one H100 (stock HuggingFace transformers, cuBLA
 2. **First challenge** — the verifier picks tokens.
 3. **Round-two commitment** — for each challenged token, every interior value of its forward pass, cut into small *elements*.
 4. **Second challenge** — the verifier samples elements in proportion to their work.
-5. **Proofs** — one per sampled element. **The proof is a placeholder** (`poc/placeholder.py`): it reveals the element's inputs and output and the verifier recomputes it with the bit-exact emulator.
-6. **Verification** against the public commitment roots.
+5. **Zero-knowledge proofs** of the sampled elements (Plonky3 STARKs, `zk/`): each shows that the element's committed output is its relation applied to its committed inputs, bit for bit as the H100 computes it, and reveals no input, output or opening. Every element kind has one, including the embedding lookup, the final norm, the LM head and the layer-0 spot checks.
+6. **Verification** from public data only: the commitment roots and the challenges.
 
-Prover phases run as separate jobs (`poc/jobs.py`: Slurm, or local processes; the GPU ones on an H100); verifier phases run in this kernel.
+Prover phases run as separate jobs (`poc/jobs.py`: Slurm, or local processes): the prefill and its replay on an H100, everything else, proving included, on CPUs. Verifier phases run in this kernel.
 """)
 code("""
 import json, os, sys, warnings
 warnings.filterwarnings("ignore", message="IProgress not found")   # tqdm, imported by transformers
 sys.path.insert(0, os.getcwd())
 from poc import config, protocol as P, report, jobs
+
+PROVE = dict(cpus=64, mem="160G", minutes=360)    # proving jobs: CPUs only, 16 proofs at a time on 4 threads each
+
+
+def run_all(run):
+    \"\"\"Every phase of a run, as in sections 1-6 below: the prover's as jobs, the verifier's here.\"\"\"
+    jobs.submit("serve", run, gpu=True, mem="96G")
+    P.challenge1(run)
+    jobs.submit("replay", run, gpu=True, mem="96G")
+    jobs.submit("commit2", run, cpus=16, mem="64G")
+    P.challenge2(run)
+    jobs.submit("prove", run, **PROVE)
+    P.verify(run)
+
 
 RUN = "runs/notebook"
 cfg = P.init(RUN,
@@ -76,15 +90,19 @@ P.challenge2(RUN)
 c2 = report.challenge2(RUN)
 """)
 md("""
-## 5. Prover: one proof per sampled element
-**Placeholder.** A statement names the element and the three commitments (W, R1, R2: root and key commitment each). The witness is the element's opened inputs and output: for each, the 1024-byte BLAKE3 chunks holding the values, their BLAKE3 paths, and the commitment's key. The real proof will show, without revealing the witness, that the openings match the roots and that the output is the element's relation applied to the inputs.
+## 5. Prover: zero-knowledge proofs of the sampled elements
+A statement names the element and the commitments it reads (W, R1, R2: root and key commitment each). The witness is the element's opened inputs and output: for each, the 1024-byte BLAKE3 chunks holding the values, their BLAKE3 paths, and the commitment's key. The proof shows, without revealing the witness, that the openings match the roots and that the output is the element's relation applied to the inputs, with the H100's rounding. The sampled elements of one operation in one layer of a token form a *batch*, one statement; the batches of a token share proofs (*bundles* of up to 4,096 BLAKE3 compressions of openings and 32 batches), which the verifier forms itself from the challenge. A proof's cost is mostly the BLAKE3 compressions it opens.
 """)
 code("""
-print(jobs.submit("prove", RUN, cpus=16, mem="64G").strip().splitlines()[-1])
+jobs.submit("prove", RUN, **PROVE)
+_ = report.proving(RUN)
 token = P.load(RUN, "challenge1.json")["tokens"][0]
 _ = report.one_proof(RUN, token, 0)
 """)
-md("## 6. Verifier: check every proof")
+md("""
+## 6. Verifier: check every proof
+From public data only: the verifier forms the batches and bundles from its own challenge, builds every statement from the commitment roots, and checks the proofs (`poc-zk verify`). It never sees a committed value.
+""")
 code("""
 P.verify(RUN)
 v = report.verdict(RUN)
@@ -92,14 +110,14 @@ assert v["accepted"]
 """)
 md("""
 ## 7. A dishonest prover
-This prover flips one bit of one `gate_proj` output (layer 5, token 200, element 1234) and computes everything after it honestly, in both the prefill and the replay. Its commitments are self-consistent, so only that one element can fail. Here the verifier is forced to sample that token and element (plus the SiLU element that consumes the flipped value, which must pass).
+This prover flips one bit of one `gate_proj` output (layer 5, token 200, element 1234) and computes everything after it honestly, in both the prefill and the replay. Its commitments are self-consistent, so only that one element can fail. Here the verifier is forced to sample that token and element (plus the SiLU element that consumes the flipped value, which must pass). The prover cannot prove the flipped element, whose relation does not hold; the other elements of its batch are proven without it.
 """)
 code("""
 CHEAT = "runs/notebook_cheat"
 P.init(CHEAT, seq_len=500, n_tokens=2, phi=0.001, verifier_seed=7,
        cheat={"layer": 5, "module": "mlp.gate_proj", "token": 200, "index": 1234, "bit": 3},
        force_tokens=[200], force_elements=[["gemm", 5, "gate", 1234], ["silu", 5, 1234]])
-jobs.submit("all", CHEAT, gpu=True, mem="96G")
+run_all(CHEAT)
 vc = report.verdict(CHEAT)
 assert not vc["accepted"] and vc["n_failures"] == 1
 """)
@@ -123,17 +141,18 @@ n_prefix = len(AutoTokenizer.from_pretrained(cfg["model"])(HIDDEN, add_special_t
 print(f"{n_prefix} hidden tokens replace positions 0..{n_prefix - 1} of the declared {cfg['seq_len']}")
 PFX = "runs/notebook_prefix"
 P.init(PFX, seq_len=500, n_tokens=2, phi=0.001, verifier_seed=7, cheat_prefix={"text": HIDDEN}, force_tokens=[20])
-jobs.submit("all", PFX, gpu=True, mem="96G")
+run_all(PFX)
 vp = report.verdict(PFX)
 assert vp["accepted"]
 """)
 md("""
-**Layer-0 spot checks** (`poc/layer0.py`): the verifier draws tokens from the whole sequence, and the prover proves that each one's committed layer-0 key and value rows follow from its committed token id and its position (embedding, RMSNorm, `k_proj`/`v_proj`, QK-norm, RoPE with the verifier's own tables). About 0.13% of a token's work per check. With 30 checks:
+**Layer-0 spot checks** (`poc/layer0.py`): the verifier draws tokens from the whole sequence, and the prover proves that each one's committed layer-0 key and value rows follow from its committed token id and its position (embedding, RMSNorm, `k_proj`/`v_proj`, QK-norm, RoPE with the verifier's own tables). About 0.13% of a token's work per check, but every element of the check is proven: a check opens about as many BLAKE3 compressions as a challenged token at `phi` 0.1%, and costs about as much proving. With 30 checks, most of this notebook's proving time:
 """)
 code("""
 PFX0 = "runs/notebook_prefix_layer0"
 P.init(PFX0, seq_len=500, n_tokens=2, phi=0.001, verifier_seed=7, cheat_prefix={"text": HIDDEN}, layer0_checks=30)
-jobs.submit("all", PFX0, gpu=True, mem="96G")
+run_all(PFX0)
+report.proving(PFX0)
 v0 = report.verdict(PFX0)
 hit = [j for j in v0["layer0_tokens"] if j < n_prefix]
 print(f"spot checks inside the replaced prefix: {hit}; chance that 30 checks hit it: {1 - ((cfg['seq_len'] - n_prefix) / cfg['seq_len']) ** 30:.1%}")
@@ -150,7 +169,7 @@ KV, NOKV = "runs/notebook_kv_shared", "runs/notebook_nokv_perchallenge"
 P.init(KV, cheat_prefix={"text": HIDDEN, "mode": "shared"}, **same)
 P.init(NOKV, r1_kv=False, cheat_prefix={"text": HIDDEN, "mode": "per_challenge"}, **same)
 for r in (KV, NOKV):
-    jobs.submit("all", r, gpu=True, mem="96G")
+    run_all(r)
 print("WITH the KV commitment (one shared history):")
 vk = report.verdict(KV)
 print("\\nWITHOUT it (a history per challenged token):")
@@ -174,12 +193,12 @@ code("""
 long_run = "runs/b3_smoke8000" if os.path.exists("runs/b3_smoke8000/public/round1.json") else None
 report.extrapolate(RUN, r1_rate_run=long_run)
 if os.path.exists("runs/b3_smoke8000/public/verdict.json"):
-    print("\\nMeasured at 8,000 tokens (runs/b3_smoke8000):")
+    print("\\nMeasured at 8,000 tokens (runs/b3_smoke8000; its sampled elements proven in zero knowledge on 2026-11-17):")
     report.round1("runs/b3_smoke8000"); report.round2("runs/b3_smoke8000"); report.verdict("runs/b3_smoke8000")
 """)
 md("""
-## Where the zero-knowledge proof goes
-`poc/placeholder.py` has two functions, `prove(statement, witness)` and `verify(statement, proof, tok, E)`. Replace them. Element kinds, their inputs, outputs and relations are defined in `poc/slices.py`; the commitment formats (keyed BLAKE3 everywhere: W row → tensor → model, R2 tensor → token, R1 and R0 flat) are in `poc/b3commit.py` and `poc/blake3.py`, with R1's message layout in `poc/r1.py`.
+## Where the proofs are
+The circuits are in `zk/` (Rust, Plonky3 0.8.0): one AIR per operation, the BLAKE3 openings of its inputs and outputs inside the circuit, and bundles (`zk/src/bundle.rs`); `poc/zk.py` forms the statements, batches and bundles and runs `poc-zk`. Each circuit's scope (which special values it takes) is in its description; an element outside a circuit's scope gets no proof and fails verification, it never passes unchecked. Element kinds, their inputs, outputs and relations are defined in `poc/slices.py`, with `poc/placeholder.py` as the plaintext reference of the relations; the commitment formats (keyed BLAKE3 everywhere: W row → tensor → model, R2 tensor → token, R1 and R0 flat) are in `poc/b3commit.py` and `poc/blake3.py`, with R1's message layout in `poc/r1.py`.
 """)
 
 nb = {"cells": cells, "nbformat": 4, "nbformat_minor": 5,

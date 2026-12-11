@@ -9,6 +9,14 @@ Unmodified copy of four files from
 [hardware_rounding_error_predictor](https://github.com/NaciCankaya/hardware_rounding_error_predictor)
 at commit `c21146d` (see `emulator/VENDORED.txt`). Apache License 2.0 (`emulator/LICENSE`).
 
+## Plonky3 p3-fri 0.8.0 — `zk/vendor/p3-fri/`
+
+The crates.io package of p3-fri 0.8.0 from [Plonky3](https://github.com/Plonky3/Plonky3) (commit
+`a21e3ed4`), with one modified file, `src/hiding_pcs.rs`: it takes Plonky3 0.9.0-rc.2's fix of a
+deadlock in the hiding PCS (see `zk/vendor/p3-fri/VENDORED.txt` and the note at the top of that
+file). MIT License or Apache License 2.0 (`zk/vendor/p3-fri/LICENSE-MIT`,
+`zk/vendor/p3-fri/LICENSE-APACHE`), Copyright (c) 2022 The Plonky3 Authors.
+
 ## BLAKE3 round function — `poc/b3gpu.py`, `poc/blake3.py`
 
 The BLAKE3 G function, its round order and the message permutation in the GPU kernel

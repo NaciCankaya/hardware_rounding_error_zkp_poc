@@ -1,0 +1,55 @@
+{
+ "run": "runs/q32_500_c90_f001pct",
+ "context": 500,
+ "confidence": 0.9,
+ "bound": 0.0001,
+ "tokens": [
+  "165",
+  "258"
+ ],
+ "cpus": 176,
+ "lamW": {
+  "165": 23025.850929940458,
+  "258": 23025.850929940458
+ },
+ "sampled": {
+  "165": 23188,
+  "258": 23223
+ },
+ "accepted": true,
+ "proof_lines": 3129,
+ "proof_lines_parsed": 3127,
+ "hangs": 0,
+ "not_proved": 0,
+ "compressions_parsed": 19530057,
+ "proof_s": 128004.96,
+ "max_proof_s": 66.33,
+ "rusage": {
+  "wall_s": 2998.129674434662,
+  "python_cpu_s": 38.579809,
+  "python_user_s": 34.380674,
+  "python_sys_s": 4.199135,
+  "children_cpu_s": 450530.838956,
+  "children_user_s": 399532.04043,
+  "children_sys_s": 50998.798526,
+  "python_max_rss_kb": 3032032,
+  "env": {
+   "OMP_NUM_THREADS": "1",
+   "OPENBLAS_NUM_THREADS": "1",
+   "MKL_NUM_THREADS": "1",
+   "RAYON_NUM_THREADS": "4",
+   "POC_ZK_WORKERS": "44",
+   "NUMBA_NUM_THREADS": "1"
+  }
+ },
+ "prove_job": "7195",
+ "slurm_cpu_s": 450569.0,
+ "slurm_elapsed_s": 3003.0,
+ "predicted": {
+  "drawn": 19628600.384667978,
+  "sampled": 20068905.41516844
+ },
+ "compressions_total": 19541624,
+ "note": "2 of 3,129 proof lines were written into one line by two proofs at once; compressions_total sums every bundle's count",
+ "model": "Qwen3-32B"
+}

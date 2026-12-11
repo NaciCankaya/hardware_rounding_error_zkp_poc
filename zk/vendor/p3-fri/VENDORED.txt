@@ -1,0 +1,11 @@
+p3-fri 0.8.0 from crates.io (Plonky3, https://github.com/Plonky3/Plonky3, commit a21e3ed4, path fri/),
+MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE: the Plonky3 repository's licence files at that commit).
+zk/Cargo.toml uses it in place of the crates.io package ([patch.crates-io]).
+
+One file is modified, src/hiding_pcs.rs (see the note at its top): HidingFriPcs::commit and
+HidingFriPcs::get_quotient_ldes lock the RNG only to seed a local StdRng, as in p3-fri 0.9.0-rc.2,
+instead of holding the spin lock across parallel work. The batch prover calls get_quotient_ldes for
+its AIRs in parallel; with the lock held, a thread could take over another AIR's call, which then
+spun on the lock forever (poc-zk prove's hang). The proofs' format and the verifier are unchanged.
+Every other file is byte-identical to the crates.io package; .cargo_vcs_info.json and .cargo-ok are
+left out. Remove this copy and the [patch.crates-io] entry when moving to Plonky3 0.9.

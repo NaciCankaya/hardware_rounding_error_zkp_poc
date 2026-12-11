@@ -7,12 +7,21 @@ import subprocess
 from . import config as C
 
 
+THREADS_PER_PROOF = 4      # poc-zk proves cpus // THREADS_PER_PROOF bundles at a time, each on this many threads
+
+
 def submit(phase, run, sets=(), gpu=False, cpus=16, mem="64G", minutes=60, wait=True):
     """Returns the phase's log text (if wait), or the Slurm job id / local process."""
     run = os.path.abspath(run)
     os.makedirs(os.path.join(run, "logs"), exist_ok=True)
     log = os.path.join(run, "logs", f"{phase}.log")
-    env = {**C.job_env(), "OMP_NUM_THREADS": str(cpus)}
+    # prove: the CPUs belong to poc-zk's proofs.  The Python prover's numpy/BLAS and numba (OpenMP) threads would
+    # only spin between its small calls (at 32,000 tokens 45% of the job's CPU time with 64 of them, 2026-11-20),
+    # so it gets one of each
+    env = {**C.job_env(), "OMP_NUM_THREADS": "1" if phase == "prove" else str(cpus),
+           "RAYON_NUM_THREADS": str(min(cpus, THREADS_PER_PROOF)), "POC_ZK_WORKERS": str(max(1, cpus // THREADS_PER_PROOF))}
+    if phase == "prove":
+        env["NUMBA_NUM_THREADS"] = "1"
     argv = [C.PYTHON, "-u", "-m", "poc.cli", phase, run] + [a for s in sets for a in ("--set", s)]
     if C.RUNNER == "local":
         full = {**{k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}, **env}

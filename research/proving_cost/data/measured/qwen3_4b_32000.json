@@ -1,0 +1,42 @@
+{
+ "model": "Qwen3-4B",
+ "run": "runs/s32000",
+ "context": 32000,
+ "confidence": 0.9,
+ "phi": 0.001,
+ "cpus": 64,
+ "tokens": [
+  "16600",
+  "31999"
+ ],
+ "lamW": {
+  "16600": 3612.1203112624617,
+  "31999": 6743.812028583431
+ },
+ "sampled": {
+  "16600": 3583,
+  "31999": 6693
+ },
+ "compressions_total": 2303582,
+ "rusage": {
+  "wall_s": 832.6868841648102,
+  "python_cpu_s": 307.0624,
+  "python_user_s": 292.378151,
+  "python_sys_s": 14.684249,
+  "children_cpu_s": 27405.366389,
+  "children_user_s": 24785.502748,
+  "children_sys_s": 2619.863641,
+  "python_max_rss_kb": 10840896,
+  "env": {
+   "OMP_NUM_THREADS": "1",
+   "OPENBLAS_NUM_THREADS": "1",
+   "MKL_NUM_THREADS": "1",
+   "RAYON_NUM_THREADS": "4",
+   "POC_ZK_WORKERS": "16",
+   "NUMBA_NUM_THREADS": "1"
+  }
+ },
+ "proof_lines": 660,
+ "hangs": 0,
+ "note": "the prove phase of runs/s32000 (its commitments and challenges) run again on 20 Nov 2026: AVX-512 build, patched p3-fri, the Python prover's thread pools at 1; 64 CPUs, 16 proofs x 4 threads; CPU time from getrusage (Python prover and its children); compressions: the run's bundles"
+}

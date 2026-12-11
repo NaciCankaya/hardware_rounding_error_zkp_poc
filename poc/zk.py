@@ -118,7 +118,7 @@ def _index(spec):
 def _dims(tok):
     d = tok.d
     return {"layers": d.layers, "hidden": d.hidden, "ffn": d.ffn, "heads": d.heads, "kv_heads": d.kv_heads,
-            "head_dim": d.head_dim, "vocab": d.vocab, "kv_rows": not tok.r1_kv}
+            "head_dim": d.head_dim, "vocab": d.vocab, "kv_rows": not tok.r1_kv, "tied": d.tied}
 
 
 def _proofs(run, tok):

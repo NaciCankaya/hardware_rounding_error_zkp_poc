@@ -13,6 +13,7 @@ Every commitment (W, R1, R0, R2) is one keyed BLAKE3 hash of one message (poc/b3
 
 run_dir/public is what the verifier sees; run_dir/private is the prover's.
 """
+import dataclasses
 import json
 import math
 import os
@@ -39,6 +40,8 @@ DEFAULTS = {
     "weights_dir": "runs/weights_qwen3_4b",
     "n_tokens": 2,              # tokens challenged in round one
     "phi": 0.001,               # fraction of a challenged token's work that gets proven
+    "bound": None,              # work weighting, with "confidence": instead of phi, sample so that faking this share of
+    "confidence": None,         # a challenged token's work is caught with this probability (lam = ln(1/(1-c)) / (bound W))
     "weighting": "work",        # work | bits | uniform | combined (max of the work and the bits rule)
     "phi_bits": 0.033,          # combined weighting: fraction of a challenged token's output bits sampled (3.3% ~ plain bits weighting at phi 0.1%)
     "r1_kv": True,              # False: protocol variant without key/value rows in round one (they move to R2)
@@ -81,6 +84,9 @@ def load(run, name):
 
 def init(run, **overrides):
     cfg = {**DEFAULTS, **overrides}
+    if cfg["model"] != DEFAULTS["model"] and not cfg.get("dims"):   # shapes from the model's own config.json
+        from . import weights
+        cfg["dims"] = dataclasses.asdict(weights.model_dims(cfg["model"]))
     assert cfg["seq_len"] >= MIN_SEQ, f"seq_len must be >= {MIN_SEQ} on H100 (FA2 split-KV below that)"
     assert cfg["context_len"] % S.BLOCK == 0, f"context_len must be a multiple of {S.BLOCK}"
     assert not cfg["context_len"] or (cfg["r1_kv"] and not cfg["cheat"] and not cfg["cheat_prefix"]
@@ -122,7 +128,9 @@ def _key(run):
 
 
 def _dims(cfg):
-    return S.Dims()
+    """The model's shapes: the run's own (`init` puts them in its config for any model but the default),
+    else Qwen3-4B's."""
+    return S.Dims(**cfg["dims"]) if cfg.get("dims") else S.Dims()
 
 
 # ============================================================
@@ -497,7 +505,7 @@ def challenge2(run):
     elements, plans = {}, {}
     for t in load(run, "challenge1.json")["tokens"]:
         tok = _token(run, cfg, t)
-        pl = sampling.plan(tok, cfg["phi"], cfg["weighting"], cfg.get("phi_bits"))
+        pl = sampling.plan(tok, cfg["phi"], cfg["weighting"], cfg.get("phi_bits"), cfg.get("bound"), cfg.get("confidence"))
         specs = sampling.draw(tok, pl, rng, cfg["min_per_kind"])
         specs = list(dict.fromkeys([tuple(s) for s in cfg["force_elements"]] + specs))
         elements[str(t)] = [list(s) for s in specs]

@@ -154,6 +154,13 @@ multiply-accumulates in the whole sequence while staying undetected with probabi
 Sampling bounds how much can be wrong, not whether one element is wrong: the single flipped bit in
 the notebook's cheater demo is sampled with probability about 2·10⁻⁶ unless forced.
 
+**By threshold and confidence** (`bound` and `confidence` in the config, in place of `phi`):
+λ = ln(1/(1 − confidence)) / (bound · W) for a challenged token of work W, so faking more than a share
+`bound` of its work is caught with probability at least `confidence`. The expected number of samples,
+ln(1/(1 − confidence)) / bound, is then the same for every model (2,302 for 0.1% at 90%), while `phi`
+gives a larger model more of them: at `phi` = 0.1% Qwen3-32B draws about 3,000 per token, Qwen3-4B
+about 990.
+
 **Combined weighting** (`weighting: "combined"`, `phi_bits`): p = min(1, max(λ_w·work, λ_b·bits)),
 with λ_w set so the work rule alone proves `phi` of the work and λ_b so the bits rule alone samples
 `phi_bits` of the token's output bits. Both bounds hold at once: skipped work at most
@@ -293,17 +300,23 @@ sections after this one): every element kind.
   values (the token id of an embedding lookup); the reason stays in the prover's summary.
   `verify` checks them with `poc-zk verify` from public data only and counts the elements per
   proof system (`by_system`: every one `zk`).
-- **A known hang:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
+- **A hang, fixed:** Plonky3 0.8.0's hiding PCS holds a spin lock on its RNG across parallel work
   (`HidingFriPcs::get_quotient_ldes`) while the prover computes the AIRs' quotients in parallel;
-  rarely a proof deadlocks on it (once in about 290 proofs here). `poc-zk prove` therefore proves
-  each bundle in a child process and starts it again after 300 s per 4,096 BLAKE3 compressions
-  (`--timeout`), up to 3 times. Tests that prove in parallel threads hit it far more often (2
-  of 4 runs of `cargo test --release --test poc` hang, with or without the terminals' masks
-  above), so the tests run with `--test-threads=1`.
+  rarely a proof deadlocked on it (once in about 290 proofs; 7 of 271 attempts in the honest 500-token
+  prove phase, 18–19 Nov), its threads spinning. Tests that prove in parallel threads hit it far more
+  often (2 of 4 runs of `cargo test --release --test poc` hung, with or without the terminals' masks
+  above). `zk/vendor/p3-fri` is p3-fri 0.8.0 with Plonky3 0.9.0-rc.2's fix: it locks only to seed a
+  local RNG (`zk/vendor/p3-fri/VENDORED.txt`, `[patch.crates-io]` in `zk/Cargo.toml`). Three runs of
+  that prove phase, 396 proofs, had no hang (20 Nov); the unpatched verifier accepts their proofs.
+  `poc-zk prove` still proves each bundle in a child process and starts it again after 60 s per 4,096
+  BLAKE3 compressions (`--timeout`; the slowest proof took 18.5 s), up to 3 times, and the tests still
+  run with `--test-threads=1`.
 
 ```
 cd zk && cargo build --release            # zk/target/release/poc-zk (POC_ZK); Rust from rust-toolchain.toml;
-                                          # build.rs runs python3 (or POC_PYTHON), standard library only
+                                          # build.rs runs python3 (or POC_PYTHON), standard library only;
+                                          # for the CPU it is built on (zk/.cargo/config.toml: AVX-512 where
+                                          # there is one, 2.4x faster proofs): build where it runs
 cargo test --release -- --test-threads=1  # AIRs, openings, tampering, 128-bit security, the command line,
                                           # the masks of the lookups' terminals (tests/mask.rs),
                                           # the embedding lookup at a private row (tests/embed.rs),
@@ -411,7 +424,7 @@ The bit-flip run fails on exactly the flipped element ("value 1234 of L5/gate is
 0xbf65, the operation gives 0xbf6d"), which gets no proof; the other elements of its batch are
 proven without it. The hidden-prefix run fails on the one element that is false in it, which the
 placeholder still checked then. A proof of a bundle takes 35 s (median; at most 56 s) and at most 5.2 GB.
-The prover's hang (above) hit 4 of the 479 bundle proofs and 15 of the 918 single ones; each was
+The prover's hang (above, fixed since) hit 4 of the 479 bundle proofs and 15 of the 918 single ones; each was
 proven on a later attempt. These runs predate the proofs around the layers: their placeholder
 elements (`embed`, `final_norm`, `lm_head`, the last layer's `res2`) are now proven in zero
 knowledge too, token 20's embedding lookup among them (its proof fails: the test vectors' set,
@@ -803,6 +816,27 @@ prefill time includes HF's DynamicCache concatenating the 20,000 cached rows in 
 grows with the context is the prover's work after a challenge: the FA2 replay (Python emulator, one
 query row per head and layer) and round two scale linearly with the challenged token's context.
 
+### A larger model: Qwen3-32B (measured)
+
+A run's model is a setting (`init(..., model=...)`): its shapes come from the model's `config.json`
+(`weights.model_dims`, stored in the run's config as `dims`), and a model whose LM head is not tied to
+the embedding commits it as one more weight tensor, `lm_head.w`, which the LM head's elements open
+(`Dims.tied`, in `poc/slices.py` and `zk/src/poc.rs`). Qwen3-4B's runs are unchanged.
+
+- **The emulator holds for Qwen3-32B** (64 layers, hidden 5,120, MLP 25,600, 64 query heads): every
+  element kind recomputed from the H100's own inputs, 0 mismatches in 1,531,351 elements and 61,440
+  FlashAttention rows at 500 and 16,000 tokens (cuBLAS nvjet GEMMs, no split-K). A control with 5
+  flipped bits is caught exactly where expected.
+- **Real proofs, verified**: 8 runs at 500, 4,000 and 16,000 tokens (bound 1%, 0.1% and 0.01% at 90%
+  confidence, 0.1% at 70%), 2 challenged tokens each. At 0.1% and 90%: 2.0–2.6 core-hours per
+  challenged token (0.035–0.046 hours of a 56-core Xeon Platinum 8480CL), 0.015–0.017 CPU-s per BLAKE3
+  compression.
+- **The cost model, fitted on Qwen3-4B alone**, predicted each run's compressions before proving
+  within 0.6–3.0% (9% at 1%). Details, the measured CPU costs of both models and the figures:
+  [`research/proving_cost/`](research/proving_cost/README.md).
+- **Memory**: the weights take 65.5 GB of the H100's 80; the serving step, which keeps every layer's
+  key and value rows on the GPU until they are hashed, ran at 16,000 tokens.
+
 ## Setup
 
 One NVIDIA H100 (every result here is from an H100 80GB HBM3, SXM), CUDA 13, Python 3.12.
@@ -820,7 +854,8 @@ python -m pytest tests                   # CPU: BLAKE3 test vectors, commitment 
 - **FlashAttention 2.8.3**, built from source (tag `v2.8.3`). The results used a build with nvcc
   13.4.92 whose `setup.py` leaves out the backward kernels; the forward kernels are unchanged.
   Install it into the environment, or point `POC_FA2_PATH` at the build.
-- **Model:** `Qwen/Qwen3-4B` from Hugging Face, in the local cache (`HF_HOME`).
+- **Model:** `Qwen/Qwen3-4B` from Hugging Face, in the local cache (`HF_HOME`); `Qwen/Qwen3-32B` for
+  the larger-model runs.
 - **GPU BLAKE3 kernel** (`poc/b3gpu.py`): compiled on first use (nvcc and ninja, `CUDA_HOME`),
   cached in `build/b3gpu/`. `scripts/bringup_b3gpu.sh` runs its self-test under compute-sanitizer
   first, then at full speed.
@@ -849,7 +884,8 @@ as written by the H100 kernels, captured with the predictor repository's tools r
 repository's GPU code (`zk_testdata_L20_S500_H100`, 5 GB, `POC_BUNDLE`): 5,855 elements of every
 kind, 0 mismatches; 0 of 352 FlashAttention rows differ.
 
-`emulator/` is an unmodified copy of the bit-exact emulator (`emulator/VENDORED.txt`).
+`emulator/` is an unmodified copy of the bit-exact emulator (`emulator/VENDORED.txt`);
+`zk/vendor/p3-fri/` is Plonky3's p3-fri 0.8.0 with one fix (`zk/vendor/p3-fri/VENDORED.txt`).
 `data/moby_dick.txt` is the prompt text (public domain); `data/blake3_test_vectors.json` are the
 official BLAKE3 test vectors. Licence: Apache-2.0 (`LICENSE`); third-party code and data, with
 their licences, are listed in `THIRD_PARTY_NOTICES.md`.

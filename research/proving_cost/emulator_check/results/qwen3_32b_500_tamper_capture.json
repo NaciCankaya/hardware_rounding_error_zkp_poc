@@ -1,0 +1,101 @@
+{
+ "model": "Qwen/Qwen3-32B",
+ "M": 500,
+ "tokens": [
+  0,
+  1,
+  15,
+  16,
+  63,
+  64,
+  65,
+  127,
+  128,
+  383,
+  384,
+  499
+ ],
+ "text_offset": 26774,
+ "kernels": {
+  "down_proj": [
+   "nvjet_sm90_tst_128x168_64x5_4x1_v_bz_TNT"
+  ],
+  "gate_proj": [
+   "Memset +nvjet_sm90_tst_168x128_64x5_1x2_h_bz_TNN"
+  ],
+  "k_proj": [
+   "nvjet_sm90_tst_64x64_64x13_1x2_h_bz_TNT"
+  ],
+  "lm_head": [
+   "Memset +nvjet_sm90_tst_128x256_64x4_2x1_v_bz_coopA_TNN"
+  ],
+  "o_proj": [
+   "nvjet_sm90_tst_128x168_64x5_4x1_v_bz_TNT"
+  ],
+  "q_proj": [
+   "nvjet_sm90_tst_128x256_64x4_2x1_v_bz_coopA_TNN"
+  ],
+  "up_proj": [
+   "Memset +nvjet_sm90_tst_168x128_64x5_1x2_h_bz_TNN"
+  ],
+  "v_proj": [
+   "nvjet_sm90_tst_64x64_64x13_1x2_h_bz_TNT"
+  ],
+  "fa2": [
+   "flash::flash_fwd_kernel"
+  ],
+  "in_emulator_domain": true
+ },
+ "capture_peak_gpu_bytes": 65719066112,
+ "capture_seconds": 0.7177531719207764,
+ "gpu": "NVIDIA H100 80GB HBM3",
+ "torch": "2.13.0+cu130",
+ "first_tokens": "Call me Ishmael. Some years ago\u2014never mind how long precisely\u2014",
+ "tampered": [
+  [
+   "rows",
+   "q_proj",
+   [
+    11,
+    10,
+    0
+   ]
+  ],
+  [
+   "rows",
+   "down",
+   [
+    11,
+    63,
+    5119
+   ]
+  ],
+  [
+   "rows",
+   "fa2_out",
+   [
+    11,
+    30,
+    7,
+    0
+   ]
+  ],
+  [
+   "rows",
+   "silu",
+   [
+    11,
+    5,
+    0
+   ]
+  ],
+  [
+   "r1",
+   "hidden",
+   [
+    499,
+    0
+   ]
+  ]
+ ]
+}

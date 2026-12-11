@@ -11,7 +11,18 @@ import time
 import numpy as np
 
 from . import b3commit as BC
-from .slices import w_groups, w_param_name
+from .slices import Dims, w_groups, w_param_name
+
+
+def model_dims(model_name):
+    """The shapes of a Qwen3 checkpoint, from its config.json (local files only)."""
+    from huggingface_hub import snapshot_download
+    c = json.load(open(os.path.join(snapshot_download(model_name, local_files_only=True), "config.json")))
+    assert c["model_type"] == "qwen3" and c["hidden_act"] == "silu" and not c.get("attention_bias"), model_name
+    return Dims(layers=c["num_hidden_layers"], hidden=c["hidden_size"], ffn=c["intermediate_size"],
+                heads=c["num_attention_heads"], kv_heads=c["num_key_value_heads"],
+                head_dim=c.get("head_dim", c["hidden_size"] // c["num_attention_heads"]), vocab=c["vocab_size"],
+                eps=c["rms_norm_eps"], tied=c.get("tie_word_embeddings", False))
 
 
 class Checkpoint:

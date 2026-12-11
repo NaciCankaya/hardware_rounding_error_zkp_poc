@@ -124,9 +124,17 @@ pub struct Dims {
     /// R2 holds the key and value rows the token reads (`r2_groups(kv_rows=True)`): the
     /// protocol variant without them in R1 (`r1_kv: False`).
     pub kv_rows: bool,
+    /// The LM head reads the embedding's weight `embed.w` (Qwen3-4B); false: its own `lm_head.w`, the
+    /// last tensor of W (Qwen3-32B). A job file without it is tied.
+    #[serde(default = "tied")]
+    pub tied: bool,
 }
 
-pub const QWEN3_4B: Dims = Dims { layers: 36, hidden: 2560, ffn: 9728, heads: 32, kv_heads: 8, head_dim: 128, vocab: 151_936, kv_rows: false };
+fn tied() -> bool {
+    true
+}
+
+pub const QWEN3_4B: Dims = Dims { layers: 36, hidden: 2560, ffn: 9728, heads: 32, kv_heads: 8, head_dim: 128, vocab: 151_936, kv_rows: false, tied: true };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proj {
@@ -203,8 +211,10 @@ pub enum W {
     KNorm,
     /// norm.w, the final norm's weight.
     Norm,
-    /// embed.w, the embedding and the LM head's weight.
+    /// embed.w, the embedding's weight, and the LM head's when `Dims::tied`.
     Embed,
+    /// lm_head.w, the LM head's own weight (`Dims::tied` false).
+    LmHead,
 }
 
 impl Proj {
@@ -301,6 +311,7 @@ impl W {
             Self::KNorm => "k_norm.w",
             Self::Norm => return "norm.w".into(),
             Self::Embed => return "embed.w".into(),
+            Self::LmHead => return "lm_head.w".into(),
         };
         format!("L{l}/{short}")
     }
@@ -309,7 +320,12 @@ impl W {
 impl Dims {
     /// Tensors of W (`slices.w_groups`).
     pub fn w_groups(&self) -> usize {
-        11 * self.layers + 2
+        11 * self.layers + 2 + usize::from(!self.tied)
+    }
+
+    /// The LM head's weight: `embed.w` when tied, else `lm_head.w`.
+    pub fn lm_head(&self) -> W {
+        if self.tied { W::Embed } else { W::LmHead }
     }
 
     pub fn q_dim(&self) -> usize {
@@ -324,6 +340,7 @@ impl Dims {
         let i = match w {
             W::Norm => return 11 * self.layers,
             W::Embed => return 11 * self.layers + 1,
+            W::LmHead => return 11 * self.layers + 2,
             W::Q => 0,
             W::K => 1,
             W::V => 2,
@@ -349,7 +366,7 @@ impl Dims {
             W::O => (self.hidden, self.q_dim()),
             W::Rms1 | W::Rms2 | W::Norm => (1, self.hidden),
             W::QNorm | W::KNorm => (1, self.head_dim),
-            W::Embed => (self.vocab, self.hidden),
+            W::Embed | W::LmHead => (self.vocab, self.hidden),
         }
     }
 
@@ -1012,7 +1029,8 @@ impl Statement {
             Op::GemmV(_) => Some(W::V),
             Op::QkNorm(qk, _) => Some(qk.io().2),
             Op::FinalNorm => Some(W::Norm),
-            Op::LmHead(_) | Op::Embed => Some(W::Embed),
+            Op::LmHead(_) => Some(self.dims.lm_head()),
+            Op::Embed => Some(W::Embed),
             _ => None,
         }
     }
@@ -1089,7 +1107,7 @@ impl Statement {
             Op::LmHead(e) => {
                 let k = d.hidden;
                 let rows = e.iter().enumerate().map(|(c, &n)| (n, words(k, 1 + c, 1))).collect();
-                Plan::new(vec![(R2::FinalNorm, words(k, 0, e.len())), (R2::Logits, picks(e, 1 + e.len()))], Some((W::Embed, rows)))
+                Plan::new(vec![(R2::FinalNorm, words(k, 0, e.len())), (R2::Logits, picks(e, 1 + e.len()))], Some((d.lm_head(), rows)))
             }
             Op::Res(e) if self.last_res() => {
                 // the output: the token's hidden state in R1

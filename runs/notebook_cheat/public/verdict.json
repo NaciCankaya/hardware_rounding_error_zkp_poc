@@ -27,6 +27,10 @@
    0
   ]
  },
+ "by_system": {
+  "zk": 1975,
+  "placeholder": 0
+ },
  "weights_root_recorded_at_round_one": true,
  "layer0_checks": [
   0,
@@ -44,9 +48,9 @@
     "gate",
     1234
    ],
-   "reason": "relation does not hold: committed output differs from the recomputed one"
+   "reason": "not proven: relation"
   }
  ],
  "n_failures": 1,
- "verify_seconds": 4.141545295715332
+ "verify_seconds": 22.268505334854126
 }

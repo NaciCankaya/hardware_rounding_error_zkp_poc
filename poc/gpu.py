@@ -213,11 +213,26 @@ def _keep_only(model, ids, past=None):
 def time_round1(model, ids, key, n=15, hash_repeats=20, commit_ids=None, kv=True, hidden_patch=None, past=None,
                 kv_from=0):
     """Serving-path timings, interleaved in rotating order (n rounds; medians reported): plain prefill,
-    prefill keeping the tensors, prefill + GPU commitment end to end; then the hash alone (CUDA events).
-    Also checks the bounds-checked kernel gives the same root."""
+    prefill keeping the tensors, prefill + GPU commitment end to end; and the hash alone (CUDA events),
+    before them, on the second commitment's tensors.  Also checks the bounds-checked kernel gives the same
+    root.  One round's tensors are alive at a time (a second set of key/value rows does not fit beside
+    Qwen3-32B at 16,000 tokens)."""
     kw = dict(commit_ids=commit_ids, kv=kv, hidden_patch=hidden_patch, past=past, kv_from=kv_from)
-    root_chk, err_chk, nbytes, _ = commit_round1(model, ids, key, check=True, **kw)
+    root_chk, err_chk, nbytes, hs = commit_round1(model, ids, key, check=True, **kw)
+    del hs                                                 # a hasher holds its round's key/value rows: one round's at a time
     root, err, _, hs = commit_round1(model, ids, key, **kw)
+    for _ in range(3):                                     # the hash alone, before the next prefill
+        hs.launch()
+    e0, e1, ts = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True), []
+    for _ in range(hash_repeats):
+        torch.cuda.synchronize()
+        e0.record()
+        hs.launch()
+        e1.record()
+        torch.cuda.synchronize()
+        ts.append(e0.elapsed_time(e1) / 1e3)
+    ts.sort()
+    del hs
     roots = []
     fns = {"plain": lambda: forward(model, ids, past), "keep": lambda: _keep_only(model, ids, past),
            "serve": lambda: roots.append(commit_round1(model, ids, key, **kw)[0])}
@@ -233,17 +248,6 @@ def time_round1(model, ids, key, n=15, hash_repeats=20, commit_ids=None, kv=True
             torch.cuda.synchronize()
             times[k].append(time.perf_counter() - t0)
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
-    for _ in range(3):
-        hs.launch()
-    e0, e1, ts = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True), []
-    for _ in range(hash_repeats):
-        torch.cuda.synchronize()
-        e0.record()
-        hs.launch()
-        e1.record()
-        torch.cuda.synchronize()
-        ts.append(e0.elapsed_time(e1) / 1e3)
-    ts.sort()
     return {"root": root, "kernel_error_flag": err | err_chk, "bounds_checked_kernel_same_root": root_chk == root,
             "repeat_roots_identical": all(r == root for r in roots), "data_bytes": nbytes,
             "forward_seconds": med["plain"], "forward_keeping_tensors_seconds": med["keep"], "serve_seconds": med["serve"],

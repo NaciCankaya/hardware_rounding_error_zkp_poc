@@ -27,6 +27,10 @@
    0
   ]
  },
+ "by_system": {
+  "zk": 2067,
+  "placeholder": 0
+ },
  "weights_root_recorded_at_round_one": true,
  "layer0_checks": [
   30,
@@ -73,7 +77,7 @@
     "layer0",
     1
    ],
-   "reason": "committed layer-0 rows do not follow from the token id (1022 key and 1022 value entries differ)"
+   "reason": "2044 of 3082 elements not proven, the first ['gemm', 0, 'v', 0]: not proven: relation"
   },
   {
    "token": 33,
@@ -81,9 +85,9 @@
     "layer0",
     33
    ],
-   "reason": "committed layer-0 rows do not follow from the token id (1021 key and 1024 value entries differ)"
+   "reason": "2045 of 3082 elements not proven, the first ['gemm', 0, 'v', 0]: not proven: relation"
   }
  ],
  "n_failures": 2,
- "verify_seconds": 7.186864137649536
+ "verify_seconds": 320.1769165992737
 }
