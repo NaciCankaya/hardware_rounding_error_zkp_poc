@@ -780,4 +780,27 @@ mod tests {
             assert!(cheat((a, b, c), Over::default()).nothing());
         }
     }
+
+    /// The honest rows of the uniqueness check (`export.rs`).
+    #[test]
+    fn export() {
+        use crate::export::{columns, export, fp32_patterns};
+
+        let idx = columns::<Row<usize>>();
+        let r: &Row<usize> = view(&idx);
+        let patterns = fp32_patterns(1500, 6);
+        let mut triples: Vec<(u32, u32, u32)> = (-60..=100).map(at).collect();
+        triples.extend([(A, B, 0), (0, B, addend(3)), (0, B, 0), (A, B ^ 1 << 31, addend(0)), (0x3FC0_0000, 0x4000_0000, 0xC040_0000)]);
+        triples.extend(patterns.chunks(3).map(|p| (p[0], p[1], p[2])));
+        // the product near the addend, with either sign: cancellation
+        triples.extend(patterns.chunks(3).take(120).map(|p| (p[0], p[1], (f32::from_bits(p[0]) * f32::from_bits(p[1])).to_bits() ^ ((p[2] & 1) << 31) ^ (p[2] >> 8 & 3))));
+        let mut rows = vec![];
+        for (a, b, c) in triples {
+            if fma(a, b, c).is_ok() {
+                rows.push(trace((a, b, c), &Over::default()).0.values[..WIDTH].to_vec());
+            }
+        }
+        let inputs = [r.f.a.hi.pattern, r.f.a.lo[0], r.f.b.hi.pattern, r.f.b.lo[0], r.f.c.hi.pattern, r.f.c.lo[0]];
+        export("fma", &Probe, &[], &inputs, &[r.y], &rows);
+    }
 }

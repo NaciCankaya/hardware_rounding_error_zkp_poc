@@ -19,6 +19,7 @@ pub mod cols;
 pub mod decode;
 pub mod epilogue;
 pub mod ex2;
+pub mod export;
 #[cfg(test)]
 mod faults;
 pub mod fma;

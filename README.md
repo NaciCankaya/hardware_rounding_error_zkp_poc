@@ -418,7 +418,7 @@ the opening circuits to 744,448 rows; the default caps give 138 proofs and 550,9
 
 
 
-### How the attention circuits' constraints are tested
+### How the circuits' constraints are tested
 
 Three kinds of tests, each for another question:
 
@@ -431,7 +431,8 @@ Three kinds of tests, each for another question:
   there is a witness that a cheating prover could give: one false value, every other column
   fitted to it. The test checks that it breaks this constraint and nothing else, so without the
   constraint it would pass (`zk/src/faults.rs`; the `tests` module of `state.rs`, `soft.rs`,
-  `value.rs`, `norm.rs`, `rope.rs` and `fma.rs`; `zk/tests/mufu.rs` for EX2 and RCP). Some of
+  `value.rs`, `norm.rs`, `rope.rs` and `fma.rs`, and of the gadgets they share with the MLP,
+  `fp32.rs`, `bf16_add.rs`, `epilogue.rs` and `decode.rs`; `zk/tests/mufu.rs` for EX2 and RCP). Some of
   these are real attacks: a sign "bit" of 1/2 hides a score from the running maximum, a flag of
   1/2 makes any sum cancel to zero, an exponent of -5 with the sign bit passes 2^124 off as tiny.
   Mutation testing confirms it: with each constraint removed in turn, a test fails.
@@ -447,6 +448,15 @@ Three kinds of tests, each for another question:
   | `rcp.rs` | 9 | 8 | 1: the 8 bits of the exponent |
   | `fma.rs` | 50 | 45 | 5: the three modes are bits; a cap only in its mode (two) |
   | name separation of bundles | 5 | 5 | |
+  | `fp32.rs` (rounding, multiply, add) | 61 | 61 | 7: bits of the cases, an overflow only of a normal result, not two NaNs |
+  | `bf16_add.rs` | 36 | 36 | 3: bits of the cases |
+  | `epilogue.rs` | 7 | 7 | |
+  | `decode.rs` | 13 | 13 | 1: the accumulator's inf flag is a bit |
+
+  For the four shared gadgets the tests the MLP came with noticed 9 of 61, 4 of 37, 0 of 7 and 0
+  of 4 (of the first 4 tried) removals: they compare results with the reference, which a missing
+  constraint does not change. Their new tests name each constraint's place in `eval`, so they
+  also notice the removal of an implied one.
 
   A constraint in the last column follows from the others, so no witness breaks it alone; each
   has its argument in the circuit's test, and for the multiply-add's alignment a solver checks
@@ -456,11 +466,75 @@ Three kinds of tests, each for another question:
   cheat and tamper sets through the real prover and verifier (`zk/tests/poc.rs`,
   `zk/tests/bundle.rs`, `tests/test_zk_mlp.py`).
 
-What this does not show: that the constraints are sufficient. The tests above show that each is
-needed and that the honest witness satisfies them; that nothing is missing rests on the
-reference comparisons, on the solver for the one subsystem it covers, and on review. The
-circuits taken over from the MLP (K-walk, RMSNorm, the pointwise operations, the openings) have
-their own tests; they were not mutation-tested here.
+### Are the constraints complete? One output per input
+
+The tests above show that each constraint is needed. That none is missing is another question: a
+circuit with a constraint missing accepts a witness with the right inputs and a wrong output, and
+no test of the honest witness sees it. `research/constraint_uniqueness.py` looks for such a
+witness in the circuits themselves:
+
+- `zk/src/export.rs` writes an AIR's constraints and bus messages as expressions over its
+  columns, taken from the AIR's `eval` by Plonky3's symbolic builder (nothing is modelled by
+  hand), with the tables and honest rows (the tests named `export`).
+- For each row, z3 is asked for an assignment of the row's columns that satisfies every
+  constraint and lookup over the field, agrees with the honest row on the inputs and differs in
+  an output. If there is none, the constraints fix the outputs for these inputs.
+- A gadget's inputs and outputs are columns. An operation's inputs are the committed values it
+  reads and what the row before hands it, its outputs the committed values it writes and what it
+  hands on. The schedule of an operation's rows is preprocessed, so with every row's outputs
+  fixed by its inputs the trace's are.
+- The check's own test: with `--without` a constraint is left out, and the check must find
+  another output where the constraint is needed. It does for each constraint of the rounding and
+  ten of its eleven range lookups (without the eleventh, of a limb whose top bits are looked up
+  as well, the outputs stay fixed on these rows), and for the constraint the residual add was
+  missing (below): without it, the four forged rows are back.
+
+**It found a missing constraint** in the residual add (`bf16_add.rs`): its flag "the exact sum is
+not 0" was tied to the sum in one direction only. A zero sum taken as non-zero and subnormal has
+fraction 0 and the big operand's sign, so +0 + -0, and x - x for |x| < 2^-105, were accepted with
+the result -0 in place of +0. The flag is now `is_nonzero` of the sum (one more column), with a
+test of the forged witness.
+
+| Circuit | Rows checked | Outputs fixed by the inputs |
+|---|---|---|
+| `fp32.rs`: rounding, multiply, add | 192, 426, 370 | all |
+| `bf16_add.rs` | 642 | all (before the fix: all but 4) |
+| `epilogue.rs` | 298 | all |
+| `decode.rs`: FP32 operand, accumulator | 300, 259 | all |
+| `fma.rs` | 423 | all |
+| `ex2.rs`, `rcp.rs` | 419, 406 | all |
+| SiLU, product, the two residual adds (`PointAir`) | 4 each | all |
+| RoPE of q and of k (`rope.rs`) | 4, 4 | all |
+| GEMM: gate, up, down, q, k, o, v, and the scores (`hidden.rs`, `air.rs`) | 10, 6, 10, 10, 6, 8, 7, 7 | all |
+| RMSNorm: both of a layer, and q's and k's norm (`rmsnorm.rs` with MUFU.RSQ) | 15, 15, 5, 5 | all |
+| state, soft, norm, value (`state.rs`, `soft.rs`, `norm.rs`, `value.rs`) | 9, 7, 7, 7 | all |
+
+A gadget's rows are all the rows of its `export` test. An operation's rows are one of every
+*kind* of row of its test statement (`--kinds 1`): a kind is a setting of the selectors of the
+preprocessed schedule, the row's own and those of the row before (a chain's first row, one
+inside, its last, RMSNorm's tail row with MUFU.RSQ, padding). That is 3,735 rows of gadgets and
+158 rows of operations. No row returned another output, and none was left without a verdict.
+
+Most rows need no search: the values follow one from another (a constraint with one unknown, a
+lookup with a known key, a number's digits). Where they do not, the check pins intermediate
+values by proofs of their own before it asks about the outputs: an operand that a table decodes,
+a bit whose other value leads to a contradiction, a column that a part of the system fixes. A
+row of the GEMM (386 columns, 16 products, 17 aligned terms) takes about 20 seconds, the slowest
+rows (of the value circuit) up to 400; the whole table takes about half an hour on 12 cores.
+
+Limits, in the order of their weight:
+
+- It is a statement about the rows checked, not about all inputs. The gadgets' rows cover their
+  cases (zeros, subnormal numbers, ties, overflow, infinities, the caps of every shift); the
+  operations' rows are those of the test statements, whose values are ordinary numbers.
+- An operation is checked row by row. That the rows compose (every row's input is another's
+  output or a committed value, under the name the schedule gives it) is by the preprocessed
+  schedule and the bus; the check of a first row takes a value that every row repeats (RMSNorm's
+  r) from the row after it.
+- The openings are not checked: Plonky3's BLAKE3 circuit and `blake3_open.rs` around it (the
+  chaining of compressions, the tree, the keys).
+- It says nothing about the honest value being the right one. That is what the comparisons with
+  the reference and the hardware are for.
 
 
 ## Results (H100, measured)
