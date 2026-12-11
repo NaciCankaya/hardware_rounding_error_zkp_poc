@@ -87,13 +87,16 @@ standard kernel (`emulator_check/results/`).
   model lines at context 500 and the measured runs.
 - `across_tokens`: total CPU-hours against the share of deviating tokens, 1,000 samples per challenged
   token at context 32,000, with the attention replay before proving.
-- `serving_ratio`: serving GPUs per proving CPU against the total number of deviating tokens that can
-  go undetected, for DeepSeek-V3 decode on H800 (1,850 output tokens/s per GPU: DeepSeek's Open Infra
-  Index, day 6, about 14.8k per 8-GPU node; average KV length per output token 4,989). Each served token
-  is challenged with probability r; with confidence c, at most ln(1/(1−c)) / (−ln(1 − 0.9 r)) tokens
-  deviating above the within-token threshold go undetected **in total**, however long the service
-  runs. DeepSeek-V3's proving cost is a model only (`deepseek_v3_model.py`: MoE, FP8, absorbed MLA;
-  the PoC has none of these circuits).
+- `serving_ratio`: serving H100s per proving CPU against the number of deviating tokens caught with
+  90% probability, for Qwen3-32B and Qwen3-4B prefill. A deviating token deviates in more than 0.1% of
+  its computation, which its 2,302 samples catch with probability 0.9 when it is challenged. Each
+  served token is challenged with probability r, so D deviating tokens are caught at 90% for
+  D = ln 10 / (−ln(1 − 0.9 r)), **in total**, however long the service runs; the right axis shows r
+  for Qwen3-32B. Serving: 10,000 prefill tokens/s per H100 for Qwen3-32B, 85,000 for Qwen3-4B (the
+  same FLOP rate). Proving: the cost model at context 500, 146.5 s of a whole CPU per challenged token
+  for Qwen3-32B; 60 s for Qwen3-4B (the model gives 64 s).
+- `deepseek_v3_model.py` (not plotted): the same cost model for DeepSeek-V3 decode (MoE, FP8, absorbed
+  MLA; the PoC has none of these circuits).
 
 ## Reproduce
 
