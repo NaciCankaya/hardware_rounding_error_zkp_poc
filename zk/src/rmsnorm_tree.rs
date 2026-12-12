@@ -224,13 +224,15 @@ fn is_nan(bits: u16) -> bool {
 /// The witness of a row of x and w in a tensor of `rows` rows; NaN in either is out of scope.
 pub fn trace<F: Field>(x: &[u16], w: &[u16], rows: usize) -> Result<RmsNormWitness<F>, OutOfScope> {
     check_shape(x.len(), w.len(), rows)?;
-    trace_with(x, w, &roles(x.len(), block_width(x.len(), rows)))
+    trace_with(x, w, &roles(x.len(), block_width(x.len(), rows)), None)
 }
 
 /// The witness of x and w on the schedule `roles` (`roles(h, threads)` for any number of
-/// threads, which the tests use to put one tree's values on another's schedule). Copied from
-/// `rmsnorm::trace_from`, with the roles as a parameter.
-pub fn trace_with<F: Field>(x: &[u16], w: &[u16], roles: &[Role]) -> Result<RmsNormWitness<F>, OutOfScope> {
+/// threads), with the sum of squares the tail row takes: its own, or `foreign`, as a prover
+/// would try who offers another tree's sum (the tests). Every row constraint holds either way;
+/// with a foreign sum the wires do not balance. Copied from `rmsnorm::trace_from`, with the
+/// roles as a parameter.
+pub fn trace_with<F: Field>(x: &[u16], w: &[u16], roles: &[Role], foreign: Option<u32>) -> Result<RmsNormWitness<F>, OutOfScope> {
     check_shape(x.len(), w.len(), 1)?;
     let h = x.len();
     assert!(roles.iter().all(|r| r.element.is_none_or(|j| j < h)), "roles of another H");
@@ -257,8 +259,8 @@ pub fn trace_with<F: Field>(x: &[u16], w: &[u16], roles: &[Role]) -> Result<RmsN
 
     // the tail: var, v, r and its ROM entry
     let tail = roles.len() - 1;
-    let sumsq = wires[roles[tail].wire_lhs];
-    let var = fp32::fill_mul(&mut trace_rows[tail].scale, sumsq, rmsnorm::mean_factor(h))?;
+    let own = wires[roles[tail].wire_lhs];
+    let var = fp32::fill_mul(&mut trace_rows[tail].scale, foreign.unwrap_or(own), rmsnorm::mean_factor(h))?;
     let v = fp32::fill_add(&mut trace_rows[tail].add, var, EPS)?;
     let (r, segment) = mufu::fill(&mut trace_rows[tail].rsq, v)?;
     trace_rows[segment].rom_count = F::ONE;
@@ -288,7 +290,7 @@ pub fn trace_with<F: Field>(x: &[u16], w: &[u16], roles: &[Role]) -> Result<RmsN
             y[j] = out;
         }
     }
-    Ok(RmsNormWitness { trace: RowMajorMatrix::new(values, NUM_COLS), y, sumsq })
+    Ok(RmsNormWitness { trace: RowMajorMatrix::new(values, NUM_COLS), y, sumsq: own })
 }
 
 #[cfg(test)]
