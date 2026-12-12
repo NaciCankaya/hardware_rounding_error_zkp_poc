@@ -22,6 +22,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import ctypes
 
 import numpy as np
@@ -64,7 +65,7 @@ def outputs(seed, splits):
 
 def emulator():
     """poc.emu.Emulator's primitives, with the tensor-core emulator compiled under TMPDIR rather than /tmp."""
-    tmp = os.environ.get("TMPDIR", "/data/naci/tmp")
+    tmp = os.environ.get("TMPDIR") or tempfile.gettempdir()
 
     def compile_here(self):
         src = tc_emulator._generate_c_source(self.profile)

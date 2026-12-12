@@ -8,8 +8,10 @@
 //! row (`embed.rs`), the final norm and the LM head. Every input and output is opened inside
 //! the proof from the PoC's keyed BLAKE3 commitments (`poc.rs`), the statements of a token
 //! share proofs (`bundle.rs`), and the lookups' terminals a proof publishes are masked
-//! (`mask.rs`). A GEMM may be split-K, as cuBLAS runs some at decode's batch sizes (`splitk.rs`).
-//! The command line is `main.rs` and `job.rs`.
+//! (`mask.rs`). For decode, not yet in the protocol: a GEMM may be split-K, as cuBLAS runs
+//! some at decode's batch sizes (`splitk.rs`), and FlashAttention's split-KV kernel ends each
+//! split with MUFU.LG2 (`lg2.rs`) and weights the splits in its combine kernel (`splitkv.rs`,
+//! `combine.rs`). The command line is `main.rs` and `job.rs`.
 
 pub mod air;
 pub mod align;
