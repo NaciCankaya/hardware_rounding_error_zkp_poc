@@ -68,17 +68,21 @@ def tokenize(tok, text_file, offset, seq_len):
     return ids.to("cuda")
 
 
-def forward(model, ids, past=None):
+def forward(model, ids, past=None, keep_cache=False):
     """One prefill.  past: a KV cache of earlier tokens (DynamicCache); the new tokens attend to it, and
-    the cache is cropped back afterwards so it can be reused."""
+    the cache is cropped back afterwards so it can be reused.  keep_cache (no past): return this prefill's
+    cache, for a later request that reads it."""
+    kept = None
     with torch.no_grad():
         if past is None:
-            model(ids, use_cache=False)
+            out = model(ids, use_cache=keep_cache)
+            kept = out.past_key_values if keep_cache else None
         else:
             C = past.get_seq_length()
             model(ids, past_key_values=past, use_cache=True)
             past.crop(C)
     torch.cuda.synchronize()
+    return kept
 
 
 def prefill_cache(model, ids):
@@ -217,12 +221,13 @@ def r1_dims(model):
 
 
 def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden_patch=None, past=None, kv_from=0,
-                  stats=None):
+                  stats=None, keep_cache=None):
     """The serving path: one prefill hashing the round-one message as it is produced (R1Stream).  kv=False: the
     variant without key/value rows in round one.  hidden_patch: a dishonest prover's edit of the committed hidden
     states (a function of the GPU tensor).  past: KV cache of a context committed by an earlier request; kv_from: first
     position whose key/value rows this request commits.  stats: a dict that gets the hash kernels' GPU time, summed
-    over their launches (CUDA events around each).  Returns (root hex, kernel error flag, message bytes)."""
+    over their launches (CUDA events around each).  keep_cache: a dict that gets this prefill's KV cache ("past"), as
+    a server keeps it for a later request.  Returns (root hex, kernel error flag, message bytes)."""
     global _CAP
     from . import r1 as R1
     cids = ids if commit_ids is None else commit_ids
@@ -237,10 +242,12 @@ def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden
         cap.head(tok, (h if hidden_patch is None else hidden_patch(h)).contiguous())
     h = model.model.layers[-1].register_forward_hook(last_out)
     try:
-        forward(model, ids, past)
+        kept = forward(model, ids, past, keep_cache=keep_cache is not None)
     finally:
         h.remove()
         _CAP = None
+    if keep_cache is not None:
+        keep_cache["past"] = kept
     assert cap.layer == model.config.num_hidden_layers, cap.layer
     root, err = cap.stream.digest()
     if stats is not None:

@@ -19,7 +19,11 @@ BLAKE3 AIR's quotient and the commitments of its trace), so
   its row length, RMSNorm rows to the hidden size, and log2(weight bytes / Qwen3-4B's) more Merkle-path
   compressions per weight opening. Attention elements are those of the PoC (head dimension 128).
 - **Elements per operation**: the PoC's own sampling (`poc/sampling.py`: work-weighted, p = min(1,
-  λ × work)) and batching (`poc/zk.py`).
+  λ × work)) and batching (`poc/zk.py`). The expected number of batches of an operation, whose sampled
+  count N is random, is approximated by max(P(N > 0), E[N] / cap). That is a lower bound on the exact
+  E[⌈N / cap⌉] = Σⱼ P(N > j × cap). The coefficients were fitted with the approximation. With them held
+  fixed, the exact count raises a Qwen3-4B token's predicted compressions by 1.0% at 500 positions,
+  1.3% at 8,000 and 0.4% at 32,000 (work weighting, `phi` = 0.1%; computed in an independent review).
 - **K**: measured (`measure_prove.py`): CPU time of the prove phase (the proof processes and the Python
   prover, from getrusage, equal to Slurm's TotalCPU) per compression.
 

@@ -10,8 +10,13 @@ def bf16_to_f32(bits):
 
 
 def f32_to_bf16(x):
-    """float32 -> BF16 bit patterns, round to nearest even (what torch .to(bfloat16) and the
-    GEMM epilogue do)."""
+    """float32 -> BF16 bit patterns: the raw rounding (add 0x7FFF plus the kept part's last bit, drop the low 16 bits),
+    round to nearest even.  On every finite value and both infinities this is what torch's CUDA .to(bfloat16) and the
+    GEMM epilogue give (checked against the H100 on all high 16-bit words with low words 0000, 0001, 7FFE, 7FFF, 8000,
+    8001, FFFF).  Not on NaN: a NaN input may come out as another NaN pattern or as infinity (0x7F800001 -> 0x7F80),
+    where CUDA gives its canonical NaN 0x7FFF.  The protocol's values are finite; an emulated element that met a NaN
+    would not be modelled.  bf16_mul and bf16_add (poc/slices.py) inherit this: equal to CUDA's elementwise BF16 on
+    every pair of finite inputs, differing only in NaN patterns."""
     u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 

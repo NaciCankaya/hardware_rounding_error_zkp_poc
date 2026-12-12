@@ -6,6 +6,7 @@ import re
 
 from . import b3commit as BC
 from . import protocol as P
+from . import r1 as R1
 from . import slices as S
 
 
@@ -155,7 +156,8 @@ def extrapolate(run, contexts=(500, 8000, 64000), r1_rate_run=None):
     measured rates.  Data and chunk counts are exact; times scale the measured per-byte and per-key rates.
     GPU hash times use this run's GPU BLAKE3 rate up to its own length and the rate of `r1_rate_run`
     (a long run) beyond it, since the kernel is latency-bound on short messages."""
-    d = P._dims(P.load(run, "config.json"))
+    cfg = P.load(run, "config.json")
+    d, kv = P._dims(cfg), cfg.get("r1_kv", True)
     r2, r1 = P.load(run, "round2.json"), P.load(run, "round1.json")
     t, v = max(r2["tokens"].items(), key=lambda kv: int(kv[0]))
     m0 = int(t) + 1
@@ -169,9 +171,10 @@ def extrapolate(run, contexts=(500, 8000, 64000), r1_rate_run=None):
     print(f"{'context':>8} {'R2 data':>10} {'R2 chunks':>10} {'tree kept':>10} {'R2 hash, GPU est.':>18} {'hash, this PoC':>15} "
           f"{'FA2 replay':>11} {'R1 data (whole seq.)':>21} {'R1 hash, GPU est.':>18}")
     for m in contexts:
-        data = BC.groups_layout("R2", d, m - 1).data_bytes
-        chunks = -(-data // BC.CH)
-        b1 = r1["data_bytes"] / r1["M"] * m
+        L = BC.groups_layout("R2", d, m - 1, not kv)     # the run's layout: key/value rows here without them in R1
+        data = L.data_bytes
+        chunks = sum(max(1, -(-L.msg_len(g) // BC.CH)) for g in L.names)   # a BLAKE3 tree per group message
+        b1 = R1.segments(d, m, kv)[1]                     # token ids padded to whole chunks
         print(f"{m:>8} {_fmt_bytes(data):>10} {chunks / 1e3:>9.0f}k {_fmt_bytes(64 * chunks / 2 ** BC.KEEP_FROM):>10} "
               f"{1e3 * data / gpu_rate(data):>15.2f} ms {py_per_byte * data:>13.1f} s {fa2_per_key * m:>9.0f} s "
               f"{_fmt_bytes(b1):>21} {1e3 * b1 / gpu_rate(b1):>15.2f} ms")

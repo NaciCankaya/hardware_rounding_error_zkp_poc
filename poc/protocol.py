@@ -329,10 +329,10 @@ def _serve_ctx(run, cfg, tok, model):
     C = cfg["context_len"]
     ctx_ids, ids = _ctx_ids(cfg, tok)
     k0, k1 = R1.key(_key(run), "R0"), R1.key(_key(run))
-    prior = gpu.serve_round1(model, ctx_ids, k0)
+    cache = {}
+    prior = gpu.serve_round1(model, ctx_ids, k0, keep_cache=cache)      # the earlier request, keeping its cache
     prior.update(key_commitment=R1.key_commitment(k0), chunks=prior["data_bytes"] // R1.CH, M=C)
-    past = gpu.prefill_cache(model, ctx_ids)       # the earlier request's cache (a server would keep it from that request)
-    stats = gpu.serve_round1(model, ids, k1, past=past, kv_from=C)
+    stats = gpu.serve_round1(model, ids, k1, past=cache["past"], kv_from=C)   # reading the cache that request left
     stats.update(key_commitment=R1.key_commitment(k1), chunks=stats["data_bytes"] // R1.CH,
                  gpu=torch.cuda.get_device_name(0), M=cfg["seq_len"], context=C, prior_request=prior,
                  r0_root=prior["root"], r0_key_commitment=prior["key_commitment"],
