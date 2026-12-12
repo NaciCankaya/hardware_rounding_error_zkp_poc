@@ -157,6 +157,11 @@ def _ex2(E, x):
 
 def combine(E, lses, outs, lg2, D=128):
     """flash_fwd_splitkv_combine_kernel (kBlockM 4): BF16 output bits [D]."""
+    return combine_out(combine_weights(E, lses, lg2), outs, D)
+
+
+def combine_weights(E, lses, lg2):
+    """The combine's weight of every split: EX2((lse_s - logsum) log2 e), 0 for a split without keys."""
     ns = len(lses)
     kmax = max(2, 1 << math.ceil(math.log2(ns)))
     R, per_lane = min(32, kmax), -(-kmax * 4 // 128)
@@ -177,10 +182,14 @@ def combine(E, lses, outs, lg2, D=128):
         k //= 2
     total = lanes[0]
     logsum = F32(np.inf) if (total == 0 or np.isnan(total)) else F32(fma32(F32(lg2(total)), LN2, mx))
+    return np.array([_ex2(E, F32(F32(F32(lses[s]) - logsum) * LOG2E)) for s in range(ns)], F32)
+
+
+def combine_out(weights, outs, D=128):
+    """The combine's output: BF16 of the FFMA chain over the splits, from +0."""
     out = np.zeros(D, F32)
-    for s in range(ns):
-        w = _ex2(E, F32(F32(F32(lses[s]) - logsum) * LOG2E))
-        o = np.zeros(D, F32) if outs[s] is None else outs[s]
+    for w, o in zip(weights, outs):
+        o = np.zeros(D, F32) if o is None else o
         out = fma32(np.full(D, w, F32), o, out).astype(F32)
     return f32_to_bf16(out)
 

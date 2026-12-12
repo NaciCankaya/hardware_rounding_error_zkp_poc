@@ -14,6 +14,9 @@ checks them like every other commitment.  The same layout serves R0, an earlier 
 
 kv=False is the protocol variant without key/value rows in round one: the message is only the token
 ids and the last-layer hidden states.
+
+n_tokens: token ids committed, M (the positions with rows) unless given.  A generated sequence (poc/decode_protocol.py)
+commits one more id than it has positions: its last generated token, which no forward pass reads.
 """
 import functools
 
@@ -35,19 +38,19 @@ def tokens_padded(M):
 
 
 @functools.lru_cache(maxsize=None)
-def segments(d, M, kv=True):
+def segments(d, M, kv=True, n_tokens=None):
     """({segment name: byte offset}, total bytes) in message order."""
     off, pos = {}, 0
-    for name, nb in [("tokens", 4 * tokens_padded(M)), ("hidden", 2 * d.hidden * M)] + \
+    for name, nb in [("tokens", 4 * tokens_padded(n_tokens or M)), ("hidden", 2 * d.hidden * M)] + \
             [(f"{s}/{l}", 2 * d.kv_dim * M) for l in range(d.layers if kv else 0) for s in ("K", "V")]:
         off[name] = pos
         pos += nb
     return off, pos
 
 
-def leaf_range(d, M, group, n, kv=True):
+def leaf_range(d, M, group, n, kv=True, n_tokens=None):
     """(byte offset, size) of leaf n of an R1 group inside the message."""
-    off, _ = segments(d, M, kv)
+    off, _ = segments(d, M, kv, n_tokens)
     if group == "tokens":
         return off["tokens"] + 4 * n, 4
     if group == "hidden":
@@ -59,15 +62,15 @@ def leaf_range(d, M, group, n, kv=True):
 class Layout:
     """The R1 (or R0) message seen through its groups (a flat commitment: see poc/b3commit.py)."""
 
-    def __init__(self, d, M, kv=True):
-        self.d, self.M, self.kv = d, M, kv
-        self.size = segments(d, M, kv)[1]
+    def __init__(self, d, M, kv=True, n_tokens=None):
+        self.d, self.M, self.kv, self.n_tokens = d, M, kv, n_tokens or M
+        self.size = segments(d, M, kv, n_tokens)[1]
 
     def n(self, group):
-        return self.M
+        return self.n_tokens if group == "tokens" else self.M
 
     def leaf(self, group, i):
-        return leaf_range(self.d, self.M, group, i, self.kv)
+        return leaf_range(self.d, self.M, group, i, self.kv, self.n_tokens)
 
     def chunks(self, group, start, end):
         need = set()
@@ -90,15 +93,16 @@ def gpu_tensors(ids, hidden, ks, vs):
     return out
 
 
-def message(r1, d, M, kv=True, kv_from=0):
-    """The same message on the CPU, from round-one arrays (tokens [M], hidden [M, H], k/v [L, >= kv_from + M,
+def message(r1, d, M, kv=True, kv_from=0, n_tokens=None):
+    """The same message on the CPU, from round-one arrays (tokens [n_tokens], hidden [M, H], k/v [L, >= kv_from + M,
     kvh, D]; kv_from: position of this request's first token when k/v also hold an earlier context)."""
-    tok = np.zeros(tokens_padded(M), "<u4")
-    tok[:M] = r1["tokens"]
+    n_tokens = n_tokens or M
+    tok = np.zeros(tokens_padded(n_tokens), "<u4")
+    tok[:n_tokens] = r1["tokens"]
     parts = [tok.view(np.uint8), np.ascontiguousarray(r1["hidden"], "<u2").reshape(-1).view(np.uint8)]
     for l in range(d.layers if kv else 0):
         parts += [np.ascontiguousarray(r1["k"][l, kv_from:kv_from + M], "<u2").reshape(-1).view(np.uint8),
                   np.ascontiguousarray(r1["v"][l, kv_from:kv_from + M], "<u2").reshape(-1).view(np.uint8)]
     msg = np.concatenate(parts)
-    assert msg.size == segments(d, M, kv)[1]
+    assert msg.size == segments(d, M, kv, n_tokens)[1]
     return msg
