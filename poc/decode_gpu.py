@@ -328,4 +328,5 @@ def time_round1(model, ids, mask, new, keys, pad_id, n=9, hash_repeats=20):
             "serve_with_round1_seconds": med["serve"], "overhead_fraction": med["serve"] / med["plain"] - 1,
             "hash_gpu_seconds_median": ts[len(ts) // 2], "round1_bytes": nbytes,
             "hash_gpu_bytes_per_second": nbytes / ts[len(ts) // 2],
-            "repeat_roots_identical": all(r == roots[0] for r in roots), "timing_rounds": n, "timings_seconds": times}
+            "repeat_roots_identical": all(r == roots[0] for r in roots), "roots": roots[0], "timing_rounds": n,
+            "timings_seconds": times}

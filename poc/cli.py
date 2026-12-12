@@ -1,12 +1,16 @@
-"""python -m poc.cli PHASE RUN_DIR [--set key=json ...]
+"""python -m poc.cli PHASE RUN_DIR [--decode] [--set key=json ...]
 
 Phases: init, commit-weights, serve, challenge1, replay, commit2, challenge2, prove, verify, and
-`all` (everything in one process; needs a GPU)."""
+`all` (everything in one process; needs a GPU; prefill runs only).
+
+A run is a prefill request's (poc/protocol.py) or a generated batch's (poc/decode_protocol.py): `init --decode`
+makes a batch's run, and every later phase takes the protocol from the run's config."""
 import argparse
 import json
 import os
 import sys
 
+from . import decode_protocol as DP
 from . import protocol as P
 
 
@@ -20,12 +24,17 @@ def main():
     ap.add_argument("phase")
     ap.add_argument("run")
     ap.add_argument("--set", action="append", default=[], metavar="key=json")
+    ap.add_argument("--decode", action="store_true", help="init: a generated batch's run (poc/decode_protocol.py)")
     a = ap.parse_args()
     over = {}
     for kv in a.set:
         k, v = kv.split("=", 1)
         over[k] = json.loads(v)
     run = a.run
+    if a.phase == "init" and a.decode:
+        return _show("config", DP.init(run, **over))
+    if a.phase != "init" and DP.is_decode(run):
+        return _decode(a.phase, run)
     if a.phase == "init" or (a.phase == "all" and not os.path.exists(os.path.join(run, "public", "config.json"))):
         _show("config", P.init(run, **over))
         if a.phase == "init":
@@ -58,6 +67,15 @@ def main():
           "challenge2": P.challenge2, "prove": P.prove, "verify": P.verify}[a.phase]
     out = fn(run)
     _show(a.phase, {k: v for k, v in out.items() if k not in ("elements",)})
+
+
+def _decode(phase, run):
+    if phase == "commit-weights":
+        return _show("weights", P.commit_weights(DP.load(run, "config.json")))
+    if phase not in DP.PHASES:
+        sys.exit(f"{phase}: not a phase of a generated batch's run ({', '.join(DP.PHASES)})")
+    out = DP.PHASES[phase](run)
+    _show(phase, {k: v for k, v in out.items() if k not in ("elements", "forwards", "sequences")} if isinstance(out, dict) else out)
 
 
 if __name__ == "__main__":

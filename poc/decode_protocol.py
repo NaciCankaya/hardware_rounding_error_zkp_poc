@@ -60,9 +60,16 @@ DEFAULTS = {
     "verifier_seed": 1,
     "force_columns": [],        # test aid: [[b, i], ...] always challenged
     "force_elements": [],       # test aid: element specs sampled in every challenged column
+    "time_round1": 0,           # serve also times generate with and without round one, in this many rounds (0: off)
     "cheat": None,              # dishonest prover: {"sequence": b, "step": j, "token": id} emits token id as generated
                                 # token j of sequence b (0: the prefill's) instead of the argmax, then generates on
 }
+
+
+def is_decode(run):
+    """Whether the run in this directory is a generated batch's (its config has new_tokens)."""
+    path = os.path.join(run, "public", "config.json")
+    return os.path.exists(path) and "new_tokens" in json.load(open(path))
 
 
 def init(run, **overrides):
@@ -123,6 +130,10 @@ def serve(run, loaded=None):
     import torch
     rec.update(shape={"lens": list(sh.lens), "new": sh.new}, gpu=torch.cuda.get_device_name(0), weights=_weights_pub(cfg),
                hash_gpu_bytes_per_second=rec["data_bytes"] / max(rec["hash_seconds"], 1e-9))
+    if cfg.get("time_round1") and not cfg.get("cheat"):
+        t = G.time_round1(model, ids, mask, sh.new, keys, tok.pad_token_id, n=cfg["time_round1"])
+        t["same_roots_as_served"] = t.pop("roots") == [s["root"] for s in rec["sequences"]]
+        rec["timing"] = t
     return _dump(run, "round1.json", rec)
 
 
