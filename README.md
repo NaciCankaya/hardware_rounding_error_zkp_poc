@@ -895,10 +895,19 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
 - **Prover that emits a wrong token: rejected.** It put token 1000 where the argmax was 13, at one generated
   position. When that column was challenged, its argmax element failed. The element was forced into the sample for
   this test (`force_elements`).
-- **Round one's cost while serving** (prompts of 7,900 tokens in all; `research/decode/round1_timing.py`):
-  - generate takes 1.35 s for 24 new tokens and 11.1 s for 256; round one adds 0.75% and 0.72%;
-  - most of that is the hook that keeps each step's hidden state;
-  - the hashes alone take 1.3–1.5 ms for 1.2–1.4 GB.
+- **Round one's cost while serving** (`research/decode/round1_timing.py`; medians of 9 rounds in rotating order,
+  the hash alone timed with CUDA events):
+
+  | Batch | Prompt tokens in all | New tokens | generate | Round one adds | Round-one data | Hashes alone |
+  |---|---|---|---|---|---|---|
+  | 4 | 7,900 | 24 | 1.35 s | 0.75% | 1.2 GB | 1.3 ms |
+  | 4 | 7,900 | 256 | 11.1 s | 0.72% | 1.4 GB | 1.5 ms |
+  | 64 | 126,500 | 24 | 9.30 s | 1.35% | 19.5 GB | 20 ms |
+  | 64 | 126,500 | 256 | 37.4 s | 0.74% | 21.8 GB | 22 ms |
+
+  The hashes themselves are 0.01–0.2% of generate. Most of the rest is the hook that keeps each step's hidden state
+  and gathering each sequence's keys and values from HF's cache. Every sequence's root was the same in every
+  round. (Prefill's round one: +2.3% at 500 tokens, within noise at 8,000; [above](#results-h100-measured).)
 - **Commit2 time:** each challenged column's round two takes 2–34 s on 96 cores (the split-KV column is the slow
   one).
 
