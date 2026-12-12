@@ -15,6 +15,7 @@
 
 pub mod air;
 pub mod align;
+pub mod argmax;
 pub mod b3tree;
 pub mod bf16_add;
 pub mod blake3_open;
@@ -45,6 +46,7 @@ pub mod product;
 pub mod range;
 pub mod rcp;
 pub mod rmsnorm;
+pub mod rmsnorm_tree;
 pub mod rope;
 pub mod silu;
 pub mod soft;
