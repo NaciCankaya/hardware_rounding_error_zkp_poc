@@ -892,6 +892,12 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
     split-K in `o_proj` and `down_proj`. All 3,831 sampled elements held.
   - The replay gave the served tokens and every round-one root.
   - The emulated FlashAttention interiors gave the GPU's output at all 5,760 head rows recomputed.
+- **Batch 64, honest prover: accepted.** The prompts were 64 unique passages of 500 to 3,500 tokens (126,500 in all,
+  127,972 columns), with 24 new tokens each.
+  - Four columns were challenged: three prompt positions in a prefill forward of 224,000 rows, and one decode step
+    with FlashAttention's standard kernel and split-K in `down_proj`. All 4,221 sampled elements held.
+  - Replay and round one agreed as at batch 4, and the FlashAttention interiors gave the GPU's output at all
+    4,608 head rows.
 - **Prover that emits a wrong token: rejected.** It put token 1000 where the argmax was 13, at one generated
   position. When that column was challenged, its argmax element failed. The element was forced into the sample for
   this test (`force_elements`).
