@@ -15,10 +15,11 @@ the plaintext reference the proofs are tested against; no verdict depends on it.
 around the proofs is real.
 
 **Scenario:** prefill inference, Qwen3-4B, one H100, stock HuggingFace transformers with cuBLAS and
-FlashAttention-2 2.8.3, batch 1. Decode and padded batches have the emulator and a protocol
-with plaintext proofs so far ([below](#the-decode-protocol-plaintext-proofs-so-far)).
+FlashAttention-2 2.8.3, batch 1. Generated tokens and padded batches have their own protocol,
+with zero-knowledge proofs too ([below](#the-decode-protocol)).
 
-Start with `poc.ipynb`. It runs the whole protocol and is checked in with its outputs.
+Start with `poc.ipynb`. It runs the whole protocol and is checked in with its outputs. `decode.ipynb` does the same
+for a batch of generated tokens.
 
 ## Protocol
 
@@ -876,7 +877,7 @@ What decode adds to prefill's model:
 The checks behind each are in [`research/decode/`](research/decode/README.md). The split-K choices
 (`data/h100_decode_splitk.json`) were measured on the H100 NVL and differ on other GPU models.
 
-### The decode protocol (plaintext proofs so far)
+### The decode protocol
 
 `poc/decode_protocol.py` runs the two rounds for a batch of B prompts. They are left-padded to one length and run
 through HF's greedy `generate` for N new tokens each, with end-of-sequence stopping off, so every token is the argmax
@@ -895,7 +896,16 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
 - **Challenges.** Round one's challenge picks columns uniformly among all positions of all sequences. Round two's
   picks elements per column, with the prefill demo's per-token budget and work weighting. The LM head's outputs and
   the argmax are elements like any other.
-- **The verifier** checks every proof and the RoPE tables. It also checks the kernels the prover reports for each
+- **Proofs.** Every element has a zero-knowledge proof, as a prefill token's does. A column's statements carry what
+  its forward computes: the row count, the token ids, whether the LM head ran, FlashAttention's split schedule, and
+  each GEMM's split-K from the table. Decode adds circuits for:
+  - cuBLAS's split-K (`splitk.rs`);
+  - the split-KV kernel's main loop at 128-key tiles, a split's end, and the combine (`splitkv.rs`, `combine.rs`,
+    with MUFU.LG2 in `lg2.rs`);
+  - the next token's argmax (`argmax.rs`);
+  - RMSNorm's reduction tree below 16 rows (`rmsnorm_tree.rs`).
+- **The verifier** builds every statement from the roots and the batch's shape, and checks every proof and the RoPE
+  tables. It also checks the kernels the prover reports for each
   forward against what the batch's shape implies: FlashAttention's splits, and split-K from the table.
 
 Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new tokens each (4,804 columns):
@@ -930,10 +940,17 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
 - **Commit2 time:** each challenged column's round two takes 2–34 s on 96 cores (the split-KV column is the slow
   one).
 
-Not built yet:
-- zero-knowledge proofs of decode's elements;
-- circuits for the argmax and for RMSNorm with fewer than 16 rows;
-- end-of-sequence stopping and sampled (non-greedy) tokens.
+The runs above used the plaintext reference proofs. `decode.ipynb` runs the same batch with zero-knowledge proofs
+(`runs/decode_notebook`). Its four challenged columns are three prompt positions and the decode step with eight
+splits and split-K.
+- **Honest prover: accepted.** All 4,081 sampled elements were proven in zero knowledge, every kind included, none by
+  the plaintext reference. That took 276 proofs (one per bundle) of 922,512 BLAKE3 compressions, 4.1 GB in all, and
+  3 minutes end to end on 64 cores. Verifying took 97 s.
+- **The wrong-token prover: rejected.** Its argmax element could not be proven; its other 1,166 elements were.
+  Without forcing, a single wrong token is caught with probability 3.2 × 10⁻⁵ per run: 0.083% that its column is
+  challenged, times 3.9% that the argmax is then sampled.
+
+Not built yet: end-of-sequence stopping and sampled (non-greedy) tokens.
 
 ## Setup
 
@@ -991,8 +1008,8 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
 ## Limits
 
 - Prefill, batch 1, one sequence, optionally continuing an earlier request's KV cache
-  (`context_len`, a multiple of 16; honest prover only). Decode and padded batches have plaintext
-  proofs only so far ([above](#the-decode-protocol-plaintext-proofs-so-far)); no sampler (temperature,
+  (`context_len`, a multiple of 16; honest prover only). Generated tokens and padded batches: the
+  decode protocol ([above](#the-decode-protocol)), greedy only; no sampler (temperature,
   top-p, random draw).
 - H100 only, and `seq_len >= 385`: below that FlashAttention-2 uses kernels the emulator does not
   model. cuBLAS must not pick a split-K kernel; the round-one job reports the kernels it saw.

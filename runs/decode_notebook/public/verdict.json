@@ -1,0 +1,97 @@
+{
+ "accepted": true,
+ "proofs_checked": 4081,
+ "by_kind": {
+  "gemm": [
+   3497,
+   0
+  ],
+  "fa2_value": [
+   207,
+   0
+  ],
+  "fa2_score": [
+   186,
+   0
+  ],
+  "embed": [
+   4,
+   0
+  ],
+  "rms": [
+   8,
+   0
+  ],
+  "qk_norm": [
+   8,
+   0
+  ],
+  "rope": [
+   8,
+   0
+  ],
+  "fa2_state": [
+   8,
+   0
+  ],
+  "fa2_soft": [
+   9,
+   0
+  ],
+  "fa2_norm": [
+   6,
+   0
+  ],
+  "res": [
+   8,
+   0
+  ],
+  "silu": [
+   8,
+   0
+  ],
+  "mul": [
+   8,
+   0
+  ],
+  "final_norm": [
+   4,
+   0
+  ],
+  "lm_head": [
+   103,
+   0
+  ],
+  "fa2_end": [
+   2,
+   0
+  ],
+  "fa2_lse": [
+   2,
+   0
+  ],
+  "fa2_weights": [
+   2,
+   0
+  ],
+  "fa2_combine": [
+   2,
+   0
+  ],
+  "argmax": [
+   1,
+   0
+  ]
+ },
+ "by_system": {
+  "zk": 4081,
+  "placeholder": 0
+ },
+ "placeholder_by_kind": {},
+ "rope_tables_ok": true,
+ "rope_ambiguous_entries": 48,
+ "kernels_as_shape_implies": true,
+ "failures": [],
+ "n_failures": 0,
+ "verify_seconds": 96.86998152732849
+}

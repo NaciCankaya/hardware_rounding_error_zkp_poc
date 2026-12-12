@@ -1,0 +1,60 @@
+{
+ "accepted": false,
+ "proofs_checked": 1167,
+ "by_kind": {
+  "argmax": [
+   1,
+   1
+  ],
+  "gemm": [
+   914,
+   0
+  ],
+  "fa2_score": [
+   65,
+   0
+  ],
+  "fa2_value": [
+   79,
+   0
+  ],
+  "rms": [
+   1,
+   0
+  ],
+  "silu": [
+   2,
+   0
+  ],
+  "qk_norm": [
+   1,
+   0
+  ],
+  "lm_head": [
+   104,
+   0
+  ]
+ },
+ "by_system": {
+  "zk": 1167,
+  "placeholder": 0
+ },
+ "placeholder_by_kind": {},
+ "rope_tables_ok": true,
+ "rope_ambiguous_entries": 48,
+ "kernels_as_shape_implies": true,
+ "failures": [
+  {
+   "column": [
+    3,
+    1860
+   ],
+   "element": [
+    "argmax"
+   ],
+   "reason": "not proven: relation"
+  }
+ ],
+ "n_failures": 1,
+ "verify_seconds": 26.72437882423401
+}

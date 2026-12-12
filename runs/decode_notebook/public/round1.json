@@ -1,0 +1,427 @@
+{
+ "sequences": [
+  {
+   "root": "43c5429fee19b556464c0ad893922ab917a91780f85daef51fe2b7a9ea46e7f5",
+   "kernel_error_flag": 0,
+   "positions": 543,
+   "token_ids": 544,
+   "data_bytes": 82851840,
+   "key_commitment": "c6cb994d344785b2448cd67e95c427b0b30e8897b680d5570c6fb9be79c9a770"
+  },
+  {
+   "root": "bb54c9f170712eee01081d0ba95aea1c8d48157ed0f9284d5f0c56df644e21a8",
+   "kernel_error_flag": 0,
+   "positions": 985,
+   "token_ids": 986,
+   "data_bytes": 150291456,
+   "key_commitment": "b4048739390f348256ff7f74dd9d37c018534b9b7a67780b2ab19c893a310a95"
+  },
+  {
+   "root": "b9d25087d6969ef90bb1167f1a63723bd3d4e95862e49c5985faa327be4d3e31",
+   "kernel_error_flag": 0,
+   "positions": 1402,
+   "token_ids": 1403,
+   "data_bytes": 213917696,
+   "key_commitment": "2d300f343afaf2c2b80efd7713c100fc045ac7c215c07dea2f9ca4d8d843e8cc"
+  },
+  {
+   "root": "c43e8625d620e8ae71a15f67952697ad34d73633a01ec75195c9bd1b75172510",
+   "kernel_error_flag": 0,
+   "positions": 1874,
+   "token_ids": 1875,
+   "data_bytes": 285935616,
+   "key_commitment": "3b4dfc2185555fae60ce686f081186e3acf0e0b5d0c6125ea4907dd7676eca02"
+  }
+ ],
+ "forwards": {
+  "0": {
+   "kernels": 2759,
+   "flash": [
+    "flash::flash_fwd_kernel (15, 4, 32)"
+   ],
+   "gemm": [
+    "nvjet_sm90_tst_128x232_64x4_2x1_v_bz_coopA_TNT",
+    "nvjet_sm90_tst_192x208_64x4_1x2_h_bz_coopB_TNT",
+    "nvjet_sm90_tst_256x144_64x4_1x2_h_bz_coopA_TNT",
+    "nvjet_sm90_tst_256x152_64x4_2x1_v_bz_coopA_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT"
+   ]
+  },
+  "1": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "2": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "3": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "4": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "5": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "6": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "7": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "8": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "9": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "10": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "11": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "12": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "13": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "14": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "15": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "16": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "17": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "18": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "19": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "20": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "21": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "22": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  },
+  "23": {
+   "kernels": 3011,
+   "flash": [
+    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
+    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
+   ],
+   "gemm": [
+    "cublasLt::splitKreduce_kernel",
+    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
+   ]
+  }
+ },
+ "generate_seconds_profiled": 4.304840969009092,
+ "hash_seconds": 0.06051400801516138,
+ "data_bytes": 732996608,
+ "every_token_is_its_logits_argmax": true,
+ "shape": {
+  "lens": [
+   520,
+   962,
+   1379,
+   1851
+  ],
+  "new": 24
+ },
+ "gpu": "NVIDIA H100 NVL",
+ "weights": {
+  "root": "e939d49603b9e17d4fcbc9503c664781ad5e57e7f8015bf93b51695782a554ca",
+  "key_commitment": "4b3b28d8ffb45fc52144337172a960effac5b7e026ee34e3307a2749a5faadaf"
+ },
+ "hash_gpu_bytes_per_second": 12112841836.824833,
+ "timing": {
+  "generate_seconds": 1.345294274011394,
+  "generate_keeping_hidden_seconds": 1.3476771120040212,
+  "serve_with_round1_seconds": 1.3567623179988004,
+  "overhead_fraction": 0.008524561658328489,
+  "hash_gpu_seconds_median": 0.0010737279951572418,
+  "round1_bytes": 732996608,
+  "hash_gpu_bytes_per_second": 682665080267.984,
+  "repeat_roots_identical": true,
+  "timing_rounds": 5,
+  "timings_seconds": {
+   "plain": [
+    1.349887296993984,
+    1.345294274011394,
+    1.3402866149845067,
+    1.340497088007396,
+    1.3459353809885215
+   ],
+   "keep": [
+    1.3534521289984696,
+    1.3548808460182045,
+    1.3433863109967206,
+    1.341822973015951,
+    1.3476771120040212
+   ],
+   "serve": [
+    1.3595033299934585,
+    1.3585986600082833,
+    1.3502491520193871,
+    1.348225238994928,
+    1.3567623179988004
+   ]
+  },
+  "same_roots_as_served": true
+ }
+}

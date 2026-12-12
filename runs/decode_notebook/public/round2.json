@@ -1,0 +1,101 @@
+{
+ "sequences": {
+  "3": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.406064510345459
+  }
+ },
+ "columns": {
+  "3/768": {
+   "root": "3d47b4abba0c4f23ee603020c33838b2baa4a1d289318c5fd1858f273db08583",
+   "key_commitment": "406dacab9ace587f69ca3892bfce98e6cd32abe31411af827858597997fbfae5",
+   "groups": 5185,
+   "leaves": 3944554,
+   "chunks": 45437,
+   "data_bytes": 43119872,
+   "tree_bytes_kept": 586624,
+   "hash_seconds_python": 10.550508260726929,
+   "column": {
+    "sequence": 3,
+    "position": 768,
+    "forward": 0,
+    "rows": 7404,
+    "fa2_splits": 1,
+    "split_k": {},
+    "lm_head": false
+   },
+   "commit_seconds": 10.593434810638428,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  },
+  "3/1248": {
+   "root": "289896f61c88dfe36ae6922d0c55a3eecb7babf1b31b2727d0bb117122cae1be",
+   "key_commitment": "d65d76e3d71083c1ed47e78c91a88983ec59a11a0563f8dc4209d69ac9c75f10",
+   "groups": 5185,
+   "leaves": 5093098,
+   "chunks": 67325,
+   "data_bytes": 66408704,
+   "tree_bytes_kept": 734080,
+   "hash_seconds_python": 14.584932565689087,
+   "column": {
+    "sequence": 3,
+    "position": 1248,
+    "forward": 0,
+    "rows": 7404,
+    "fa2_splits": 1,
+    "split_k": {},
+    "lm_head": false
+   },
+   "commit_seconds": 14.630671262741089,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  },
+  "3/1276": {
+   "root": "43bc3bc18344a4869adb9cc479dc0edb42409f6c84647d741669b8476abdeb67",
+   "key_commitment": "19638cc9431d5107762648b1561206754fbcbf2a8639fae999342fcafbabe61c",
+   "groups": 5185,
+   "leaves": 5158762,
+   "chunks": 67325,
+   "data_bytes": 67321088,
+   "tree_bytes_kept": 734080,
+   "hash_seconds_python": 12.78366994857788,
+   "column": {
+    "sequence": 3,
+    "position": 1276,
+    "forward": 0,
+    "rows": 7404,
+    "fa2_splits": 1,
+    "split_k": {},
+    "lm_head": false
+   },
+   "commit_seconds": 12.82802438735962,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  },
+  "3/1860": {
+   "root": "103cf945dea42b6440cb4d70882d8fad2e1d4218d55114ea536175535628d85b",
+   "key_commitment": "740a3bec902a3890ec74e40e74c219a65cd62cd085a397812ac5b92e6f9c08a5",
+   "groups": 8642,
+   "leaves": 6712682,
+   "chunks": 103334,
+   "data_bytes": 100922368,
+   "tree_bytes_kept": 1185888,
+   "hash_seconds_python": 33.02242088317871,
+   "column": {
+    "sequence": 3,
+    "position": 1860,
+    "forward": 10,
+    "rows": 4,
+    "fa2_splits": 8,
+    "split_k": {
+     "o": 2,
+     "down": 3
+    },
+    "lm_head": true
+   },
+   "commit_seconds": 33.09943103790283,
+   "fa2_rows_computed": 2304,
+   "fa2_heads_differing_from_hardware": 0
+  }
+ }
+}
