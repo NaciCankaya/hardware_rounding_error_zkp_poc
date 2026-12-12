@@ -80,19 +80,6 @@ class Layout:
         return sorted(need)
 
 
-# ---------------- prover ----------------
-def gpu_tensors(ids, hidden, ks, vs):
-    """The message as GPU tensors in order (read in place; only the padded token ids are a new tensor)."""
-    import torch
-    M = ids.shape[-1]
-    tok = torch.zeros(tokens_padded(M), dtype=torch.int32, device=ids.device)
-    tok[:M] = ids.reshape(-1).to(torch.int32)
-    out = [tok, hidden]
-    for k, v in zip(ks, vs):
-        out += [k, v]
-    return out
-
-
 def message(r1, d, M, kv=True, kv_from=0, n_tokens=None):
     """The same message on the CPU, from round-one arrays (tokens [n_tokens], hidden [M, H], k/v [L, >= kv_from + M,
     kvh, D]; kv_from: position of this request's first token when k/v also hold an earlier context)."""

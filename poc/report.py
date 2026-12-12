@@ -45,7 +45,7 @@ def round1(run):
               f"({t['hash_gpu_bytes_per_second'] / 1e12:.2f} TB/s); same root with bounds checks: "
               f"{t['bounds_checked_kernel_same_root']}, error flag {t['kernel_error_flag']}")
     else:
-        print(f"GPU hash         {1e3 * r['hash_gpu_seconds']:.3f} ms (one launch, CUDA events), error flag "
+        print(f"GPU hash         {1e3 * r['hash_gpu_seconds']:.3f} ms (its kernels during the prefill, CUDA events), error flag "
               f"{r['kernel_error_flag']}; timings: the benchmark phase")
     if "kernels" in r:                                     # runs from before the kernels were the replay's check
         print(f"kernels          inside the emulator's domain: {r['kernels']['in_emulator_domain']}")

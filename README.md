@@ -26,7 +26,7 @@ for a batch of generated tokens.
 | | Who | Where | What |
 |---|---|---|---|
 | 0 | prover | CPU, once per model, before any request | Commit the weights (**W**: one commitment per weight row, per tensor, and for the model). The root is public from then on; round one records which W root was in force. |
-| 1 | prover | GPU | Prefill. Commit, for every token, the last-layer hidden state and its FlashAttention key and value rows in every layer (**R1**: one keyed BLAKE3 hash, computed on the GPU over these tensors in place). |
+| 1 | prover | GPU | Prefill. Commit, for every token, the last-layer hidden state and its FlashAttention key and value rows in every layer (**R1**: one keyed BLAKE3 hash, computed on the GPU as the prefill produces these tensors). |
 | 2 | verifier | | Challenge tokens (uniformly). |
 | 3 | prover | GPU, then CPU | Rerun the prefill, keep the challenged tokens' rows, and rebuild R1's BLAKE3 tree on the CPU (it must reproduce the root). Recompute FlashAttention's interior with the emulator. Commit every interior value of each challenged token (tree **R2**, one per token). |
 | 4 | verifier | | Challenge elements, each with probability proportional to its work; and, optionally, layer-0 spot checks on tokens drawn from the whole sequence. |
@@ -50,8 +50,8 @@ their 16-bit patterns, FP32 as IEEE bits. The circuit needs one hash function: t
 compression. Opening one chunk costs its compressions (16 for a full chunk) plus one parent
 compression per level of its tree.
 
-**R1 (round one, on the serving path)** (`poc/r1.py`), computed on the GPU by a bulk keyed-BLAKE3
-kernel (`poc/b3gpu.py`; its BLAKE3 rounds follow Pearl Research Labs' CUDA implementation, see
+**R1 (round one, on the serving path)** (`poc/r1.py`), computed on the GPU by a keyed-BLAKE3 kernel
+(`poc/b3gpu.py`; its BLAKE3 rounds follow Pearl Research Labs' CUDA implementation, see
 `THIRD_PARTY_NOTICES.md`). The message is
 
     token ids (uint32, zero-padded to whole 1024-byte chunks) ‖ last-layer hidden states [M, 2560]
@@ -59,7 +59,34 @@ kernel (`poc/b3gpu.py`; its BLAKE3 rounds follow Pearl Research Labs' CUDA imple
 
 where K_l and V_l are exactly the tensors FlashAttention reads (post-RoPE keys, `v_proj` values).
 They are hashed where they are: nothing is copied off the GPU, and only the 32-byte root leaves
-it. A key row is a quarter of a chunk, a hidden-state row exactly 5 chunks.
+it. One head's key row is a quarter of a chunk, a hidden-state row exactly 5 chunks.
+
+They are hashed as the prefill produces them (`b3gpu.Stream`, `gpu.R1Stream`). Each aligned group of
+128 chunks is a complete BLAKE3 subtree, so a group that lies inside one launch's data is reduced to
+its 32-byte chaining value at once; only the groups a launch boundary cuts keep their chunks' values
+until the end. The root is the standard keyed BLAKE3 of the message above. A launch costs about the
+same GPU and CPU time at any size (about 30 and 13 µs), so the key and value rows go by groups of
+consecutive layers, each group hashed once its last layer's attention has run, with as many layers
+as fit in 64 MiB: a 500-token prompt is three launches, and from about 16,000 tokens each layer is
+its own. At most 64 MiB plus one layer is kept beyond the forward's own tensors (counting the
+storage a layer keeps alive, an earlier request's context included).
+
+| Round one on Qwen3-4B, H100 NVL | 500 tokens | 4,096 tokens | 16,000 tokens | 500 after 8,000 |
+|---|---|---|---|---|
+| Extra peak GPU memory, keeping the rows and hashing at the end | 73 MiB | 596 MiB | 2,328 MiB | 1,268 MiB |
+| Extra peak GPU memory, hashed as produced | 0.03 MiB | 0.2 MiB | 0.8 MiB | 0.2 MiB |
+| Time added to the prefill, keeping and hashing at the end | +4.2% | +1.1% | +0.4% | |
+| Time added to the prefill, hashed as produced | +3.8% | +0.6% | +0.6% | |
+
+Times are medians of 15 rounds (7 at 16,000 tokens) in rotating order; at 16,000 tokens they vary by
+about 0.4% between rounds. Decode reads each sequence's key and value rows and its prompt's hidden
+states in place from HF's cache and the prompt forward's output, in one launch per sequence: 0.7 MiB
+against 2,382 MiB for one 16,000-token sequence, and the notebook's batch (`decode.ipynb`) at +0.44%
+of generate instead of +0.70%. Same roots both ways in every case, prefill (with and without key and
+value rows, after an earlier request's context, with the hidden-prefix prover's patch, with
+device-checked kernels) and decode: `research/round1_stream_check.py`. The stream's kernels pass
+compute-sanitizer's memory, race, barrier and initialisation checks (`scripts/bringup_b3gpu.sh` and
+`tests/test_b3gpu.py` run its self-test).
 
 **W: three levels, built once per model before any request** (`poc/weights.py`, `b3commit.HierTree`):
 
@@ -799,7 +826,9 @@ In the per-challenge run, all 756 key rows and 756 value rows that both challeng
 them. The KV commitment is what makes the history one object: a lie in it is then a false element
 at a fixed place, found at the sampling rate.
 
-**Round one costs under 1 ms.** At 500 tokens the 0.60 ms is: 0.26 ms for keeping references to
+**Round one costs under 1 ms** (measured on the earlier path, which kept the key and value rows and
+hashed them after the forward; the current one, hashing as the forward produces them, is compared in
+[Commitments](#commitments)). At 500 tokens the 0.60 ms is: 0.26 ms for keeping references to
 the tensors (Python work per layer, visible because a 500-token prefill in eager HF is bound by
 kernel launches), 0.20 ms for the hash, and the rest for the hasher's setup and reading back the
 root. At 8,000 tokens the difference is below the run-to-run spread of the prefill (±3 ms); the
@@ -860,8 +889,9 @@ the embedding commits it as one more weight tensor, `lm_head.w`, which the LM he
 - **The cost model, fitted on Qwen3-4B alone**, predicted each run's compressions before proving
   within 0.6–3.0% (9% at 1%). Details, the measured CPU costs of both models and the figures:
   [`research/proving_cost/`](research/proving_cost/README.md).
-- **Memory**: the weights take 65.5 GB of the H100's 80; the serving step, which keeps every layer's
-  key and value rows on the GPU until they are hashed, ran at 16,000 tokens.
+- **Memory**: the weights take 65.5 GB of the H100's 80; the serving step ran at 16,000 tokens, when it
+  still kept every layer's key and value rows on the GPU until a hash at the end. It now hashes them
+  layer by layer ([R1](#commitments)), so they cost no memory beyond the forward's own.
 
 ## Decode and batched requests: the emulator (measured)
 
@@ -906,7 +936,8 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
   - Decode adds FlashAttention's split-KV elements: each split's output and log-sum-exp, and the combine's
     weights and output. It also adds the next token's argmax.
 - **Round one, per sequence:** its token ids (the last generated one included), the last layer's hidden states
-  and every layer's keys and values. They are gathered from HF's cache and hashed on the GPU while serving.
+  and every layer's keys and values. They are hashed on the GPU while serving, read in place from the prompt
+  forward's output and HF's cache (only the generated positions' hidden states are gathered, one row per step).
   Nothing else runs on the request: no profiler, no timing (the `benchmark` phase times it separately).
 - **The replay** reruns the same generate under the profiler. The kernels it ran must be those the shape implies;
   otherwise the request is outside the emulator's model and the prover stops. Kernel dispatch is a function of the

@@ -2,10 +2,11 @@
 2.8.3 through transformers' own integration, which unpads a left-padded batch), with hooks that only read.
 
   serve    one generate: the tokens, and each sequence's round-one message (its token ids, its last-layer hidden
-           states and its key/value rows, as poc/r1.py lays them out) hashed in place on the GPU (poc/b3gpu.py);
-           per forward, which kernels ran (FlashAttention's grids, the GEMMs, split-K)
+           states and its key/value rows, as poc/r1.py lays them out) hashed on the GPU, read in place from the
+           prompt forward's output and HF's cache (poc/b3gpu.py)
   replay   the same generate again, keeping every interior row of the challenged columns, the round-one arrays of
-           their sequences, and the public RoPE tables
+           their sequences, and the public RoPE tables; per forward, which kernels ran (FlashAttention's grids, the
+           GEMMs, split-K), the prover's own check
 
 transformers only uses FlashAttention 2 if the package's metadata says 2.x: a FlashAttention built from source and
 put on PYTHONPATH has none, so `load` adds poc/fa2_meta (metadata only) when it is missing.
@@ -138,25 +139,36 @@ def _kernel_summary(prof_json, n_forwards):
     return out
 
 
-def _r1_tensors(g, hidden, b, pad):
-    """Sequence b's round-one message, gathered from generate's output and cache into R1's layout (one sequence at a
-    time: release the list before gathering the next)."""
-    layers = g.past_key_values.layers
-    hid = torch.cat([hidden[0][b, pad:]] + [x[b] for x in hidden[1:]]).contiguous()
-    ks = [layer.keys[b, :, pad:].transpose(0, 1).contiguous() for layer in layers]
-    vs = [layer.values[b, :, pad:].transpose(0, 1).contiguous() for layer in layers]
+def _r1_hash(model, g, hidden, b, pad, key, check=False, timing=False):
+    """Sequence b's round-one message (R1's layout) hashed on the GPU with poc/b3gpu.Stream, read in place: the prompt
+    positions' last-layer hidden states from the prompt forward's output, every layer's key and value rows from HF's
+    cache; only the generated positions' hidden states (one row per step) and the token ids are gathered.  Returns
+    (root, kernel error flag, message bytes, the stream: gpu_seconds() with timing)."""
+    from . import b3gpu
+    from .gpu import r1_dims
     ids = g.sequences[b, pad:]
-    assert hid.shape[0] == ks[0].shape[0] == ids.shape[0] - 1
-    return R1.gpu_tensors(ids, hid, ks, vs)
+    M = ids.shape[0] - 1                                  # the last generated token has no row
+    tok = torch.zeros(R1.tokens_padded(M + 1), dtype=torch.int32, device=ids.device)
+    tok[:M + 1] = ids.to(torch.int32)
+    prompt = hidden[0][b, pad:]                           # [prompt length, hidden], in place
+    gen = torch.cat([x[b] for x in hidden[1:]])           # [new - 1, hidden]
+    assert prompt.shape[0] + gen.shape[0] == M and gen.shape[0] >= 1, (prompt.shape, gen.shape, M)
+    parts = [tok, prompt, gen]
+    for layer in g.past_key_values.layers:
+        assert layer.keys.shape[2] - pad == M == layer.values.shape[2] - pad, (layer.keys.shape, pad, M)
+        parts += [layer.keys[b, :, pad:].transpose(0, 1),            # [M, kv_heads, D], strided, in place
+                  layer.values[b, :, pad:].transpose(0, 1)]
+    root, err, size, st = b3gpu.hash_parts(parts, key, check, timing)
+    assert size == R1.segments(r1_dims(model), M, True, M + 1)[1], size
+    return root, err, size, st
 
 
 def serve(model, ids, mask, new, keys, pad_id, cheat=None):
     """One generate with round one: the request as a client gets it, plus a hook that keeps each step's last-layer
     hidden state and one that checks each generated token is the argmax of its logits; then each sequence's round-one
-    message gathered from HF's cache and hashed on the GPU.  Nothing else runs on the request: no profiler (the kernels
+    message hashed on the GPU, its key and value rows read in place from HF's cache (_r1_hash).  Nothing else runs on the request: no profiler (the kernels
     are the replay's self-check, `replay`), no timing harness (`time_round1`).  keys[b]: sequence b's R1 key.  Returns
     per sequence its root, token ids and message size; the hash time; and the argmax check."""
-    from . import b3gpu
     B, P = ids.shape
     lens = mask.sum(1).tolist()
     hidden, argmax = [], []
@@ -178,18 +190,14 @@ def serve(model, ids, mask, new, keys, pad_id, cheat=None):
     for b in range(B):
         M = lens[b] + new - 1
         tok_ids = seqs[b, P - lens[b]:]                      # M + 1 ids
-        tensors = _r1_tensors(g, hidden, b, P - lens[b])
         torch.cuda.synchronize()
         t1 = time.perf_counter()
-        hsr = b3gpu.Hasher(tensors, keys[b], check=True)
-        root, err = hsr.digest()
+        root, err, size, _ = _r1_hash(model, g, hidden, b, P - lens[b], keys[b], check=True)
         torch.cuda.synchronize()
         t_hash += time.perf_counter() - t1
-        size = sum(t.numel() * t.element_size() for t in tensors)
         nbytes += size
         out.append({"root": root, "kernel_error_flag": err, "positions": M, "token_ids": M + 1, "data_bytes": size,
                     "tokens": tok_ids.cpu().tolist()})
-        del tensors, hsr
     return {"sequences": out, "generate_seconds": t_gen, "hash_seconds": t_hash, "data_bytes": nbytes,
             "every_token_is_its_logits_argmax": greedy}
 
@@ -270,9 +278,8 @@ def replay(model, ids, mask, new, columns, pad_id, cheat=None):
 
 
 def _round1(model, ids, mask, new, keys, pad_id, hash_=True):
-    """generate keeping the last-layer hidden states; with hash_, then each sequence's round-one message gathered
-    from the KV cache into R1's layout and hashed on the GPU (no bounds checks).  Returns the roots."""
-    from . import b3gpu
+    """generate keeping the last-layer hidden states; with hash_, then each sequence's round-one message hashed on the
+    GPU (_r1_hash, no device checks).  Returns the roots."""
     B, P = ids.shape
     lens = mask.sum(1).tolist()
     hidden = []
@@ -283,21 +290,15 @@ def _round1(model, ids, mask, new, keys, pad_id, hash_=True):
         h.remove()
     if not hash_:
         return None
-    roots = []
-    for b in range(B):
-        tensors = _r1_tensors(g, hidden, b, P - lens[b])
-        roots.append(b3gpu.Hasher(tensors, keys[b], check=False).digest()[0])
-        del tensors
+    roots = [_r1_hash(model, g, hidden, b, P - lens[b], keys[b])[0] for b in range(B)]
     torch.cuda.synchronize()
     return roots
 
 
 def time_round1(model, ids, mask, new, keys, pad_id, n=9, hash_repeats=20):
     """Serving-path timings, interleaved in rotating order (n rounds; medians): plain generate, generate keeping the
-    hidden states, generate + round one end to end (gather into R1's layout and hash, every sequence); and the hashes
-    alone (CUDA events) on the gathered tensors: hash_gpu_seconds is the sum over the sequences of each one's median
-    (one sequence's message alive at a time, as serving has it)."""
-    from . import b3gpu
+    hidden states, generate + round one end to end (every sequence hashed, _r1_hash); and the hash kernels alone (CUDA
+    events around each launch): hash_gpu_seconds is the sum over the sequences of each one's median."""
     from .gpu import interleaved
     roots = []
     fns = {"plain": lambda: _generate(model, ids, mask, new, pad_id),
@@ -313,21 +314,14 @@ def time_round1(model, ids, mask, new, keys, pad_id, n=9, hash_repeats=20):
         g = _generate(model, ids, mask, new, pad_id)
     finally:
         h.remove()
-    nbytes, per_seq = 0, []                                 # one sequence's message alive at a time, as serving has it
-    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    nbytes, per_seq = 0, []
     for b in range(B):
-        t = _r1_tensors(g, hidden, b, P - lens[b])
-        nbytes += sum(x.numel() * x.element_size() for x in t)
-        hs, tb = b3gpu.Hasher(t, keys[b], check=False), []
+        tb = []
         for _ in range(hash_repeats):
-            torch.cuda.synchronize()
-            e0.record()
-            hs.launch()
-            e1.record()
-            torch.cuda.synchronize()
-            tb.append(e0.elapsed_time(e1) / 1e3)
+            _, _, size, st = _r1_hash(model, g, hidden, b, P - lens[b], keys[b], timing=True)
+            tb.append(st.gpu_seconds())
+        nbytes += size
         per_seq.append(sorted(tb)[len(tb) // 2])
-        del hs, t
     t_hash = sum(per_seq)
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
     return {"generate_seconds": med["plain"], "generate_keeping_hidden_seconds": med["keep"],
