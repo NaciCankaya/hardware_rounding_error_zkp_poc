@@ -11,13 +11,19 @@
 //!  "layer0": bool,                                                           the token's layer-0 spot check: R2 is
 //!                                                                            the check's commitment (`poc::L0_GROUPS`)
 //!  "scale": c,                                                               the softmax's c, an FP32 pattern
+//!  "column": {"rows", "n_tokens", "lm_head",                                 a column of a generated batch
+//!             "fa2": {"splits", "t_max", "tile"}},                           (`poc::Column`): the forward's rows,
+//!                                                                            R1's token ids, the LM head's run,
+//!                                                                            FlashAttention's split-KV schedule
+//!                                                                            (null: the standard kernel); absent
+//!                                                                            for a prefill token
 //!  "bundle": {"rows": R, "parts": P},                                        the caps of `plan`; default `BUNDLE`
 //!  "batches": [{"layer": l,
 //!               "op": "rms" | "gate" | "up" | "down" | "silu" | "mul" | "res" | "rms1" | "q" | "k" | "v" | "o"
 //!                     | "qnorm" | "knorm" | "res1" | "score" | "qrope" | "krope" | "state" | "soft" | "norm" | "value"
-//!                     | "embed" | "final_norm" | "lm_head",                 `poc::Op::parse`; the layer of embed
-//!                                                                            is 0, of final_norm and lm_head the last
-//!               "head": h,                                                   score, state, soft, value
+//!                     | "embed" | "final_norm" | "lm_head"                  `poc::Op::parse`; the layer of embed
+//!                     | "end" | "weights" | "combine",                      is 0, of final_norm and lm_head the last
+//!               "head": h,                                                   score, state, soft, value, end
 //!               "rope": {"cos": [...], "sin": [...]},                        qrope, krope: the position's tables
 //!               "splits": s,                                                 a GEMM's split-K (`splitk.rs`): K in
 //!                                                                            s chunks; 1 if absent
@@ -102,7 +108,40 @@ pub struct Jobs {
     /// The caps of a bundle; `BUNDLE` if none.
     #[serde(default)]
     pub bundle: Option<Caps>,
+    /// A column of a generated batch (`poc::Statement::column`); none: a prefill token.
+    #[serde(default)]
+    pub column: Option<ColumnJob>,
     pub batches: Vec<Batch>,
+}
+
+/// A column of a generated batch as `poc/decode_column.py` describes it, from the batch's shape.
+#[derive(Deserialize)]
+pub struct ColumnJob {
+    /// The rows of the forward that computes the column.
+    pub rows: usize,
+    /// The token ids in R1.
+    pub n_tokens: usize,
+    /// The LM head runs on the column.
+    pub lm_head: bool,
+    /// FlashAttention's split-KV schedule; none: the standard kernel.
+    #[serde(default)]
+    pub fa2: Option<Fa2Job>,
+}
+
+/// A decode step's split-KV schedule: its splits, the batch's longest row in keys
+/// (params.seqlen_k), and the keys per tile.
+#[derive(Deserialize)]
+pub struct Fa2Job {
+    pub splits: usize,
+    pub t_max: usize,
+    pub tile: usize,
+}
+
+impl ColumnJob {
+    pub fn column(&self) -> poc::Column {
+        let kv_split = self.fa2.as_ref().map(|f| poc::KvSplit { ns: f.splits, max_keys: f.t_max, tile: f.tile });
+        poc::Column { rows: self.rows, ids: self.n_tokens, head: self.lm_head, kv_split }
+    }
 }
 
 #[derive(Deserialize)]
@@ -255,6 +294,7 @@ impl Batch {
             sin: self.rope.as_ref().map_or(vec![], |r| r.sin.clone()),
             layer0: jobs.layer0,
             splits: self.splits.unwrap_or(1),
+            column: jobs.column.as_ref().map(ColumnJob::column),
         };
         st.check()?;
         let (d, l) = (&st.dims, st.layer);
@@ -281,7 +321,7 @@ impl Batch {
         // R1 and R0: the roots are named, and the message length and the offsets of the leaves the
         // PoC reads are this crate's
         let (r1, r0) = st.flats();
-        for (tree, bytes, tokens, named) in [("R1", r1, st.tokens, &self.roots.r1), ("R0", r0, st.ctx, &self.roots.r0)] {
+        for (tree, bytes, ids, tokens, named) in [("R1", r1, st.ids(), st.tokens, &self.roots.r1), ("R0", r0, st.ctx, st.ctx, &self.roots.r0)] {
             let Some(bytes) = bytes else { continue };
             let theirs = self.layout.flat.get(tree).ok_or_else(|| Error::Statement(format!("the statement reads {tree}, the batch has no layout of it")))?;
             if named.is_none() || theirs.bytes != bytes {
@@ -291,9 +331,9 @@ impl Batch {
                 let parts: Vec<&str> = group.split('/').collect();
                 let ours = match parts.as_slice() {
                     ["tokens"] => Some(4 * leaf),
-                    ["hidden"] => Some(d.flat_hidden(tokens) + 2 * d.hidden * leaf),
+                    ["hidden"] => Some(d.flat_hidden(ids) + 2 * d.hidden * leaf),
                     [kind @ ("k" | "v"), layer, g] => match (layer.parse::<usize>(), g.parse::<usize>()) {
-                        (Ok(layer), Ok(g)) => Some(d.flat_kv_offset(tokens, layer, *kind == "v", *leaf, g)),
+                        (Ok(layer), Ok(g)) => Some(d.flat_kv_offset_of(ids, tokens, layer, *kind == "v", *leaf, g)),
                         _ => None,
                     },
                     _ => None,
