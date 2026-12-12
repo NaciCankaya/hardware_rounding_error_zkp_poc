@@ -687,12 +687,21 @@ test of the forged witness.
 | GEMM: gate, up, down, q, k, o, v, and the scores (`hidden.rs`, `air.rs`) | 10, 6, 10, 10, 6, 8, 7, 7 | all |
 | RMSNorm: both of a layer, and q's and k's norm (`rmsnorm.rs` with MUFU.RSQ) | 15, 15, 5, 5 | all |
 | state, soft, norm, value (`state.rs`, `soft.rs`, `norm.rs`, `value.rs`) | 9, 7, 7, 7 | all |
+| Decode: MUFU.LG2 (`lg2.rs`) | 414 | all |
+| Decode: split-K GEMM, `o_proj` in 2 chains and `down_proj` in 3 (`splitk.rs`) | 16, 22 | all |
+| Decode: split-KV state, soft, value at 128-key tiles; a split's end; the combine's weights and output (`splitkv.rs`, `combine.rs`) | 7, 6, 6, 8, 13, 8 | all but one soft row (below) |
 
 A gadget's rows are all the rows of its `export` test. An operation's rows are one of every
 *kind* of row of its test statement (`--kinds 1`): a kind is a setting of the selectors of the
 preprocessed schedule, the row's own and those of the row before (a chain's first row, one
 inside, its last, RMSNorm's tail row with MUFU.RSQ, padding). That is 3,735 rows of gadgets and
 158 rows of operations. No row returned another output, and none was left without a verdict.
+
+The decode circuits add 414 rows of a gadget and 86 rows of operations. No row returned another output. One row got
+no verdict in 2¼ hours: the soft circuit's row for a tile with a single key. That key's score is its own maximum,
+so the exponent's fused multiply-add, score × c − RN(score × c), cancels down to the rounding error. The solver
+could not even confirm the honest outputs there. The fused multiply-add's own check includes this cancellation
+(an addend equal to minus the rounded product), and all its rows are fixed.
 
 Most rows need no search: the values follow one from another (a constraint with one unknown, a
 lookup with a known key, a number's digits). Where they do not, the check pins intermediate
@@ -708,8 +717,12 @@ Limits, in the order of their weight:
   operations' rows are those of the test statements, whose values are ordinary numbers.
 - An operation is checked row by row. That the rows compose (every row's input is another's
   output or a committed value, under the name the schedule gives it) is by the preprocessed
-  schedule and the bus; the check of a first row takes a value that every row repeats (RMSNorm's
-  r) from the row after it.
+  schedule and the bus. The check of a first row takes a value that every row repeats (RMSNorm's
+  r) from the row after it. So does the first row of a segment, where the row before hands such a
+  value nothing: the split-KV combine's weights circuit has one segment per head row, whose
+  log-sum-exp is the same on every row and fixed on one of them (the circuit's cheat test checks
+  that row's constraint). Without this rule the check reported that column as another output on
+  the second head row's first row.
 - The openings are not checked: Plonky3's BLAKE3 circuit and `blake3_open.rs` around it (the
   chaining of compressions, the tree, the keys), nor the embedding lookup's AIR (`embed.rs`),
   which is an opening too. The final norm, the LM head and the last layer's residual add are the
