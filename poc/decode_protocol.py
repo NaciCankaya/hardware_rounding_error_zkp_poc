@@ -43,7 +43,7 @@ from . import placeholder, sampling, zk
 from . import r1 as R1
 from . import rope as RP
 from . import slices as S
-from .protocol import FA2Rows, _dump, _key, _p, _weights_pub, commit, element_witness, load, r2_getter
+from .protocol import FA2Rows, _dump, _key, _p, _weights_pub, commit, element_witness, load, r2_getter, require_weights
 
 DEFAULTS = {
     "model": "Qwen/Qwen3-4B",
@@ -256,7 +256,7 @@ class Prover:
         self.rows = pickle.load(open(os.path.join(run, "private", "rows.pkl"), "rb"))
         self.rope = np.load(os.path.join(run, "public", "rope.npz"))
         self.ck = Checkpoint(self.cfg["model"])
-        wd = config.path(self.cfg["weights_dir"])
+        wd = require_weights(self.cfg)
         self.wpub = json.load(open(os.path.join(wd, "root.json")))
         self.wtree = pickle.load(open(os.path.join(wd, "tree.pkl"), "rb"))
         self.wkey = BC.key(open(os.path.join(wd, "weights_key.bin"), "rb").read(), "W")
@@ -345,7 +345,11 @@ def challenge2(run):
         plans[f"{b}/{i}"] = {k: pl[k] for k in ("lam", "phi", "weighting", "total_work", "elements", "expected_elements",
                                                  "proven_work_fraction")}
         plans[f"{b}/{i}"].update(sampled=len(specs), column=col.describe())
-    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans})
+        if cfg["weighting"] in ("work", "combined"):      # what the column's sample bounds, given it is challenged
+            plans[f"{b}/{i}"]["skippable_work_if_column_challenged"] = sampling.skipped_work_bound(pl, cfg["evasion"])
+    c1 = load(run, "challenge1.json")                    # across the batch (sampling.request_record)
+    request = sampling.request_record(c1["population"], cfg["n_columns"], len(cfg["force_columns"]), cfg["evasion"])
+    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request})
 
 
 def kernels_differ(cfg, forwards):

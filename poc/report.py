@@ -38,7 +38,8 @@ def round1(run):
     print(f"round-one root   {r['root']}  (keyed BLAKE3; key commitment {r['key_commitment'][:16]}…)")
     print(f"sequence         {M} tokens, starting {r['first_tokens']!r}")
     print(f"committed        {_fmt_bytes(r['data_bytes'])} ({_fmt_bytes(r['data_bytes'] / M)} per token), "
-          f"{r['chunks']:,} BLAKE3 chunks, hashed in place on the GPU")
+          f"{r['chunks']:,} BLAKE3 chunks, hashed on the GPU "
+          + ("in place after the prefill" if "forward_seconds" in r else "as the prefill produced it"))   # runs from before the stream
     if t:
         print(f"timing           plain prefill {1e3 * t['forward_seconds']:.1f} ms; prefill + commitment "
               f"{1e3 * t['serve_seconds']:.1f} ms end to end (+{100 * (t['serve_seconds'] / t['forward_seconds'] - 1):.1f}%)")
@@ -54,6 +55,32 @@ def round1(run):
             if k != "in_emulator_domain":
                 print(f"                   {k:<10} {', '.join(v)}")
     return r
+
+
+def request_line(r, what="positions"):
+    """What a request's first challenge bounds (sampling.request_record)."""
+    drawn = r["challenged"] - r.get("forced", 0)
+    head = (f"across the request: {drawn:,} of {r['positions'] - r.get('forced', 0):,} {what} drawn"
+            + (f" (and {r['forced']} forced)" if r.get("forced") else ""))
+    if r["positions_for_detection"] is None:
+        return head + ", so a lie outside the forced ones is never looked at"
+    return (head + f": a lie must reach at least {r['positions_for_detection']:,} of them to be caught with probability "
+            f"{100 * (1 - r['evasion']):.0f}%, even if each is caught once challenged; in fewer it evades more often, "
+            f"however large")
+
+
+def benchmark(run):
+    """The benchmark phase's timings (public/benchmark.json): the prefill with and without round one, and the hash
+    kernels alone."""
+    t = json.load(open(os.path.join(run, "public", "benchmark.json")))
+    print(f"timing           plain prefill {1e3 * t['forward_seconds']:.1f} ms; prefill + commitment "
+          f"{1e3 * t['serve_seconds']:.1f} ms end to end (+{100 * (t['serve_seconds'] / t['forward_seconds'] - 1):.1f}%; "
+          f"medians of {t['timing_rounds']} rounds in rotating order)")
+    print(f"GPU hash alone   {1e3 * t['hash_gpu_seconds_median']:.3f} ms median, its kernels' GPU time "
+          f"({t['hash_gpu_bytes_per_second'] / 1e12:.2f} TB/s); same root with device checks: "
+          f"{t['bounds_checked_kernel_same_root']}, every round and as served: "
+          f"{t['repeat_roots_identical'] and t['same_root_as_served']}, error flag {t['kernel_error_flag']}")
+    return t
 
 
 def round2(run):
@@ -90,11 +117,8 @@ def challenge2(run):
             print(f"   work a cheater can skip with a {100 * cfg['evasion']:.0f}% chance of going undetected: "
                   f"{pl['skippable_work_if_token_challenged'] / 16e6:.2f}M block FMAs if this token is challenged "
                   f"(one token is {pl['total_work'] / 16e6:.0f}M)")
-    if "request" in c:
-        r = c["request"]
-        print(f"across the request: {r['challenged']} of {r['positions']} positions challenged, so a lie must reach at least "
-              f"{r['positions_for_detection']} positions to be caught with probability {100 * (1 - r['evasion']):.0f}%, "
-              f"even if each of them is caught once challenged; a lie in fewer positions evades more often, however large")
+    if c.get("request"):
+        print(request_line(c["request"]))
     return c
 
 

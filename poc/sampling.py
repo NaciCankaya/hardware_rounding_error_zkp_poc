@@ -119,6 +119,16 @@ def request_evasion(q, n):
     return a[n]
 
 
+def request_record(positions, challenged, forced, evasion):
+    """What a request's first challenge bounds, for challenge2.json: `challenged` positions of `positions`, of which
+    `forced` (a test aid) are always taken and the rest drawn uniformly without replacement from the others.  A lie must
+    reach at least positions_for_detection of the unforced positions to be caught with probability 1 - evasion, even
+    if each of them is caught once challenged (None: no random draw)."""
+    M, n = positions - forced, max(0, challenged - forced)
+    return {"positions": positions, "challenged": challenged, "forced": forced, "evasion": evasion,
+            "positions_for_detection": columns_for_detection(M, n, evasion) if n else None}
+
+
 def columns_for_detection(M, n, evasion):
     """The fewest of M columns a lie must reach to be caught with probability at least 1 - evasion when n columns are
     challenged and a challenged lying column always gets caught: the smallest K with C(M - K, n) / C(M, n) <= evasion

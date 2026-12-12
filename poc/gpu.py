@@ -58,6 +58,8 @@ def load(model_name):
     AttentionInterface.register(ATTN, _fa2_attention)
     tok = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16, attn_implementation=ATTN).to("cuda").eval()
+    from . import b3gpu
+    b3gpu.ext()                                          # the hasher's module, loaded with the model as a server would
     return tok, model
 
 

@@ -48,6 +48,8 @@ def load(model_name):
     tok = AutoTokenizer.from_pretrained(model_name)
     tok.padding_side = "left"
     model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16, attn_implementation="flash_attention_2")
+    from . import b3gpu
+    b3gpu.ext()                                          # the hasher's module, loaded with the model as a server would
     return tok, model.to("cuda").eval()
 
 

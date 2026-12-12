@@ -3,7 +3,7 @@ import json
 import os
 
 from . import decode_protocol as DP
-from .report import _fmt_bytes, proving  # noqa: F401  (proving: the prove job's log, the same for both protocols)
+from .report import _fmt_bytes, proving, request_line  # noqa: F401  (proving: the prove job's log, the same for both protocols)
 
 
 def _where(c):
@@ -23,7 +23,7 @@ def round1(run):
     for b, s in enumerate(r["sequences"]):
         print(f"sequence {b}       root {s['root'][:16]}… (keyed BLAKE3; key commitment {s['key_commitment'][:12]}…)  "
               f"{s['positions']:,} positions, {s['token_ids']:,} token ids, {_fmt_bytes(s['data_bytes'])}")
-    print(f"committed        {_fmt_bytes(r['data_bytes'])} in all, gathered from HF's cache and hashed on the GPU "
+    print(f"committed        {_fmt_bytes(r['data_bytes'])} in all, hashed on the GPU where it is (HF's cache, the prompt forward's output) "
           f"in {1e3 * r['hash_seconds']:.0f} ms")
     return r
 
@@ -67,6 +67,8 @@ def challenge2(run):
     for key, pl in c["plans"].items():
         print(f"column {key}: {pl['sampled']:,} of {pl['elements']:,} elements sampled ({pl['weighting']} weighting; "
               f"expected share of the column's work: {100 * pl['proven_work_fraction']:.2f}%)")
+    if c.get("request"):
+        print(request_line(c["request"], "columns (positions of all sequences)"))
     return c
 
 

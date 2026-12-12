@@ -307,9 +307,23 @@ def gpu_hash_rate(run):
     return json.load(open(b))["hash_gpu_bytes_per_second"] if os.path.exists(b) else load(run, "round1.json")["hash_gpu_bytes_per_second"]
 
 
+def require_weights(cfg):
+    """The weights directory, if the prover's own commitment is there: its tree and key, not only the public root.  A
+    clone of the repository has only the root; the tree and key stay on the machine that made them."""
+    d = config.path(cfg["weights_dir"])
+    missing = [f for f in ("root.json", "tree.pkl", "weights_key.bin") if not os.path.exists(os.path.join(d, f))]
+    if missing:
+        raise FileNotFoundError(
+            f"{d}: no {', '.join(missing)}. The prover's weights tree and key stay on the machine that made them (a "
+            f"clone has only the public root): commit the weights on this machine first (python -m poc.cli "
+            f"commit-weights RUN), which makes a new key and so a new root, or point weights_dir at a new directory")
+    return d
+
+
 def _weights_pub(cfg):
-    """The weights commitment (root, key commitment) in force when round one is committed."""
-    w = json.load(open(os.path.join(config.path(cfg["weights_dir"]), "root.json")))
+    """The weights commitment (root, key commitment) in force when round one is committed: the prover's own (checked
+    before serving, so a request is never committed to weights it cannot open)."""
+    w = json.load(open(os.path.join(require_weights(cfg), "root.json")))
     return {"root": w["root"], "key_commitment": w["key_commitment"]}
 
 
@@ -462,7 +476,7 @@ class Prover:
         self.E = Emulator(self.cfg["gpu_profile"])
         self.rope = dict(np.load(os.path.join(run, "public", "rope.npz")))
         self.ck = Checkpoint(self.cfg["model"])
-        wd = config.path(self.cfg["weights_dir"])
+        wd = require_weights(self.cfg)
         wpub = json.load(open(os.path.join(wd, "root.json")))
         self.trees = {"W": pickle.load(open(os.path.join(wd, "tree.pkl"), "rb")),
                       "R1": pickle.load(open(os.path.join(run, "private", "r1_tree.pkl"), "rb"))}
@@ -595,11 +609,9 @@ def challenge2(run):
     if cfg.get("layer0_checks"):
         rng0 = np.random.default_rng([cfg["verifier_seed"], 3])
         l0 = sorted(int(j) for j in rng0.choice(cfg["seq_len"], size=min(cfg["layer0_checks"], cfg["seq_len"]), replace=False))
-    # across the request: n of its M positions are challenged; a lie in fewer positions than this evades more often
-    # than `evasion`, however large it is in each (sampling.columns_for_detection; forced tokens not counted)
-    M, n = cfg["seq_len"], cfg["n_tokens"]
-    request = {"positions": M, "challenged": n, "evasion": cfg["evasion"],
-               "positions_for_detection": sampling.columns_for_detection(M, n, cfg["evasion"])}
+    # across the request: a lie in fewer positions than this evades more often than `evasion`, however large it is in
+    # each (sampling.request_record)
+    request = sampling.request_record(cfg["seq_len"], cfg["n_tokens"], len(cfg["force_tokens"]), cfg["evasion"])
     return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request, "layer0_tokens": l0})
 
 
