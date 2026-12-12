@@ -20,7 +20,10 @@
 //!
 //!   * e-rows, one per split with keys: the candidate lse_s of the running maximum (compared as
 //!     `state.rs` compares: ord(x) = ±(x's pattern without its sign), the candidate taken only
-//!     if strictly greater, so the first of equal ones is kept, as `max` keeps it); and
+//!     if strictly greater, so the first of equal ones is kept, as `max` keeps it; the maximum
+//!     starts below every finite value, from the pattern 0xFFFFFFFF). The candidate is the row's
+//!     FMA operand, which `fma.rs` takes only ±0 or normal: unlike `state.rs`, no check of its
+//!     own that it is finite. And
 //!     e_s = EX2((lse_s - max) · log2 e): fma(lse_s, 1, -max) (`fma.rs`, the FADD), the FP32
 //!     multiply (`fp32::eval_mul`) and EX2 (`ex2.rs`). max is a column with the same value on
 //!     every row of the head row, bound to the running maximum after the last e-row.
@@ -79,8 +82,6 @@ const ONE: u32 = 0x3F80_0000;
 pub const MAX_SPLITS: usize = 128;
 /// Wires per head row on `rmsnorm::BUS`: the leaves (below kMaxSplits ≤ 128) and the adds.
 pub const WIRES: usize = 2 * MAX_SPLITS;
-/// The largest high half of a finite FP32 pattern without its sign.
-const FINITE_HI: u64 = 0x7F7F;
 
 /// kMaxSplits: the least power of two >= NS, at least 2.
 pub fn max_splits(ns: usize) -> usize {
@@ -244,8 +245,6 @@ struct WeightsCols<T> {
     prev: Parts<T>,
     v: Parts<T>,
     cur: Parts<T>,
-    /// 0x7F7F - v.hi, one limb. **Proof helper**: v is finite.
-    finite: [T; 1],
     /// 1 iff the candidate is strictly greater, and the slack of that, 3 limbs.
     take: T,
     slack: [T; 3],
@@ -353,7 +352,6 @@ fn fill_parts<F: Field>(p: &mut Parts<F>, bits: u32) {
 fn fill_compare<F: Field>(row: &mut WeightsCols<F>, prev: u32, v: u32) -> u32 {
     fill_parts(&mut row.prev, prev);
     fill_parts(&mut row.v, v);
-    range::fill(&mut row.finite, FINITE_HI as i64 - i64::from((v >> 16) & 0x7FFF));
     let take = ord(v) > ord(prev);
     row.take = F::from_bool(take);
     let slack = if take { ord(v) - ord(prev) - 1 } else { ord(prev) - ord(v) };
@@ -468,7 +466,6 @@ where
             [p.sign.into(), checked_value::<AB>(builder, &p.lo, 16), checked_value::<AB>(builder, &p.hi, 15)]
         };
         let (prev, v, cur) = (fields(builder, &row.prev), fields(builder, &row.v), fields(builder, &row.cur));
-        range_check::<AB>(builder, k(FINITE_HI) - v[2].clone(), &row.finite, 16);
         let mag = |f: &Fields<AB::Expr>| f[2].clone() * k(1 << 16) + f[1].clone();
         let ord = |f: &Fields<AB::Expr>| (AB::Expr::ONE - f[0].clone() * AB::Expr::TWO) * mag(f);
         let pattern = |f: &Fields<AB::Expr>| f[0].clone() * k(1 << 31) + mag(f);
@@ -695,5 +692,356 @@ where
             BUS.send(builder, [s.o_stream.into(), AB::Expr::from(s.o_at) + k(i as u64), half], Count::bounded(s.active.into(), 1));
         }
         BUS.send(builder, [AB::Expr::ZERO, s.out_at.into(), out], Count::bounded(s.last.into(), 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+
+    use std::collections::BTreeSet;
+
+    use p3_field::PrimeCharacteristicRing;
+
+    use super::*;
+    use crate::faults::{breaks, f, limbs};
+    use crate::stark::Val;
+
+    // ------------------------------------------------------------ the weights
+
+    /// One head row of 5 splits, 4 with keys: e-rows 0..4 (with the tree's adds on rows 0, 1
+    /// and 2), the l-row 4, s-rows 5..9; row 9 is the first padding row.
+    const LSE: [f32; 4] = [1.0, 3.0, -2.0, 2.5];
+    const L: usize = 4;
+    const PAD: usize = 9;
+    /// The maximum before a head row's first e-row.
+    const START: u32 = u32::MAX;
+
+    fn air() -> CombineWeightsAir {
+        CombineWeightsAir { rows: vec![HeadRow { splits: 5, filled: 4 }] }
+    }
+
+    fn honest_of(lse: [f32; 4]) -> RowMajorMatrix<Val> {
+        let t = air().trace(&[lse.map(f32::to_bits).to_vec()]).unwrap().0;
+        assert!(breaks(&air(), &t).nothing());
+        t
+    }
+
+    fn row(t: &mut RowMajorMatrix<Val>, r: usize) -> &mut WeightsCols<Val> {
+        view_mut(&mut t.values[r * NUM_WEIGHTS_COLS..(r + 1) * NUM_WEIGHTS_COLS])
+    }
+
+    /// (sign, low half, high half without the sign) of a pattern.
+    fn fields(bits: u32) -> [Val; 3] {
+        [f(u64::from(bits >> 31)), f(u64::from(bits & 0xFFFF)), f(u64::from((bits >> 16) & 0x7FFF))]
+    }
+
+    fn fields_of(x: f32) -> [Val; 3] {
+        fields(x.to_bits())
+    }
+
+    /// The pattern of fields that are a pattern's.
+    fn bits_of(x: [Val; 3]) -> u32 {
+        let [s, lo, hi] = x.map(|v| v.as_canonical_u64());
+        assert!(s < 2 && lo < 1 << 16 && hi < 1 << 15);
+        (s << 31 | hi << 16 | lo) as u32
+    }
+
+    fn set(p: &mut Parts<Val>, x: [Val; 3]) {
+        (p.sign, p.lo[0], p.hi[0]) = (x[0], x[1], x[2]);
+    }
+
+    /// ord of fields, as the constraints compute it.
+    fn ord_of(x: [Val; 3]) -> Val {
+        (Val::ONE - x[0].double()) * (x[2] * f(1 << 16) + x[1])
+    }
+
+    /// Fills a row's comparison from what a prover claims (`state.rs`'s test): the maximum before
+    /// the row, the candidate and `take`. Returns the maximum after the row.
+    fn claim(row: &mut WeightsCols<Val>, prev: [Val; 3], v: [Val; 3], take: Val) -> [Val; 3] {
+        set(&mut row.prev, prev);
+        set(&mut row.v, v);
+        row.take = take;
+        let gap = ord_of(v) - ord_of(prev);
+        row.slack = limbs((gap - Val::ONE) * take - gap * (Val::ONE - take));
+        let cur = core::array::from_fn(|i| prev[i] + (v[i] - prev[i]) * take);
+        set(&mut row.cur, cur);
+        cur
+    }
+
+    /// The candidates with the `take` an honest prover has for each, from the maximum `start`.
+    fn takes(start: u32, candidates: &[f32]) -> Vec<([Val; 3], Val)> {
+        let mut cur = start;
+        let mut out = vec![];
+        for v in candidates.iter().map(|v| v.to_bits()) {
+            let take = ord(v) > ord(cur);
+            out.push((fields(v), Val::from_bool(take)));
+            if take {
+                cur = v;
+            }
+        }
+        out
+    }
+
+    /// What a prover gives the head row's rows; `None`: honest on what the rows before give.
+    #[derive(Clone, Default)]
+    struct Claim {
+        /// The LSEs (the e-rows' candidates and the FMAs' operands).
+        lse: Option<[f32; 4]>,
+        /// The comparison: the e-rows' (candidate fields, take), from the start or from a row
+        /// with its own maximum before it; another low half of the maximum after a row.
+        takes: Option<Vec<([Val; 3], Val)>>,
+        restart: Option<(usize, [Val; 3])>,
+        cur_lo: Option<(usize, Val)>,
+        /// The max column on every row, or from a row on; logsum on every row, or before a row.
+        max: Option<u32>,
+        max_from: Option<(usize, u32)>,
+        logsum: Option<u32>,
+        logsum_until: Option<(usize, u32)>,
+        /// A row's FMA, product, EX2, LG2 or add on these operands.
+        fma: Option<(usize, (u32, u32, u32))>,
+        mul: Option<(usize, (u32, u32))>,
+        ex2: Option<(usize, u32)>,
+        lg2: Option<(usize, u32)>,
+        add: Option<(usize, (u32, u32))>,
+    }
+
+    /// Fills the head row's rows 0..9 from the claim, every gadget on the results before it.
+    fn fill(t: &mut RowMajorMatrix<Val>, c: &Claim) {
+        let lse = c.lse.unwrap_or(LSE);
+        let b = lse.map(f32::to_bits);
+        let at = |o: Option<(usize, (u32, u32, u32))>, r: usize| o.filter(|x| x.0 == r).map(|x| x.1);
+        // the comparison on the e-rows
+        let rows = c.takes.clone().unwrap_or_else(|| takes(START, &lse));
+        let mut cur = fields(START);
+        for (i, &(v, take)) in rows.iter().enumerate() {
+            let prev = c.restart.filter(|x| x.0 == i).map_or(cur, |x| x.1);
+            cur = claim(row(t, i), prev, v, take);
+            if let Some((_, lo)) = c.cur_lo.filter(|x| x.0 == i) {
+                row(t, i).cur.lo[0] = lo;
+                cur[1] = lo;
+            }
+        }
+        let max = c.max.unwrap_or(bits_of(cur));
+        // e-rows: e_s, then the tree
+        let mut e = [0u32; 4];
+        for i in 0..4 {
+            let r = row(t, i);
+            let (fa, fb, fc) = at(c.fma, i).unwrap_or((b[i], ONE, max ^ 1 << 31));
+            let y = fma::fill(&mut r.fma, fa, fb, fc).unwrap();
+            let (ma, mb) = c.mul.filter(|x| x.0 == i).map_or((y, LOG2E), |x| x.1);
+            let x = fp32::fill_mul(&mut r.mul, ma, mb).unwrap();
+            e[i] = ex2::fill(&mut r.ex2, c.ex2.filter(|x| x.0 == i).map_or(x, |x| x.1)).unwrap();
+        }
+        let five = tree(5, 4);
+        let mut wires: HashMap<usize, u32> = e.iter().copied().enumerate().collect();
+        for r in 0..PAD {
+            let (aa, ab) = match (c.add.filter(|x| x.0 == r), five.adds.get(r)) {
+                (Some((_, ops)), _) => ops,
+                (None, Some(&[a, b, _])) => (wires[&a], wires[&b]),
+                (None, None) => (0, 0),
+            };
+            let out = fp32::fill_add(&mut row(t, r).add, aa, ab).unwrap();
+            if let Some(&[_, _, o]) = five.adds.get(r) {
+                wires.insert(o, out);
+            }
+        }
+        // LG2 of the sum on the l-row, of 1.0 elsewhere; logsum
+        let mut lg = 0;
+        for r in 0..PAD {
+            let x = c.lg2.filter(|x| x.0 == r).map_or(if r == L { wires[&five.root] } else { ONE }, |x| x.1);
+            let y = lg2::fill(&mut row(t, r).lg2, x).unwrap();
+            if r == L {
+                lg = y;
+            }
+        }
+        let (fa, fb, fc) = at(c.fma, L).unwrap_or((lg, LN2, max));
+        let logsum = c.logsum.unwrap_or_else(|| fma::fill(&mut row(t, L).fma, fa, fb, fc).unwrap());
+        if c.logsum.is_some() {
+            fma::fill(&mut row(t, L).fma, fa, fb, fc).unwrap();
+        }
+        // s-rows: the weights
+        for s in 0..4 {
+            let r = row(t, L + 1 + s);
+            let y = fma::fill(&mut r.fma, b[s], ONE, logsum ^ 1 << 31).unwrap();
+            let x = fp32::fill_mul(&mut r.mul, y, LOG2E).unwrap();
+            let w = ex2::fill(&mut r.ex2, x).unwrap();
+            (r.w_lo[0], r.w_hi[0]) = (Val::from_u32(w & 0xFFFF), Val::from_u32(w >> 16));
+        }
+        for r in 0..PAD {
+            let x = row(t, r);
+            x.max = Val::from_u32(c.max_from.filter(|m| r >= m.0).map_or(max, |m| m.1));
+            x.logsum = Val::from_u32(c.logsum_until.filter(|m| r < m.0).map_or(logsum, |m| m.1));
+        }
+    }
+
+    #[test]
+    fn every_weights_constraint_is_needed() {
+        let air = air();
+        let (zero, one, two) = (Val::ZERO, Val::ONE, Val::TWO);
+        let b = f32::to_bits;
+        let mut hit = BTreeSet::new();
+        let honest = honest_of(LSE);
+        let mut t = honest.clone();
+        fill(&mut t, &Claim::default());
+        assert_eq!(t, honest);
+        let tried = |c: &Claim| {
+            let mut t = honest_of(c.lse.unwrap_or(LSE));
+            fill(&mut t, c);
+            assert_ne!(t, honest_of(c.lse.unwrap_or(LSE)));
+            t
+        };
+        let mut cheat = |at: usize, c: Claim| {
+            hit.insert(breaks(&air, &tried(&c)).one_constraint(at));
+        };
+
+        // --- the running maximum (the witnesses of `state.rs`)
+        // sign = 1/2 for the candidate 3.0, with 2^14 less in its high half: the same pattern
+        // (the FMA's operand and the halves sent are 3.0's), but ord = 0, so the maximum passes
+        // it by and is 2.5
+        let hidden = [two.inverse(), zero, f(0x4040 - 0x4000)];
+        assert_eq!(hidden[0] * f(1 << 31) + hidden[2] * f(1 << 16), f(u64::from(b(3.0))));
+        cheat(1, Claim { takes: Some(vec![(fields_of(1.0), one), (hidden, zero), (fields_of(-2.0), zero), (fields_of(2.5), one)]), ..Claim::default() });
+        // from other low and high halves than the start's (still below every candidate)
+        for start in [0xFFFF_1234u32, 0xFFFE_FFFF] {
+            cheat(0, Claim { restart: Some((0, fields(start))), ..Claim::default() });
+        }
+        // the second row from another maximum than the first row's: one unit more
+        cheat(0, Claim { restart: Some((1, fields(b(1.0) + 1))), ..Claim::default() });
+        // take = 2 on 1.5 after 1.0: the maximum after it is 2·1.5 - 1.0 in every field, 2.0
+        let lse = [1.0, 1.5, -2.0, 2.5];
+        cheat(1, Claim { lse: Some(lse), takes: Some(vec![(fields_of(1.0), one), (fields_of(1.5), two), (fields_of(-2.0), zero), (fields_of(2.5), one)]), ..Claim::default() });
+        // a candidate that is not taken, 6 units below the maximum, becomes the maximum after
+        // its row all the same (its low half; the other fields are equal)
+        let near = [f32::from_bits(0x4040_0009), f32::from_bits(0x4040_0003), -2.0, 2.5];
+        cheat(1, Claim { lse: Some(near), cur_lo: Some((1, f(3))), ..Claim::default() });
+        // the max column another value than the maximum after the last e-row
+        cheat(3, Claim { max: Some(b(2.75)), ..Claim::default() });
+        // max from the s-rows on, logsum on the e-rows: another value (unused there)
+        cheat(L, Claim { max_from: Some((L + 1, b(2.75))), ..Claim::default() });
+        cheat(L - 1, Claim { logsum_until: Some((L, b(2.75))), ..Claim::default() });
+
+        // --- the gadgets' operands
+        let max = b(3.0);
+        // an e-row's FMA on another LSE than its candidate, by another factor than 1, with
+        // another addend than -max; the l-row's with another addend than max
+        cheat(2, Claim { fma: Some((2, (b(-1.5), ONE, max ^ 1 << 31))), ..Claim::default() });
+        cheat(2, Claim { fma: Some((2, (b(-2.0), b(2.0), max ^ 1 << 31))), ..Claim::default() });
+        cheat(2, Claim { fma: Some((2, (b(-2.0), ONE, (max + 1) ^ 1 << 31))), ..Claim::default() });
+        let w = combine_weights(&LSE.map(f32::to_bits), 5).unwrap();
+        let lg = lg2::lg2(w.total).unwrap();
+        cheat(L, Claim { fma: Some((L, (lg, LN2, max + 1))), ..Claim::default() });
+        // logsum another value than the l-row's FMA gives (the weights fitted to it)
+        cheat(L, Claim { logsum: Some(w.logsum + 1), ..Claim::default() });
+        // the product of another value than the FMA's, by another constant than log2 e; EX2 of
+        // another value than the product
+        cheat(2, Claim { mul: Some((2, (b(-7.0), LOG2E))), ..Claim::default() });
+        let y = fma::fma(b(-2.0), ONE, max ^ 1 << 31).unwrap();
+        cheat(2, Claim { mul: Some((2, (y, b(2.0)))), ..Claim::default() });
+        cheat(2, Claim { ex2: Some((2, b(-0.25))), ..Claim::default() });
+        // the add of a row without one on operands that are not zeros (its sum goes nowhere)
+        cheat(3, Claim { add: Some((3, (b(1.0), 0))), ..Claim::default() });
+        cheat(3, Claim { add: Some((3, (0, b(1.0)))), ..Claim::default() });
+        // LG2 of another value than 1.0 off the l-row (its result goes nowhere)
+        cheat(2, Claim { lg2: Some((2, b(2.0))), ..Claim::default() });
+        // the halves of a weight: another value
+        let s = L + 2;
+        let mut t = honest.clone();
+        let (lo, hi) = (row(&mut t, s).w_lo[0], row(&mut t, s).w_hi[0]);
+        row(&mut t, s).w_hi[0] = hi + one;
+        hit.insert(breaks(&air, &t).one_constraint(s));
+
+        // --- range checks
+        // a weight's halves: 2^16 more in the low one with one less in the high one; a low
+        // half one off with the high half the field element that fits
+        let mut t = honest.clone();
+        (row(&mut t, s).w_lo[0], row(&mut t, s).w_hi[0]) = (lo + f(1 << 16), hi - one);
+        breaks(&air, &t).one_range_check(s, 1);
+        let mut t = honest.clone();
+        (row(&mut t, s).w_lo[0], row(&mut t, s).w_hi[0]) = (lo + one, hi - f(1 << 16).inverse());
+        breaks(&air, &t).one_range_check(s, 1);
+        // -2.0 with 2^16 more in its low half and one less in the high one (same pattern, same
+        // ord); 2.5 as the sign bit with the high half 0x4020 - 2^15 (same pattern and halves
+        // sent, ord 0x3FE00000, still not taken)
+        let mut rows = takes(START, &LSE);
+        rows[2].0 = [one, f(1 << 16), f(0x4000 - 1)];
+        breaks(&air, &tried(&Claim { takes: Some(rows), ..Claim::default() })).one_range_check(2, 1);
+        let mut rows = takes(START, &LSE);
+        rows[3].0 = [one, zero, f(0x4020) - f(0x8000)];
+        breaks(&air, &tried(&Claim { takes: Some(rows), ..Claim::default() })).one_range_check(3, 2);
+        // -2.0 taken after 3.0: the maximum is then 2.5, and the slack of the comparison negative
+        let rows = vec![(fields_of(1.0), one), (fields_of(3.0), one), (fields_of(-2.0), one), (fields_of(2.5), one)];
+        breaks(&air, &tried(&Claim { takes: Some(rows), ..Claim::default() })).one_range_check(2, 1);
+        let _ = PAD;
+
+        // 21 constraints, each broken alone by a witness above, and 5 range checks. Implied:
+        // the start's sign bit (from the sign 0 the maximum would start at the NaN 0x7FFFFFFF,
+        // above every candidate, and stay there: the FMAs that read it take no NaN).
+        assert_eq!(hit.len(), 21, "{hit:?}");
+    }
+
+    // ------------------------------------------------------------ the outputs
+
+    /// Two head rows: head 1 with 3 splits (rows 0..6, chains of d = 0 and 1), head 4 with one
+    /// (rows 6..8); row 8 is the first padding row.
+    const DIM: usize = 2;
+    const W3: [f32; 3] = [0.25, 0.5, 0.125];
+    const O3: [[f32; DIM]; 3] = [[1.5, -2.0], [0.75, 3.0], [-4.0, 0.5]];
+
+    fn out_air() -> CombineOutAir {
+        CombineOutAir { rows: vec![OutRow { head: 1, filled: 3 }, OutRow { head: 4, filled: 1 }], dim: DIM }
+    }
+
+    fn out_inputs() -> Vec<(Vec<u32>, Vec<Vec<u32>>)> {
+        let b = f32::to_bits;
+        vec![(W3.map(b).to_vec(), O3.iter().map(|o| o.map(b).to_vec()).collect()), (vec![b(1.0)], vec![vec![b(-0.5), b(2.0)]])]
+    }
+
+    fn out_honest() -> RowMajorMatrix<Val> {
+        let t = out_air().trace(&out_inputs()).unwrap().0;
+        assert!(breaks(&out_air(), &t).nothing());
+        t
+    }
+
+    fn out_row(t: &mut RowMajorMatrix<Val>, r: usize) -> &mut OutCols<Val> {
+        view_mut(&mut t.values[r * NUM_OUT_COLS..(r + 1) * NUM_OUT_COLS])
+    }
+
+    /// Refills head 1's chain of d = 0 (rows 0..3) from row `from` on, starting from `acc`.
+    fn chain_from(t: &mut RowMajorMatrix<Val>, from: usize, acc: u32) {
+        let mut acc = acc;
+        for s in from..3 {
+            let r = out_row(t, s);
+            acc = fma::fill(&mut r.fma, W3[s].to_bits(), O3[s][0].to_bits(), acc).unwrap();
+            epilogue::fill(&mut r.cast, acc);
+        }
+    }
+
+    #[test]
+    fn every_out_constraint_is_needed() {
+        let air = out_air();
+        let b = f32::to_bits;
+        let mut hit = BTreeSet::new();
+        let mut t = out_honest();
+        chain_from(&mut t, 0, 0);
+        assert_eq!(t, out_honest());
+        // a chain from another value than +0; a row from another value than the row before's
+        let mut t = out_honest();
+        chain_from(&mut t, 0, b(1.0));
+        hit.insert(breaks(&air, &t).one_constraint(0));
+        let mut t = out_honest();
+        chain_from(&mut t, 1, b(1.0));
+        hit.insert(breaks(&air, &t).one_constraint(0));
+        // a padding row's FMA on operands that are not zeros (its result is not sent)
+        for (a, x, c) in [(b(1.0), 0, 0), (0, b(1.0), 0), (0, 0, b(1.0))] {
+            let mut t = out_honest();
+            let r = out_row(&mut t, 8);
+            let y = fma::fill(&mut r.fma, a, x, c).unwrap();
+            epilogue::fill(&mut r.cast, y);
+            hit.insert(breaks(&air, &t).one_constraint(8));
+        }
+        // 4 constraints, each broken alone by a witness above (the first and the last witness
+        // break the same one: +0 on a chain's first row and on padding)
+        assert_eq!(hit.len(), 4, "{hit:?}");
     }
 }
