@@ -323,6 +323,7 @@ fn constraints_and_tampering() {
                 Op::End(h, e) => Op::End(*h, e.iter().map(|n| n ^ 1).collect()),
                 Op::Weights(e) => Op::Weights(e.iter().map(|n| n ^ 1).collect()),
                 Op::Combine(e) => Op::Combine(e.iter().map(|n| n ^ 1).collect()),
+                Op::Argmax => Op::Argmax,
             },
             ..st.clone()
         });
@@ -443,8 +444,8 @@ fn export() {
             // not among `ops`: the BLAKE3 rows of the embedding lookup are an opening's
             Op::FinalNorm => all(poc_zk::rmsnorm::STREAM_Y),
             Op::LmHead(e) => all(1 + e.len()),
-            // a split-KV column's (`tests/decode.rs`)
-            Op::Embed | Op::End(..) | Op::Weights(_) | Op::Combine(_) => continue,
+            // a decode column's (`tests/decode.rs`)
+            Op::Embed | Op::End(..) | Op::Weights(_) | Op::Combine(_) | Op::Argmax => continue,
         };
         poc_zk::export::export_trace(&format!("op_{i:02}_{}", op.name()), &air, &trace, "commitment data words", &streams, ranges.as_deref());
     }
@@ -731,6 +732,7 @@ fn poc_name(op: &Op) -> &'static str {
         Op::End(..) => "end",
         Op::Weights(_) => "weights",
         Op::Combine(_) => "combine",
+        Op::Argmax => "argmax",
     }
 }
 

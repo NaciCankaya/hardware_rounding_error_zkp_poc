@@ -22,12 +22,14 @@
 //!               "op": "rms" | "gate" | "up" | "down" | "silu" | "mul" | "res" | "rms1" | "q" | "k" | "v" | "o"
 //!                     | "qnorm" | "knorm" | "res1" | "score" | "qrope" | "krope" | "state" | "soft" | "norm" | "value"
 //!                     | "embed" | "final_norm" | "lm_head"                  `poc::Op::parse`; the layer of embed
-//!                     | "end" | "weights" | "combine",                      is 0, of final_norm and lm_head the last
+//!                     | "end" | "weights" | "combine" | "argmax",           is 0, of final_norm, lm_head and argmax
+//!                                                                            the last
 //!               "head": h,                                                   score, state, soft, value, end
 //!               "rope": {"cos": [...], "sin": [...]},                        qrope, krope: the position's tables
 //!               "splits": s,                                                 a GEMM's split-K (`splitk.rs`): K in
 //!                                                                            s chunks; 1 if absent
-//!               "elements": [...],                                           none for rms, rms1, embed, final_norm
+//!               "elements": [...],                                           none for rms, rms1, embed, final_norm,
+//!                                                                            argmax
 //!               "challenge": [...],                                          verify: the challenged elements, if more
 //!               "absent": bool,                                              verify: the prover gave no proof of it
 //!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them

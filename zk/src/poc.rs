@@ -51,6 +51,13 @@
 //!                          `splitkv.rs`, `combine.rs`
 //! ```
 //!
+//! and in a column the LM head runs on (`Column::head`), the next token:
+//!
+//! ```text
+//! Argmax       tokens[t + 1] = first index of the maximum of logits    ("argmax",)
+//!                          `argmax.rs`; the token id of the next position in R1; the last layer's
+//! ```
+//!
 //! Statement: for public roots and key commitments of W and R2 (the challenged token's),
 //! a layer, an operation and its elements, there are keys, tensors and paths such that the
 //! relation holds on the committed values. The tensors of R2 hang under the token's root
@@ -89,8 +96,11 @@
 //! `decode_column.r2_groups` extends it). A GEMM's split-K (`Statement::splits`) is the
 //! measured table's for the forward's rows.
 //!
-//! Not covered: RMSNorm's sum for fewer than 16 rows and QK-norm's for fewer than 16 head
-//! rows (PyTorch then reduces with another tree).
+//! RMSNorm's sum over fewer than 16 tensor rows (the forward's rows, times the heads for
+//! QK-norm) takes another reduction tree in PyTorch: a column's Rms, Rms1, FinalNorm and QkNorm
+//! then run `rmsnorm_tree.rs`'s AIR for that row count (`Statement::small_tree`), which the
+//! column's public rows give. From 16 rows on, and for every prefill token, they run
+//! `rmsnorm.rs`'s; a prefill token of fewer than 16 tokens is out of scope.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -101,6 +111,7 @@ use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
 use serde::Deserialize;
 
+use crate::argmax::{self, ArgmaxAir};
 use crate::b3tree::{Compression, Cv, Message, cv_of};
 use crate::bf16_add::{self, Bf16AddCols};
 use crate::b3tree::{BLOCK_BYTES, CHUNK_BYTES};
@@ -113,7 +124,8 @@ use crate::epilogue::{self, EpilogueCols, fp32_to_bf16_rne};
 use crate::fp32::{self, MulCols};
 use crate::hidden::{self, BUS, HiddenKWalkAir, MIN_HEIGHT, Shape};
 use crate::norm::{self, NormAir};
-use crate::rmsnorm::{self, HiddenRmsNormAir, STREAM_W, STREAM_X, STREAM_Y};
+use crate::rmsnorm::{self, HiddenRmsNormAir, RmsNormWitness, STREAM_W, STREAM_X, STREAM_Y};
+use crate::rmsnorm_tree::{self, RmsNormTreeAir};
 use crate::rope::{self, RopeAir, RopeRow};
 use crate::silu::silu;
 use crate::soft::{self, SoftAir};
@@ -128,7 +140,8 @@ use crate::value::{self, Block, STREAM_R0, STREAM_R1, ValueAir};
 const CHUNK_VALUES: usize = 512;
 
 /// RMSNorm's sum is one warp's tree (`rmsnorm.rs`) from this many tokens on: PyTorch's
-/// reduce_kernel then has blocks of 16 rows of 32 threads.
+/// reduce_kernel then has blocks of 16 rows of 32 threads. Below, a block's threads per row
+/// depend on the rows (`rmsnorm_tree.rs`).
 pub const RMS_MIN_TOKENS: usize = 16;
 
 /// The model's shapes (`slices.Dims`), and where the key and value rows are committed.
@@ -568,6 +581,9 @@ pub enum Op {
     /// ("fa2_combine", l, head): a head row's outputs, its splits' o under their weights
     /// (`combine::CombineOutAir`); a split-KV column's.
     Combine(Vec<usize>),
+    /// ("argmax",): the next position's token id in R1, the first index of the maximum of the
+    /// column's logits (`argmax::ArgmaxAir`); a column's where the LM head runs.
+    Argmax,
 }
 
 impl Op {
@@ -605,6 +621,7 @@ impl Op {
             "embed" if elements.is_empty() => Self::Embed,
             "final_norm" if elements.is_empty() => Self::FinalNorm,
             "lm_head" => Self::LmHead(elements),
+            "argmax" if elements.is_empty() => Self::Argmax,
             _ => return Err(Error::Statement(format!("no operation {name} on elements {elements:?}"))),
         })
     }
@@ -640,12 +657,13 @@ impl Op {
             Self::End(..) => "end",
             Self::Weights(_) => "weights",
             Self::Combine(_) => "combine",
+            Self::Argmax => "argmax",
         }
     }
 
     pub fn elements(&self) -> &[usize] {
         match self {
-            Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm => &[],
+            Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax => &[],
             Self::Gemm(_, e) | Self::Silu(e) | Self::Mul(e) | Self::Res(e) | Self::Res1(e) | Self::QkNorm(_, e) | Self::GemmV(e) | Self::Score(_, e) | Self::Rope(_, e) | Self::State(_, e) | Self::Soft(_, e) | Self::Norm(e) | Self::Value(_, e) | Self::LmHead(e) => e,
             Self::End(_, e) | Self::Weights(e) | Self::Combine(e) => e,
         }
@@ -675,12 +693,13 @@ impl Op {
             Self::End(h, _) => Self::End(*h, elements),
             Self::Weights(_) => Self::Weights(elements),
             Self::Combine(_) => Self::Combine(elements),
+            Self::Argmax => Self::Argmax,
         }
     }
 
     /// The operation has no elements: one whole row.
     pub fn whole(&self) -> bool {
-        matches!(self, Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm)
+        matches!(self, Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax)
     }
 }
 
@@ -1034,7 +1053,7 @@ impl Statement {
             Op::Soft(_, e) => (e, self.token + 1),
             Op::Norm(e) => (e, d.heads),
             Op::Value(_, e) => (e, (self.token + 1).div_ceil(norm::BLOCK)),
-            Op::Embed | Op::FinalNorm => (&[], 0),
+            Op::Embed | Op::FinalNorm | Op::Argmax => (&[], 0),
             Op::LmHead(e) => (e, d.vocab),
             Op::End(_, e) => (e, self.schedule().map_or(0, |s| splitkv::filled(&s))),
             Op::Weights(e) | Op::Combine(e) => (e, d.heads),
@@ -1088,18 +1107,58 @@ impl Statement {
     /// The operation reads or writes R1 at the token's position, or the key and value rows of
     /// positions up to it.
     fn reads_r1(&self) -> bool {
-        self.reads_kv() || self.last_res() || matches!(self.op, Op::Embed | Op::FinalNorm)
+        self.reads_kv() || self.last_res() || matches!(self.op, Op::Embed | Op::FinalNorm | Op::Argmax)
     }
 
     /// The layer an operation of none takes: layer 0's for the embedding, the last one's for
-    /// the final norm and the LM head; any of the model's for the others.
+    /// the final norm, the LM head and the next token; any of the model's for the others.
     fn layer_ok(&self) -> bool {
         self.layer < self.dims.layers
             && match self.op {
                 Op::Embed => self.layer == 0,
-                Op::FinalNorm | Op::LmHead(_) => self.layer + 1 == self.dims.layers,
+                Op::FinalNorm | Op::LmHead(_) | Op::Argmax => self.layer + 1 == self.dims.layers,
                 _ => true,
             }
+    }
+
+    /// The rows of the tensor of which an RMSNorm statement normalises one row: the forward's
+    /// rows, times the heads for QK-norm (each token has a row per head); none for another
+    /// operation.
+    pub fn norm_rows(&self) -> Option<usize> {
+        match &self.op {
+            Op::Rms | Op::Rms1 | Op::FinalNorm => Some(self.rows()),
+            Op::QkNorm(qk, _) => Some(self.rows() * qk.heads(&self.dims)),
+            _ => None,
+        }
+    }
+
+    /// The tensor rows of a column's RMSNorm over fewer than 16 of them, whose sum PyTorch
+    /// reduces with the tree of `rmsnorm_tree.rs` for that row count; none: `rmsnorm.rs`'s tree,
+    /// from 16 rows on and for every prefill token. From the column's rows, which are public.
+    pub fn small_tree(&self) -> Option<usize> {
+        self.column.and(self.norm_rows()).filter(|&rows| rows < RMS_MIN_TOKENS)
+    }
+
+    /// The witness of an RMSNorm row of x and w on the statement's tree (`small_tree`).
+    fn rms_trace(&self, x: &[u16], w: &[u16]) -> Result<RmsNormWitness<Val>, OutOfScope> {
+        match self.small_tree() {
+            Some(rows) => rmsnorm_tree::trace(x, w, rows),
+            None => rmsnorm::trace(x, w),
+        }
+    }
+
+    /// RMSNorm's AIR for a row of h values on the statement's tree (`small_tree`).
+    fn rms_air(&self, h: usize) -> Result<PocAir, OutOfScope> {
+        Ok(match self.small_tree() {
+            Some(rows) => PocAir::RmsTree(RmsNormTreeAir::new(h, rows)?),
+            None => PocAir::Rms(HiddenRmsNormAir::new(h)?),
+        })
+    }
+
+    /// The index in R1, as a BF16 value, of the low half of the next position's token id: the
+    /// token the column's logits choose (`Op::Argmax`).
+    pub fn next_id_value(&self) -> usize {
+        2 * (self.leaf() + 1)
     }
 
     pub fn check(&self) -> Result<(), Error> {
@@ -1113,9 +1172,13 @@ impl Statement {
             if c.kv_split.is_some() && self.schedule().is_none() {
                 return Err(Error::Statement(format!("a split-KV schedule {:?} for a row of {} keys", c.kv_split.unwrap(), self.token + 1)));
             }
-            if matches!(self.op, Op::LmHead(_)) && !c.head {
-                return Err(Error::Statement("the LM head of a column it does not run on".into()));
+            if matches!(self.op, Op::LmHead(_) | Op::Argmax) && !c.head {
+                return Err(Error::Statement(format!("{} of a column the LM head does not run on", self.op.name())));
             }
+        }
+        // the next token of a prefill token is the request's, not its logits' argmax
+        if self.op == Op::Argmax && (self.column.is_none() || self.leaf() + 1 >= self.ids()) {
+            return Err(Error::Statement(format!("the next token of position {} with {} token ids in R1, column {}", self.token, self.ids(), self.column.is_some())));
         }
         // FlashAttention's split-KV kernel ends each split and combines them; the standard one
         // normalises the head row
@@ -1167,21 +1230,26 @@ impl Statement {
                 Shape::new(self.dims.head_dim, 1, e.len())?;
             }
             Op::State(h, _) | Op::Soft(h, _) | Op::Value(h, _) | Op::End(h, _) if *h >= self.dims.heads => return Err(Error::Statement(format!("head {h} of {}", self.dims.heads))),
-            Op::Rms | Op::Rms1 | Op::FinalNorm if self.rows() < RMS_MIN_TOKENS => {
+            // fewer than 16 rows: a column's tree for them (`small_tree`); a prefill token's is out
+            // of scope
+            Op::Rms | Op::Rms1 | Op::FinalNorm if self.rows() < RMS_MIN_TOKENS && self.column.is_none() => {
                 return Err(Error::OutOfScope(format!("RMSNorm's sum over {} rows takes another reduction tree", self.rows())));
             }
             Op::Rms | Op::Rms1 | Op::FinalNorm => {
-                HiddenRmsNormAir::new(self.dims.hidden)?;
+                self.rms_air(self.dims.hidden)?;
             }
             Op::QkNorm(qk, e) => {
                 if e.len() != 1 {
                     return Err(Error::Statement(format!("QK-norm takes one head row per statement, not {}", e.len())));
                 }
                 let rows = self.rows() * qk.heads(&self.dims);
-                if rows < RMS_MIN_TOKENS {
+                if rows < RMS_MIN_TOKENS && self.column.is_none() {
                     return Err(Error::OutOfScope(format!("QK-norm's sum over {rows} head rows takes another reduction tree")));
                 }
-                HiddenRmsNormAir::new(self.dims.head_dim)?;
+                self.rms_air(self.dims.head_dim)?;
+            }
+            Op::Argmax => {
+                ArgmaxAir::new(d.vocab)?;
             }
             _ => {}
         }
@@ -1271,7 +1339,8 @@ impl Statement {
     /// Streams of `hidden::BUS`. Rms, FinalNorm: `rmsnorm`'s. Gemm and LmHead with N outputs:
     /// 0 = x, 1 + c = weight row c, 1 + N = the outputs. Score with N keys: 0 = the query row,
     /// 1 + c = key row c, 1 + N = the scores' halves. Embed: `embed::ID_STREAM` = the token id's
-    /// halves, `ROW_STREAM` = the row's words. The others: the inputs, then the output.
+    /// halves, `ROW_STREAM` = the row's words. Argmax: `argmax::LOGIT_STREAM` = the logits,
+    /// `argmax::ID_STREAM` = the next token id's halves. The others: the inputs, then the output.
     fn plan(&self) -> Plan {
         let d = &self.dims;
         match &self.op {
@@ -1287,6 +1356,13 @@ impl Statement {
                 let mut plan = Plan::new(vec![(R2::FinalNorm, each(0, d.hidden, STREAM_Y))], Some((W::Norm, vec![(0, each(0, d.hidden, STREAM_W))])));
                 plan.r1 = each(self.hidden_value(0), d.hidden, STREAM_X);
                 plan
+            }
+            Op::Argmax => {
+                // every logit, value i as value i of the logits' stream; the next position's
+                // token id in R1, as its two 16-bit halves
+                let mut r1 = Vec::new();
+                pick(&mut r1, [(self.next_id_value(), 0), (self.next_id_value() + 1, 1)], argmax::ID_STREAM);
+                Plan { r1, ..Plan::new(vec![(R2::Logits, each(0, d.vocab, argmax::LOGIT_STREAM))], None) }
             }
             Op::LmHead(e) => {
                 let k = d.hidden;
@@ -1678,8 +1754,12 @@ impl Statement {
         let d = &self.dims;
         match &self.op {
             Op::Embed => PocAir::Embed(self.embed_air(key.unwrap_or_default())),
+            // a column's RMSNorm over fewer than 16 tensor rows: the tree for them
+            Op::Rms | Op::Rms1 | Op::FinalNorm if self.small_tree().is_some() => self.rms_air(d.hidden).expect("a checked statement"),
+            Op::QkNorm(..) if self.small_tree().is_some() => self.rms_air(d.head_dim).expect("a checked statement"),
             Op::Rms | Op::Rms1 | Op::FinalNorm => PocAir::Rms(HiddenRmsNormAir { h: d.hidden }),
             Op::QkNorm(..) => PocAir::Rms(HiddenRmsNormAir { h: d.head_dim }),
+            Op::Argmax => PocAir::Argmax(ArgmaxAir { vocab: d.vocab }),
             Op::Gemm(proj, e) if self.splits != 1 => PocAir::SplitK(SplitKAir::new(d.r2_values(proj.io().0), e.len(), self.splits).expect("a checked statement")),
             Op::Gemm(proj, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.r2_values(proj.io().0), m: 1, n: e.len() }, fp32: false }),
             Op::LmHead(e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.hidden, m: 1, n: e.len() }, fp32: false }),
@@ -1788,12 +1868,19 @@ impl Statement {
                 let row = values(row).map_err(at)?;
                 (trace, all(0)?.into_iter().zip(row).enumerate().map(|(j, (committed, computed))| (j, committed.into(), computed.into())).collect())
             }
-            (Op::FinalNorm, PocAir::Rms(air)) => {
+            (Op::FinalNorm, PocAir::Rms(HiddenRmsNormAir { h }) | PocAir::RmsTree(RmsNormTreeAir { h, .. })) => {
                 // x: the token's hidden state in R1
-                let x = flat(false, self.hidden_value(0), air.h)?;
+                let x = flat(false, self.hidden_value(0), h)?;
                 let y = all(0)?;
-                let wit = rmsnorm::trace::<Val>(&x, &rows(0)?)?;
+                let wit = self.rms_trace(&x, &rows(0)?)?;
                 (wit.trace, (0..y.len()).map(|j| (j, y[j].into(), wit.y[j].into())).collect())
+            }
+            (Op::Argmax, PocAir::Argmax(_)) => {
+                // the first index of the maximum of the logits, and the next position's token id
+                let wit = argmax::trace::<Val>(&all(0)?)?;
+                let id = flat(false, self.next_id_value(), 2)?;
+                what = "R1's token ids".into();
+                (wit.trace, vec![(self.token + 1, u32::from(id[0]) | u32::from(id[1]) << 16, wit.token as u32)])
             }
             (Op::Res(e), PocAir::Point(air)) if self.last_res() => {
                 // the output: the token's hidden state in R1
@@ -1803,12 +1890,12 @@ impl Statement {
                 let outputs = e.iter().zip(&results).map(|(&j, &r)| Ok((j, flat(false, self.hidden_value(j), 1)?[0].into(), r.into())));
                 (trace, outputs.collect::<Result<_, Error>>()?)
             }
-            (Op::Rms | Op::Rms1 | Op::QkNorm(..), PocAir::Rms(air)) => {
-                // one row of air.h values: the whole tensor, or head e of it
-                let start = if let Op::QkNorm(_, e) = &self.op { air.h * e[0] } else { 0 };
-                let row = |t: usize| (start..start + air.h).map(|j| at(t, j)).collect::<Result<Vec<u16>, Error>>();
+            (Op::Rms | Op::Rms1 | Op::QkNorm(..), PocAir::Rms(HiddenRmsNormAir { h }) | PocAir::RmsTree(RmsNormTreeAir { h, .. })) => {
+                // one row of h values: the whole tensor, or head e of it
+                let start = if let Op::QkNorm(_, e) = &self.op { h * e[0] } else { 0 };
+                let row = |t: usize| (start..start + h).map(|j| at(t, j)).collect::<Result<Vec<u16>, Error>>();
                 let (x, y) = (row(0)?, row(1)?);
-                let wit = rmsnorm::trace::<Val>(&x, &rows(0)?)?;
+                let wit = self.rms_trace(&x, &rows(0)?)?;
                 (wit.trace, (0..y.len()).map(|j| (start + j, y[j].into(), wit.y[j].into())).collect())
             }
             (Op::Gemm(_, e) | Op::LmHead(e), PocAir::KWalk(air)) => {
@@ -2207,6 +2294,10 @@ pub enum PocAir {
     SplitEnd(SplitEndAir),
     CombineWeights(CombineWeightsAir),
     CombineOut(CombineOutAir),
+    /// RMSNorm over fewer than 16 tensor rows (`rmsnorm_tree.rs`), and the next token
+    /// (`argmax.rs`): a column's.
+    RmsTree(RmsNormTreeAir),
+    Argmax(ArgmaxAir),
     Open(OpenAir),
 }
 
@@ -2229,6 +2320,8 @@ macro_rules! each_air {
             PocAir::SplitEnd($a) => $e,
             PocAir::CombineWeights($a) => $e,
             PocAir::CombineOut($a) => $e,
+            PocAir::RmsTree($a) => $e,
+            PocAir::Argmax($a) => $e,
             PocAir::Open($a) => $e,
         }
     };

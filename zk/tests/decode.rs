@@ -3,15 +3,21 @@
 //! whose R1 holds one more token id than positions, opened against real commitments
 //! (`common`); R2's layout of a column; the statements bind the column's rows, token ids, split
 //! schedule and split-K; real proofs, alone and in bundles; 128 bits proven security at the
-//! caps of `poc/zk.py`.
+//! caps of `poc/zk.py`. And a column's statements that only a decode column has: RMSNorm and
+//! QK-norm over fewer than 16 rows, on PyTorch's tree for them (`rmsnorm_tree.rs`), and the next
+//! token, the argmax of the column's logits as R1's next token id (`argmax.rs`).
 
 mod common;
 
 use common::*;
+use poc_zk::argmax;
 use poc_zk::bundle::{self, Bundle};
-use poc_zk::poc::{self, Column, Dims, Error, KvSplit, Op, Opened, Proj, QWEN3_4B, Qk, R2, Statement};
+use poc_zk::poc::{self, Column, Dims, Error, KvSplit, Op, Opened, PocAir, Proj, QWEN3_4B, Qk, R2, Statement};
+use poc_zk::rmsnorm_tree::{self, block_width};
 use poc_zk::splitkv::{self, SPLIT_TILE};
 use poc_zk::stark::{self, HIDDEN_FRI, Val};
+use poc_zk::rmsnorm;
+use serde::Deserialize;
 
 const LAYER: usize = 20;
 const HEAD: usize = 7;
@@ -96,8 +102,31 @@ fn other_cases() -> Vec<Statement> {
     ]
 }
 
+/// The statement with the column's forward of `rows` rows.
+fn with_rows(st: Statement, rows: usize) -> Statement {
+    Statement { column: Some(Column { rows, ..st.column.unwrap() }), ..st }
+}
+
+/// What only a decode column has: RMSNorm over fewer than 16 rows on PyTorch's tree for them,
+/// the step's 4 (128 threads a row), a batch of 1 (512), 2 (256) and 8 (64), and QK-norm of
+/// k_norm's 8 head rows at batch 1 (64 threads: `rmsnorm.rs`'s schedule); the next token, of
+/// the decode step and of the batch's prefill forward (its last prompt position).
+fn small_cases() -> Vec<Statement> {
+    let last = QWEN3_4B.layers - 1;
+    vec![
+        decode(Op::Rms),
+        at(last, Op::FinalNorm, POS, SPLIT),
+        with_rows(decode(Op::Rms1), 1),
+        with_rows(at(0, Op::Rms1, POS, SPLIT), 2),
+        with_rows(decode(Op::Rms), 8),
+        with_rows(decode(Op::QkNorm(Qk::K, vec![7])), 1),
+        at(last, Op::Argmax, POS, SPLIT),
+        Statement { column: Some(Column { rows: 7404, ..column(None) }), ..blank(last, Op::Argmax, TOKENS, 519, 0) },
+    ]
+}
+
 fn cases() -> Vec<Statement> {
-    split_cases().into_iter().chain(other_cases()).collect()
+    split_cases().into_iter().chain(other_cases()).chain(small_cases()).collect()
 }
 
 fn check(st: &Statement, o: &Opened) -> (Vec<Vec<usize>>, bool) {
@@ -208,7 +237,7 @@ fn statements_hold_and_tampering() {
             Op::End(..) => vec![3, 4],
             Op::Weights(e) => (0..e.len()).map(|k| 2 * k + 1).collect(),
             // R1's: below
-            Op::GemmV(_) | Op::Rope(Qk::K, _) => vec![],
+            Op::GemmV(_) | Op::Rope(Qk::K, _) | Op::Argmax => vec![],
             Op::Res(_) if st.layer + 1 == st.dims.layers => vec![],
             _ => vec![data.r2.len() - 1],
         };
@@ -273,7 +302,8 @@ fn first_value(st: &Statement, tensor: R2) -> usize {
 /// split, head or column is rejected on the same openings, wherever it changes the AIRs (else
 /// it is the same statement) and the committed values are not what it computes too (another
 /// split-K may round to the same BF16 outputs: then it is a true statement on them); every kind
-/// of change is rejected somewhere. A row count of fewer than 16 is out of RMSNorm's scope.
+/// of change is rejected somewhere. So is another row count of RMSNorm's tree, where the
+/// outputs differ.
 #[test]
 fn statements_bind_the_column() {
     use std::collections::BTreeMap;
@@ -313,20 +343,22 @@ fn statements_bind_the_column() {
             let k = kinds.entry(what).or_default();
             (k.0, k.1, k.2) = (k.0 + 1, k.1 + usize::from(!same), k.2 + usize::from(!same && no));
         }
-        // the 4 rows of a decode step: RMSNorm's tree for fewer than 16 rows is not covered
-        if let Op::FinalNorm | Op::Rms = op {
-            let step = with(Column { rows: 4, ..c });
-            assert!(matches!(step.check(), Err(Error::OutOfScope(_))) && matches!(step.exclusions(&o), Err(Error::OutOfScope(_))), "{op:?}");
-            let k = kinds.entry("rows").or_default();
-            (k.0, k.1, k.2) = (k.0 + 1, k.1 + 1, k.2 + 1);
-        }
-        if let Op::QkNorm(Qk::K, _) = op {
-            assert!(matches!(with(Column { rows: 1, ..c }).check(), Err(Error::OutOfScope(_))), "8 head rows");
+        // RMSNorm's tree follows the rows: another count of them, a 16-row tree for fewer and a
+        // small one for more (random rows mostly round to the same outputs on every tree:
+        // `small_trees_bind_the_rows` has rows that tell them apart)
+        if st.small_tree().is_some() || matches!(op, Op::Rms | Op::Rms1 | Op::FinalNorm) {
+            for rows in [1, 2, 4, 8, 16, 7404].into_iter().filter(|&r| r != c.rows) {
+                let other = with(Column { rows, ..c });
+                let (same, no) = (same_airs(&other, &st), rejected(&other, &o));
+                assert!(same || no || poc::witness(&other, &o).is_ok(), "{op:?}: {rows} rows");
+                let k = kinds.entry("rows").or_default();
+                (k.0, k.1, k.2) = (k.0 + 1, k.1 + usize::from(!same), k.2 + usize::from(!same && no));
+            }
         }
     }
     for (what, (tried, changed, no)) in &kinds {
         println!("another {what}: {changed} of {tried} statements change, {no} rejected, the others true on the data");
-        assert!(*no > 0, "{what}");
+        assert!(*no > 0 || *what == "rows", "{what}");
     }
 }
 
@@ -410,7 +442,7 @@ fn malformed_columns() {
 #[test]
 fn prove_and_verify() {
     let config = stark::hiding_config(HIDDEN_FRI);
-    let groups: Vec<Vec<Statement>> = vec![split_cases()[..7].to_vec(), split_cases()[7..].to_vec(), other_cases()];
+    let groups: Vec<Vec<Statement>> = vec![split_cases()[..7].to_vec(), split_cases()[7..].to_vec(), other_cases(), small_cases()];
     for parts in groups {
         let (parts, opened): (Vec<Statement>, Vec<Opened>) = parts
             .iter()
@@ -440,8 +472,15 @@ fn prove_and_verify() {
                 wrong.push(("NS", change(k, &|x| x.column = Some(Column { kv_split: Some(KvSplit { ns: s.ns / 2, ..s }), ..c }))));
                 wrong.push(("T_max", change(k, &|x| x.column = Some(Column { kv_split: Some(KvSplit { max_keys: 2600, ..s }), ..c }))));
             }
-            if c.rows > 16 && matches!(st.op, Op::Rms | Op::FinalNorm) {
-                wrong.push(("rows", change(k, &|x| x.column = Some(Column { rows: 4, ..c }))));
+            // another tree: a small one for 16 rows or more, another small one, the 16 rows'
+            if matches!(st.op, Op::Rms | Op::Rms1 | Op::FinalNorm) {
+                for rows in [4, 8, 16].into_iter().filter(|&r| r != c.rows) {
+                    wrong.push(("rows", change(k, &|x| x.column = Some(Column { rows, ..c }))));
+                }
+            }
+            // the next token: another position's
+            if st.op == Op::Argmax {
+                wrong.push(("position", change(k, &|x| x.token += 1)));
             }
             if st.splits > 1 {
                 wrong.push(("split-K", change(k, &|x| x.splits = 1)));
@@ -511,6 +550,39 @@ fn security() {
     }
 }
 
+/// 128 bits proven security for the next token and RMSNorm on every small tree, each at its cap
+/// (one statement: a row, the next token), alone and in bundles (`small_bundles`).
+#[test]
+fn security_small_rows_and_argmax() {
+    for st in small_cases() {
+        let (airs, heights) = st.airs().unwrap();
+        let (proven, conjectured) = stark::security_hidden_batch(HIDDEN_FRI, &airs, &heights).unwrap();
+        println!("{} on {} rows ({:?} tensor rows), heights {heights:?}: proven {} bits, conjectured {}", st.op.name(), st.rows(), st.small_tree(), proven.security_bits(), conjectured.security_bits);
+        assert!(proven.security_bits() >= 128, "{:?}", st.op);
+    }
+    for (what, parts) in small_bundles() {
+        let b = Bundle { parts };
+        let (airs, heights) = b.airs().unwrap();
+        let (proven, conjectured) = stark::security_hidden_batch(HIDDEN_FRI, &airs, &heights).unwrap();
+        println!("{what}: {} parts, openings of {} rows, highest AIR {}: proven {} bits, conjectured {}", b.parts.len(), heights.last().unwrap(), heights.iter().max().unwrap(), proven.security_bits(), conjectured.security_bits);
+        assert!(proven.security_bits() >= 128, "{what}");
+    }
+}
+
+/// Bundles of the next token and of RMSNorm on the small trees, with many parts, tall AIRs
+/// (the next token's 2^18 rows, one row's tree of 8,192) and tall openings.
+fn small_bundles() -> Vec<(&'static str, Vec<Statement>)> {
+    let (d, last) = (QWEN3_4B, QWEN3_4B.layers - 1);
+    let spread = |n: usize, len: usize| (0..n).map(|i| i * (len / n)).collect::<Vec<usize>>();
+    let argmax = || at(last, Op::Argmax, POS, SPLIT);
+    vec![
+        ("the next token and 31 LM heads at their cap", [argmax()].into_iter().chain((0..31).map(|_| at(last, Op::LmHead(spread(28, d.vocab)), POS, SPLIT))).collect()),
+        ("the next token, the final norm and 30 RMSNorm rows of a batch of 1", [argmax(), with_rows(at(last, Op::FinalNorm, POS, SPLIT), 1)].into_iter().chain((0..30).map(|k| with_rows(at(k % 36, if k % 2 == 0 { Op::Rms } else { Op::Rms1 }, POS, SPLIT), 1))).collect()),
+        ("128 RMSNorm and QK-norm rows on every small tree", (0..128).map(|k| with_rows(at(k % 36, [Op::Rms, Op::Rms1, Op::QkNorm(Qk::K, vec![k % 8])][k % 3].clone(), POS, SPLIT), [1, 2, 4, 8][k % 4])).collect()),
+        ("8 next tokens", (0..8).map(|_| argmax()).collect()),
+    ]
+}
+
 /// The operations' honest traces for the uniqueness check (`export.rs`), with the schedules
 /// `poc.rs` builds for a split-KV column: on the bus of committed values, the streams (and their
 /// values) each operation writes.
@@ -537,4 +609,234 @@ fn export() {
         };
         poc_zk::export::export_trace(&format!("decode_{i:02}_{}", st.op.name()), &air, &trace, "commitment data words", &streams, ranges.as_deref());
     }
+    // a column's RMSNorm on the small trees (each statement's tree from its rows) and the next
+    // token: they write y, and the next position's token id
+    for (i, st) in small_cases().into_iter().enumerate() {
+        let (st, _, o) = setup_st(&st);
+        let ([air, _], _) = st.airs().unwrap();
+        let [trace, _] = poc::traces(&st, &o).unwrap();
+        let (stream, name) = match (&st.op, &air) {
+            (Op::Argmax, _) => (argmax::ID_STREAM, format!("decode_small_{i}_argmax_{}_rows", st.rows())),
+            (_, PocAir::RmsTree(tree)) => (rmsnorm::STREAM_Y, format!("decode_small_{i}_{}_{}_threads", st.op.name(), tree.threads)),
+            _ => unreachable!(),
+        };
+        poc_zk::export::export_trace(&name, &air, &trace, "commitment data words", &[stream], None);
+    }
+}
+
+// ---------------------------------------------------------------- the next token
+
+/// R1's token id at byte `at` (a uint32 of the token ids) set to `id`.
+fn set_id(data: &mut Data, at: usize, id: usize) {
+    data.r1[at..at + 4].copy_from_slice(&(id as u32).to_le_bytes());
+}
+
+/// The checks of the statement's AIRs with the operation's trace `op` in place of the honest
+/// one, and the openings' trace of `o`: whether every constraint holds, and the first bus that
+/// does not balance.
+fn with_trace(st: &Statement, o: &Opened, op: p3_matrix::dense::RowMajorMatrix<Val>) -> (bool, Result<(), String>) {
+    let [_, open] = poc::traces(st, o).unwrap();
+    let (failures, bus) = stark::check_batch_failures(&st.airs().unwrap().0, vec![op, open], &[vec![], vec![]]);
+    (failures.iter().all(Vec::is_empty), bus)
+}
+
+/// The next token of a smaller vocabulary (3,000 logits: 6 chunks of R2's logits, an AIR of
+/// 4,096 rows) at position 590 of 600: its openings and AIR are those of Qwen3-4B's (151,936
+/// logits, 297 chunks, 2^18 rows; `statements_hold_and_tampering`) at another size, and fast to
+/// check. Its data with a tie at the maximum, later.
+fn small_vocab() -> (Statement, Data) {
+    let d = Dims { vocab: 3000, ..QWEN3_4B };
+    let st = Statement { dims: d, column: Some(Column { rows: 4, ids: 601, head: true, kv_split: None }), ..blank(d.layers - 1, Op::Argmax, 600, 590, 0) };
+    let mut data = data(&st);
+    let t = argmax::argmax(&data.r2[0]).unwrap();
+    let tied = t + (d.vocab - t) / 2;
+    data.r2[0][tied] = data.r2[0][t];
+    assert_eq!(argmax::argmax(&data.r2[0]), Some(t));
+    (st, data)
+}
+
+/// The next token binds R1's token id at the next position to the first index of the maximum
+/// of the column's logits. Rejected, each committed under its own roots:
+///   * another id at the next position: the runner-up (the first index of the largest value
+///     below the maximum), a tied later index, the first index, the last; by the openings (the
+///     honest trace sends the argmax), and by the AIR (a trace that claims the committed id,
+///     which the openings then receive, breaks a range check and nothing else);
+///   * the right id in a wrong place: at the column's own position, or two positions on, with
+///     the runner-up at the next; and a statement of the position before or after on the
+///     honest openings, which reads another position's id;
+///   * logits changed so that the first index of the maximum moves (the maximum lowered, +inf
+///     or a NaN elsewhere, the maximum's value at an earlier index), the id left; and against
+///     the honest roots.
+#[test]
+fn argmax_binds_the_token() {
+    let (st, data) = small_vocab();
+    let (st, o) = open(&st, &data);
+    assert_eq!(check(&st, &o), (vec![vec![], vec![]], true));
+    let pos = st.token;
+    let logits = data.r2[0].clone();
+    let key = |i: usize| argmax::order_key(logits[i]);
+    let t = argmax::argmax(&logits).unwrap();
+    let tied = (t + 1..logits.len()).find(|&i| key(i) == key(t)).unwrap();
+    let runner = (0..logits.len()).filter(|&i| key(i) < key(t)).max_by_key(|&i| (key(i), std::cmp::Reverse(i))).unwrap();
+    println!("token {t} ({:#06x}), tied at {tied}, runner-up {runner} ({:#06x})", logits[t], logits[runner]);
+    let next = 2 * st.next_id_value();
+    let wrong = |what: &str, bad: &Data, forged: Option<usize>| {
+        let (own, o_bad) = open(&st, bad);
+        assert!(matches!(poc::witness(&own, &o_bad), Err(Error::Relation(_))), "{what}");
+        assert!(rejected(&own, &o_bad), "{what}");
+        if let Some(id) = forged {
+            let (holds, bus) = with_trace(&own, &o_bad, argmax::trace_claiming(&logits, id));
+            println!("{what}: a trace claiming {id}: constraints hold {holds}, {bus:?}");
+            assert!(holds && bus == Err(poc_zk::table::RANGE.name().into()), "{what}: {bus:?}");
+        }
+        o_bad
+    };
+    for (what, id) in [("the runner-up", runner), ("a tied later index", tied), ("the first index", 0), ("the last index", logits.len() - 1)] {
+        if id != t {
+            let mut bad = data.clone();
+            set_id(&mut bad, next, id);
+            wrong(what, &bad, Some(id));
+        }
+    }
+    for (what, at) in [("the id at the column's own position", pos), ("the id two positions on", pos + 2)] {
+        let mut bad = data.clone();
+        (set_id(&mut bad, 4 * at, t), set_id(&mut bad, next, runner));
+        wrong(what, &bad, None);
+    }
+    for token in [pos - 1, pos + 1] {
+        let other = Statement { token, ..st.clone() };
+        assert!(poc::witness(&other, &o).is_err() && rejected(&other, &o), "position {token}");
+    }
+    let mut changes = vec![("the maximum lowered", t, 0xFF80u16), ("+inf elsewhere", runner, 0x7F80), ("a NaN elsewhere", (t + 5) % logits.len(), 0xFFC1)];
+    if t > 0 {
+        changes.push(("the maximum at an earlier index", t - 1, logits[t]));
+    }
+    for (what, i, v) in changes {
+        let mut bad = data.clone();
+        bad.r2[0][i] = v;
+        assert_ne!(argmax::argmax(&bad.r2[0]), Some(t), "{what}");
+        let o_bad = wrong(what, &bad, None);
+        assert!(poc::witness(&st, &o_bad).is_err() && rejected(&st, &o_bad), "{what}: the honest roots");
+    }
+}
+
+/// The next token's statements a column does not have: of a prefill token (its next token is
+/// the request's), of a column the LM head does not run on, past R1's token ids, of another
+/// layer than the last, with elements.
+#[test]
+fn malformed_argmax() {
+    let last = QWEN3_4B.layers - 1;
+    let st = at(last, Op::Argmax, POS, SPLIT);
+    let c = st.column.unwrap();
+    assert!(st.check().is_ok());
+    let cases = [
+        ("a prefill token", Statement { column: None, ..st.clone() }),
+        ("the LM head does not run", Statement { column: Some(Column { head: false, ..c }), ..st.clone() }),
+        ("no next token id in R1", Statement { column: Some(Column { ids: TOKENS, kv_split: None, ..c }), token: TOKENS - 1, ..st.clone() }),
+        ("layer 0", Statement { layer: 0, ..st.clone() }),
+    ];
+    for (what, st) in cases {
+        let r = st.check();
+        println!("{what}: {r:?}");
+        assert!(matches!(r, Err(Error::Statement(_))), "{what}: {r:?}");
+    }
+    assert!(Op::parse("argmax", None, vec![3]).is_err() && Op::parse("argmax", Some(0), vec![]).is_err());
+    assert_eq!(Op::parse("argmax", None, vec![]), Ok(Op::Argmax));
+}
+
+// ---------------------------------------------------------------- RMSNorm under 16 rows
+
+#[derive(Deserialize)]
+struct TreeVectors {
+    weights: Vec<String>,
+    rows: Vec<TreeRow>,
+}
+
+#[derive(Deserialize)]
+struct TreeRow {
+    name: String,
+    x: String,
+    w: usize,
+    trees: Vec<TreeOf>,
+}
+
+#[derive(Deserialize)]
+struct TreeOf {
+    rows: usize,
+    differs_from_32: bool,
+}
+
+fn hex16(s: &str) -> Vec<u16> {
+    (0..s.len()).step_by(4).map(|i| u16::from_str_radix(&s[i..i + 4], 16).unwrap()).collect()
+}
+
+/// RMSNorm of x and w on the tree of a tensor of `rows` rows: the output and the sum of squares.
+fn tree_of(x: &[u16], w: &[u16], rows: usize) -> (Vec<u16>, u32) {
+    let wit = if rows < 16 { rmsnorm_tree::trace::<Val>(x, w, rows).unwrap() } else { rmsnorm::trace::<Val>(x, w).unwrap() };
+    (wit.y, wit.sumsq)
+}
+
+/// The tree is the column's rows': on the rows of `rmsnorm_tree_vectors.json` whose output on
+/// their tree (512, 256, 128 or 64 threads) differs from the 16 rows' (32 threads), committed as
+/// the decode step's RMSNorm of a column of that many rows, every other row count whose tree
+/// gives another output is rejected: its statement on the same openings (the honest trace's
+/// outputs are not the committed ones), and with a trace whose tail takes the committed tree's
+/// sum, so that its outputs are (the wires of its own tree do not balance). That includes the
+/// statements of 16 rows and of the batch's prefill forward (7,404): a small tree's output is
+/// not theirs, and their AIR is `rmsnorm.rs`'s, which the small tree's trace does not satisfy. A
+/// proof of each row verifies for its row count and for no other whose tree differs.
+#[test]
+fn small_trees_bind_the_rows() {
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let v: TreeVectors = serde_json::from_str(include_str!("rmsnorm_tree_vectors.json")).unwrap();
+    let counts = [1, 2, 4, 8, 16, 7404];
+    let (mut rejected_rows, mut wide) = (0, 0);
+    for r in v.rows.iter().filter(|r| r.trees.len() == 1 && r.trees[0].differs_from_32) {
+        let (x, w, rows) = (hex16(&r.x), hex16(&v.weights[r.w]), r.trees[0].rows);
+        let (y, sum) = tree_of(&x, &w, rows);
+        let st = with_rows(decode(Op::Rms), rows);
+        assert_eq!(st.small_tree(), Some(rows));
+        let mut data = data(&st);
+        (data.r2[0], data.r2[1]) = (x.clone(), y.clone());
+        data.rows = [(0, w.clone())].into_iter().collect();
+        let (st, o) = open(&st, &data);
+        assert_eq!(check(&st, &o), (vec![vec![], vec![]], true), "{}", r.name);
+        let proof = poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap();
+        poc::verify(HIDDEN_FRI, &config, &st, &proof).unwrap();
+        for other_rows in counts.into_iter().filter(|&n| n != rows) {
+            let other = with_rows(st.clone(), other_rows);
+            let (theirs, _) = tree_of(&x, &w, other_rows);
+            let name = format!("{} on {rows} rows: {other_rows} rows", r.name);
+            if theirs == y {
+                assert!(poc::witness(&other, &o).is_ok(), "{name}");
+                continue;
+            }
+            assert!(matches!(poc::witness(&other, &o), Err(Error::Relation(_))) && rejected(&other, &o), "{name}");
+            // its own tree with the committed tree's sum at the tail
+            let forged = match other.small_tree() {
+                Some(n) => rmsnorm_tree::trace_with::<Val>(&x, &w, &rmsnorm_tree::roles(x.len(), block_width(x.len(), n)), Some(sum)).unwrap(),
+                None => rmsnorm::trace_from::<Val>(&x, &w, Some(sum)).unwrap(),
+            };
+            assert!(forged.y == y, "{name}");
+            let (holds, bus) = with_trace(&other, &o, forged.trace);
+            assert!(holds && bus == Err("rmsnorm wires".into()), "{name}: {bus:?}");
+            // 16 rows and more: rmsnorm.rs's AIR, which the small tree's trace does not satisfy
+            if other_rows >= 16 {
+                let (airs, heights) = other.airs().unwrap();
+                assert!(matches!(airs[0], PocAir::Rms(_)) && other.small_tree().is_none(), "{name}");
+                // (one row's tree has twice the rows: no trace of rmsnorm.rs's AIR)
+                let tree = rmsnorm_tree::trace::<Val>(&x, &w, rows).unwrap().trace;
+                if p3_matrix::Matrix::height(&tree) == heights[0] {
+                    let (holds, bus) = with_trace(&other, &o, tree);
+                    assert!(!holds || bus.is_err(), "{name}: the small tree's trace");
+                }
+                wide += 1;
+            }
+            assert!(poc::verify(HIDDEN_FRI, &config, &other, &proof).is_err(), "{name}: the proof");
+            rejected_rows += 1;
+            println!("{name}: rejected");
+        }
+    }
+    println!("{rejected_rows} statements of another tree rejected, {wide} of 16 rows or more");
+    assert!(rejected_rows >= 8 && wide == 8);
 }

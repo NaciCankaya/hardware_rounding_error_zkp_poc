@@ -21,7 +21,7 @@ use poc_zk::state::{self, TILE, Tile};
 use poc_zk::value;
 use poc_zk::combine;
 use poc_zk::stark::Val;
-use poc_zk::{rmsnorm, silu};
+use poc_zk::{argmax, rmsnorm, rmsnorm_tree, silu};
 use serde_json::{Value, json};
 
 /// A deterministic byte stream (xorshift).
@@ -222,6 +222,7 @@ pub fn flat_spot(st: &Statement) -> Option<(bool, usize)> {
         _ if d.kv_rows && matches!(st.op, Op::Score(..) | Op::GemmV(_) | Op::Rope(Qk::K, _) | Op::Value(..)) => None,
         Op::Embed => Some((false, 2 * st.id_value())),
         Op::FinalNorm => Some((false, 2 * st.hidden_value(17))),
+        Op::Argmax => Some((false, 2 * st.next_id_value())),
         Op::Res(e) if st.layer + 1 == d.layers => Some((false, 2 * st.hidden_value(e[0]))),
         Op::Score(h, e) => Some(st.kv_row(false, d.kv_group(*h), e[0])),
         Op::GemmV(e) => Some((false, st.kv_row(true, e[0] / d.head_dim, st.token).1 + 2 * (e[0] % d.head_dim))),
@@ -276,6 +277,15 @@ fn moderate(hi: u16) -> u16 {
     (hi & 0x807F) | ((127 + (hi >> 7 & 3)) << 7)
 }
 
+/// RMSNorm's output for a row of x and w on the statement's tree: a column's for fewer than 16
+/// tensor rows (`Statement::small_tree`), else `rmsnorm.rs`'s.
+pub fn rms_y(st: &Statement, x: &[u16], w: &[u16]) -> Vec<u16> {
+    match st.small_tree() {
+        Some(rows) => rmsnorm_tree::trace::<Val>(x, w, rows).unwrap().y,
+        None => rmsnorm::trace::<Val>(x, w).unwrap().y,
+    }
+}
+
 /// Random tensors with the operation's outputs on its elements.
 pub fn data(st: &Statement) -> Data {
     data_with(st, 0)
@@ -313,7 +323,13 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
         }
         Op::FinalNorm => {
             let x = bf16_at(&r1, 2 * st.hidden_value(0), d.hidden);
-            r2[0] = rmsnorm::trace::<Val>(&x, &rows[&0]).unwrap().y;
+            r2[0] = rms_y(st, &x, &rows[&0]);
+        }
+        Op::Argmax => {
+            // R1's id at the next position: the first index of the maximum of the logits
+            let id = argmax::argmax(&r2[0]).unwrap() as u32;
+            let at = 2 * st.next_id_value();
+            r1[at..at + 4].copy_from_slice(&id.to_le_bytes());
         }
         Op::Res(e) if st.layer + 1 == d.layers => {
             for &j in e {
@@ -321,11 +337,11 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
                 r1[at..at + 2].copy_from_slice(&add(r2[0][j], r2[1][j]).to_le_bytes());
             }
         }
-        Op::Rms | Op::Rms1 => r2[1] = rmsnorm::trace::<Val>(&r2[0], &rows[&0]).unwrap().y,
+        Op::Rms | Op::Rms1 => r2[1] = rms_y(st, &r2[0], &rows[&0]),
         Op::QkNorm(_, e) => {
             for &h in e {
                 let (lo, hi) = (d.head_dim * h, d.head_dim * (h + 1));
-                let y = rmsnorm::trace::<Val>(&r2[0][lo..hi], &rows[&0]).unwrap().y;
+                let y = rms_y(st, &r2[0][lo..hi], &rows[&0]);
                 r2[1][lo..hi].copy_from_slice(&y);
             }
         }
@@ -574,6 +590,11 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
             vec![(None, vec![r1.open("tokens", st.token - st.ctx, at, at + 4), w(W::Embed, id), r2(R2::Prev, 0, 1, 2 * d.hidden)])]
         }
         Op::FinalNorm => vec![(None, vec![hidden(0, d.hidden), w(W::Norm, 0), row(R2::FinalNorm)])],
+        Op::Argmax => {
+            // every logit, and the token id of the next position in R1
+            let at = 2 * st.next_id_value();
+            vec![(None, vec![r2(R2::Logits, 0, d.vocab, 2), c.r1.as_ref().unwrap().open("tokens", st.token - st.ctx + 1, at, at + 4)])]
+        }
         Op::LmHead(e) => e.iter().map(|&n| (Some(n), vec![row(R2::FinalNorm), w(W::Embed, n), one(R2::Logits, n)])).collect(),
         Op::Res(e) if l + 1 == d.layers => e.iter().map(|&j| (Some(j), vec![one(R2::Res1, j), one(R2::Down, j), hidden(j, 1)])).collect(),
         Op::Rms => vec![(None, vec![row(R2::Res1), w(W::Rms2, 0), row(R2::Rms2)])],
