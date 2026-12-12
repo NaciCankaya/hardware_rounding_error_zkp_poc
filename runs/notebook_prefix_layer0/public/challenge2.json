@@ -12039,8 +12039,7 @@
    "sampled_bits_fraction": 0.0004234384091765839,
    "work_weighted_mean_element": 4208.666642114127,
    "sampled": 1051,
-   "skippable_work_if_token_challenged": 6773587.6546151955,
-   "skippable_work_overall": 1693396913.6537988
+   "skippable_work_if_token_challenged": 6773587.6546151955
   },
   "434": {
    "lam": 2.382266852554661e-07,
@@ -12055,9 +12054,15 @@
    "sampled_bits_fraction": 0.0004221129584366257,
    "work_weighted_mean_element": 4197.682551506077,
    "sampled": 1016,
-   "skippable_work_if_token_challenged": 6755909.442756988,
-   "skippable_work_overall": 1688977360.6892471
+   "skippable_work_if_token_challenged": 6755909.442756988
   }
+ },
+ "request": {
+  "positions": 500,
+  "challenged": 2,
+  "forced": 0,
+  "evasion": 0.2,
+  "positions_for_detection": 277
  },
  "layer0_tokens": [
   1,

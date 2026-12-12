@@ -1,40 +1,40 @@
 {
  "sequences": [
   {
-   "root": "4ee8f4a83bfea03b4e2d271de0eb31df5cf82c61ba304486c2b1788cdec4e293",
+   "root": "836712f51375274d8d44b15fded6106257bf40cb20b0bb7b5ccfb47f19cee2b5",
    "kernel_error_flag": 0,
    "positions": 543,
    "token_ids": 544,
    "data_bytes": 82851840,
-   "key_commitment": "638cdd3fe98798b196af50985d7a4b4fba0ced7e99ebc2f0e12bbcff92ccd2ac"
+   "key_commitment": "33e448b5b7c38516c9218808b7bf91f5331009fe85c4337d2a6cb05c3e895aba"
   },
   {
-   "root": "7f45d6083a7a2b0f2affb4caab217985931d941a9ad1d5a7b56e5dc6c11e1d2a",
+   "root": "6e6e44d38abaa1d9af73e4490b3d34f06a38cebb567644e6bc0c9a17922d2375",
    "kernel_error_flag": 0,
    "positions": 985,
    "token_ids": 986,
    "data_bytes": 150291456,
-   "key_commitment": "65c33dc3e22832949ee4095770acd24bbf4d8ffd1f7323869da6ae9232a343e1"
+   "key_commitment": "d1057b6e64aaf8591793141229eb1d426cc3ad33e6583f84c9b72a0aaea4b9c4"
   },
   {
-   "root": "a58d251b9500dbc804a08da4fa084907938df0f6f3a4ddb9745fe47383e6e3dc",
+   "root": "a33b2473b6640f84e4bb2d08494f388e1b0427ae54498ff962426c7644a2eaab",
    "kernel_error_flag": 0,
    "positions": 1402,
    "token_ids": 1403,
    "data_bytes": 213917696,
-   "key_commitment": "e5ebf4926abf5982e6f779c1365a58b99f425ba5ac40d2f223b5961ed342333c"
+   "key_commitment": "944642fc365aa73e018f9ef725cc449ba25a4bb118a5afb8dc706e9dcba0a730"
   },
   {
-   "root": "c64f34432a2907a3a523df2198d7b950a4d340632fbf7e38a553f5e9be85fabe",
+   "root": "47d7b05a3a26def12b97304c4d7606ef65d319f25d5d7c3b5af2eb13e349e0c6",
    "kernel_error_flag": 0,
    "positions": 1874,
    "token_ids": 1875,
    "data_bytes": 285935616,
-   "key_commitment": "db91d0bf381f415a80256e9d8af48fcb05a8914ff779de4770c271c201bb5efa"
+   "key_commitment": "8c61b6ef97d42e95e5ef336c3e97c7292a950c606bac101121d65fbb1e71bb02"
   }
  ],
- "generate_seconds": 1.8002319980005268,
- "hash_seconds": 0.06328978802775964,
+ "generate_seconds": 1.8045691229926888,
+ "hash_seconds": 0.004686638043494895,
  "data_bytes": 732996608,
  "every_token_is_its_logits_argmax": true,
  "shape": {
@@ -51,5 +51,5 @@
   "root": "e939d49603b9e17d4fcbc9503c664781ad5e57e7f8015bf93b51695782a554ca",
   "key_commitment": "4b3b28d8ffb45fc52144337172a960effac5b7e026ee34e3307a2749a5faadaf"
  },
- "hash_gpu_bytes_per_second": 11581593663.712368
+ "hash_gpu_bytes_per_second": 156401369424.59366
 }

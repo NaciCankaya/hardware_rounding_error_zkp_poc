@@ -21286,9 +21286,7 @@
    "work_weighted_mean_element": 4294.388565980475,
    "sampled": 1332,
    "falsifiable_bits_if_token_challenged": 149143.60100685296,
-   "falsifiable_bits_overall": 37285900.251713246,
-   "skippable_work_if_token_challenged": 6911551.768812485,
-   "skippable_work_overall": 1727887942.2031212
+   "skippable_work_if_token_challenged": 6911551.768812485
   },
   "259": {
    "lam": 2.3597189681921044e-07,
@@ -21304,10 +21302,15 @@
    "work_weighted_mean_element": 4237.7927773583515,
    "sampled": 2331,
    "falsifiable_bits_if_token_challenged": 151138.75332442444,
-   "falsifiable_bits_overall": 37784688.33110611,
-   "skippable_work_if_token_challenged": 6820464.360919932,
-   "skippable_work_overall": 1705116090.229983
+   "skippable_work_if_token_challenged": 6820464.360919932
   }
+ },
+ "request": {
+  "positions": 500,
+  "challenged": 2,
+  "forced": 2,
+  "evasion": 0.2,
+  "positions_for_detection": null
  },
  "layer0_tokens": []
 }

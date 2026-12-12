@@ -7,6 +7,8 @@
  "weights_dir": "runs/weights_qwen3_4b",
  "n_tokens": 2,
  "phi": 0.001,
+ "bound": null,
+ "confidence": null,
  "weighting": "work",
  "phi_bits": 0.033,
  "r1_kv": true,

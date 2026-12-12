@@ -81,8 +81,9 @@ storage a layer keeps alive, an earlier request's context included).
 Times are medians of 15 rounds (7 at 16,000 tokens) in rotating order; at 16,000 tokens they vary by
 about 0.4% between rounds. Decode reads each sequence's key and value rows and its prompt's hidden
 states in place from HF's cache and the prompt forward's output, in one launch per sequence: 0.7 MiB
-against 2,382 MiB for one 16,000-token sequence, and the notebook's batch (`decode.ipynb`) at +0.44%
-of generate instead of +0.70%. Same roots both ways in every case, prefill (with and without key and
+against 2,382 MiB for one 16,000-token sequence. The notebook's batch (`decode.ipynb`) measured +0.18%,
++0.44% and +0.57% of generate in three runs, against +0.70% and +0.72% before: within the variation
+between runs. Same roots both ways in every case, prefill (with and without key and
 value rows, after an earlier request's context, with the hidden-prefix prover's patch, with
 device-checked kernels) and decode: `research/round1_stream_check.py`. The stream's kernels pass
 compute-sanitizer's memory, race, barrier and initialisation checks (`scripts/bringup_b3gpu.sh` and
@@ -1002,7 +1003,7 @@ The runs above used the plaintext reference proofs. `decode.ipynb` runs the same
 splits and split-K.
 - **Honest prover: accepted.** All 4,081 sampled elements were proven in zero knowledge, every kind included, none by
   the plaintext reference. That took 276 proofs (one per bundle) of 922,512 BLAKE3 compressions, 4.1 GB in all, and
-  3 minutes end to end on 64 cores. Verifying took 94 s. Round one added 0.70% to generate (the `benchmark`
+  3 minutes end to end on 64 cores. Verifying took 93 s. Round one added 0.57% to generate (the `benchmark`
   phase, apart from serving).
 - **The wrong-token prover: rejected.** Its argmax element could not be proven; its other 1,166 elements were.
   Without forcing, a single wrong token is caught with probability 3.2 × 10⁻⁵ per run: 0.083% that its column is
@@ -1047,7 +1048,11 @@ local process. Settings and their defaults are in `poc/protocol.py` (`DEFAULTS`)
 is what the verifier sees, `runs/NAME/private` is the prover's. The repository keeps the `public/`
 outputs of every run cited here (configs, roots, challenges, verdicts) and the public weights
 commitment (`runs/weights_qwen3_4b/root.json`); the prover's data and keys are not in it, so a run
-is reproduced by running it again.
+is reproduced by running it again. That includes the weights commitment: its tree and key stay on
+the machine that made them, so on another machine run `commit-weights` first (a new key, so a new
+root; `serve` and `prove` stop with this advice when the tree is missing, and the notebooks commit
+when it is). The root in the repository is the one `poc.ipynb`'s runs were made with; every run
+records the root in force when it ran (`round1.json`, `weights`).
 
 ```
 python tests/test_relations_on_bundle.py [BUNDLE_DIR]   # every relation against an independent H100 capture
@@ -1079,10 +1084,11 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
 - R1 is hashed on the GPU. W and R2 are hashed on the CPU with BLAKE3 compiled by numba (about
   0.5 GB/s on 10 cores; `blake3.FAST = False` switches to the numpy / pure-Python reference, which
   the self-test checks against the official vectors too); "GPU estimate" times divide R2's size by
-  the GPU kernel's rate measured in round one.
-- Runs served before round one recorded the W root (every run in `runs/` except the notebook's) are
-  verified against the current W root; the verdict says so (`weights_root_recorded_at_round_one:
-  false`).
+  the GPU kernel's rate measured by the `benchmark` phase (in round one for runs from before it).
+- Runs served before round one recorded the W root (most runs in `runs/` before the notebooks') are
+  verified against the W root in `runs/weights_qwen3_4b/root.json`; the verdict says so
+  (`weights_root_recorded_at_round_one: false`). That root was made anew on 2026-12-12 (a new key, on
+  another machine), so those runs, proven against the earlier one (`c02b…`), verify only against it.
 - The placeholder hands the commitment's key to the verifier in plaintext with every opening. With
   the key and the sibling chaining values of the opened paths, anyone can test guesses for unopened
   chunks; per-leaf salts would not have this property. In the real proof, which is what `prove`

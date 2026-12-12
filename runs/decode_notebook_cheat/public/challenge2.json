@@ -6812,7 +6812,15 @@
      "down": 3
     },
     "lm_head": true
-   }
+   },
+   "skippable_work_if_column_challenged": 6292274.625791453
   }
+ },
+ "request": {
+  "positions": 4804,
+  "challenged": 1,
+  "forced": 1,
+  "evasion": 0.2,
+  "positions_for_detection": null
  }
 }

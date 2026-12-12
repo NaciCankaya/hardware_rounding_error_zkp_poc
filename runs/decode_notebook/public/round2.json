@@ -2,19 +2,19 @@
  "sequences": {
   "3": {
    "replay_reproduces_root": true,
-   "rebuild_seconds_cpu": 0.38259220123291016
+   "rebuild_seconds_cpu": 0.4001638889312744
   }
  },
  "columns": {
   "3/768": {
-   "root": "368d3f4371653dfe78a9a3e891784279743bce70bd0795f26d222e24047c0d89",
-   "key_commitment": "ed62720eed7c4be76fd1a2b582ffdf18db022fdbb83e0d37ac81e935113cca60",
+   "root": "05359db95c657b9d336bb60d7581dc387dba10ca8d1121d9121767e83962790c",
+   "key_commitment": "afaf1e94876b3ff4861c0376ac609dd72fcfe9659c840600d34d729269e42fdc",
    "groups": 5185,
    "leaves": 3944554,
    "chunks": 45437,
    "data_bytes": 43119872,
    "tree_bytes_kept": 586624,
-   "hash_seconds_python": 9.061907291412354,
+   "hash_seconds_python": 8.591167449951172,
    "column": {
     "sequence": 3,
     "position": 768,
@@ -24,19 +24,19 @@
     "split_k": {},
     "lm_head": false
    },
-   "commit_seconds": 9.103394746780396,
+   "commit_seconds": 8.633398532867432,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   },
   "3/1248": {
-   "root": "62241bccd17757177922104774d7270aa4d390bbe0c229856da1b3daeba679ff",
-   "key_commitment": "971bf7315767b468760bef6ff474744713582f951fbda692dd1d12c15f75ea4d",
+   "root": "d2c7aae74b2fec23e1f36ca7427d484ffcbe43a7fb4ceec97a181dbffe8316c2",
+   "key_commitment": "cc40436892c2733230d9f0d07dd131f191ab00a7393c8108667d6b83ca670094",
    "groups": 5185,
    "leaves": 5093098,
    "chunks": 67325,
    "data_bytes": 66408704,
    "tree_bytes_kept": 734080,
-   "hash_seconds_python": 12.510234832763672,
+   "hash_seconds_python": 12.5281240940094,
    "column": {
     "sequence": 3,
     "position": 1248,
@@ -46,19 +46,19 @@
     "split_k": {},
     "lm_head": false
    },
-   "commit_seconds": 12.555001497268677,
+   "commit_seconds": 12.574221134185791,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   },
   "3/1276": {
-   "root": "37cb6fcd1b9aebc99dc1a829ed4c0a0ae8b6aee96bdc4fc46f60246f600a09e8",
-   "key_commitment": "ce50a931cd948f6b3a63ceef5de02047b55defe54eccde2e93abc6b24a6f37a4",
+   "root": "4bd6c973318cb34fe83a6278634a7937f40f1d5c19c77f62be32b9a1cd35d84d",
+   "key_commitment": "74959202afa445e1bcfb1fd7d81cfb7d1efb5c19965d3daf6d5f4a1957a07f47",
    "groups": 5185,
    "leaves": 5158762,
    "chunks": 67325,
    "data_bytes": 67321088,
    "tree_bytes_kept": 734080,
-   "hash_seconds_python": 12.720848798751831,
+   "hash_seconds_python": 12.719367980957031,
    "column": {
     "sequence": 3,
     "position": 1276,
@@ -68,19 +68,19 @@
     "split_k": {},
     "lm_head": false
    },
-   "commit_seconds": 12.765058755874634,
+   "commit_seconds": 12.764989137649536,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   },
   "3/1860": {
-   "root": "a597648d9b91cfc544937f26ffa30dea2cbd9d4b97ba73ee545406dc9a6e24a4",
-   "key_commitment": "36bd2bd73fb7c1d5c19069093184c803a99d60c204bbbdaf4b0d429114ee7e81",
+   "root": "65371ec99372a601c1ca741f609468f08a3c0bd52a382e2e918e2a0fa6d7e9df",
+   "key_commitment": "773800d35683d5e13184d32016eb35ce160ded22d83c1d9fb30a26c21c685720",
    "groups": 8642,
    "leaves": 6712682,
    "chunks": 103334,
    "data_bytes": 100922368,
    "tree_bytes_kept": 1185888,
-   "hash_seconds_python": 17.493970155715942,
+   "hash_seconds_python": 17.546860456466675,
    "column": {
     "sequence": 3,
     "position": 1860,
@@ -93,7 +93,7 @@
     },
     "lm_head": true
    },
-   "commit_seconds": 17.57147979736328,
+   "commit_seconds": 17.62524700164795,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   }
