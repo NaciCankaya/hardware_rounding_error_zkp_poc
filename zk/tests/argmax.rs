@@ -148,6 +148,12 @@ fn others(logits: &[u16], t: usize) -> Vec<usize> {
     out.into_iter().collect()
 }
 
+/// The runner-up: the first index of the largest value below the token's.
+fn runner_up(logits: &[u16], t: usize) -> usize {
+    let top = order_key(logits[t]);
+    (0..logits.len()).filter(|&i| order_key(logits[i]) < top).max_by_key(|&i| (order_key(logits[i]), std::cmp::Reverse(i))).unwrap()
+}
+
 // ---------------------------------------------------------------- tests
 
 /// The order key's first index of the maximum is the vectors' token on every row, which
@@ -229,7 +235,7 @@ fn other_tokens_of_a_real_row_rejected() {
     let (x, t) = &real_rows()[0];
     let mut x = x.clone();
     x[151_000] = x[*t];
-    for u in [151_000, others(&x, *t)[0], x.len() - 1] {
+    for u in [151_000, runner_up(&x, *t), x.len() - 1] {
         assert!(!accepted(&argmax_statement(&x, u), argmax::trace_claiming(&x, u)), "{u}");
     }
     assert!(accepted(&argmax_statement(&x, *t), argmax::trace::<Val>(&x).unwrap().trace));
@@ -253,7 +259,7 @@ fn trace_columns() {
 fn prove_and_verify() {
     let (real, t) = &real_rows()[1];
     let small = hex16("3f80ffc07f80ffc0");
-    for (name, x, t, other) in [("real row", real.clone(), *t, others(real, *t)[0]), ("NaNs", small.clone(), 1, 3)] {
+    for (name, x, t, other) in [("real row", real.clone(), *t, runner_up(real, *t)), ("NaNs", small.clone(), 1, 3)] {
         let airs = argmax_statement(&x, t);
         let wit = argmax::trace::<Val>(&x).unwrap();
         let height = wit.trace.values.len() / NUM_COLS;
@@ -317,7 +323,7 @@ fn real_rows_from_the_pickles() {
         assert_eq!(wit.token, *t, "row {i}");
         let air = ArgmaxAir::new(x.len()).unwrap();
         assert_eq!(local(&air, &wit.trace), (BTreeSet::new(), BTreeSet::new()), "row {i}");
-        let u = others(x, *t)[0];
+        let u = runner_up(x, *t);
         assert_ne!(local(&air, &argmax::trace_claiming(x, u)), (BTreeSet::new(), BTreeSet::new()), "row {i}: {u}");
         println!("row {i}: token {t}, runner-up {u} rejected");
     }
