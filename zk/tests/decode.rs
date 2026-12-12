@@ -38,8 +38,8 @@ fn decode(op: Op) -> Statement {
     at(LAYER, op, POS, SPLIT)
 }
 
-/// Sequence 0's position 530 in the same step: 531 keys, 5 tiles, splits 0..3 with keys (2, 2
-/// and 1 tiles), 4..8 empty.
+/// A shorter row of the same step (as a shorter sequence's): 531 keys, 5 tiles, splits 0..3 with
+/// keys (2, 2 and 1 tiles), 4..8 empty.
 fn short(op: Op) -> Statement {
     at(LAYER, op, 530, SPLIT)
 }
@@ -52,8 +52,8 @@ fn split_cases() -> Vec<Statement> {
         // tile (13) and the one after it (12, reading 13's maximum), the first
         decode(Op::State(HEAD, vec![14, 13, 12, 0])),
         // the last key, the first of the last tile, the first of a split's first processed tile
-        // (1664: no sum before it), the first of the tile after it (1536: fused with the rescale)
-        // and the next of its lane, a key of the first tile
+        // (1664: no sum before it), the first keys of lanes 0 and 1 in the tile after it (1536,
+        // 1538: fused with the rescale), a key of the first tile
         decode(Op::Soft(HEAD, vec![1860, 1792, 1664, 1536, 1538, 5])),
         // the last block (5 keys), the first of the last tile (nothing before it), the first of
         // a split's first processed tile (104), the first of the tile after it (96: rescaled, after
