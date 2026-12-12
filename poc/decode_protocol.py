@@ -57,6 +57,8 @@ DEFAULTS = {
     "verifier_seed": 1,
     "force_columns": [],        # test aid: [[b, i], ...] always challenged
     "force_elements": [],       # test aid: element specs sampled in every challenged column
+    "cheat": None,              # dishonest prover: {"sequence": b, "step": j, "token": id} emits token id as generated
+                                # token j of sequence b (0: the prefill's) instead of the argmax, then generates on
 }
 
 
@@ -110,7 +112,7 @@ def serve(run, loaded=None):
     sh = shape(cfg)
     assert mask.sum(1).tolist() == list(sh.lens)
     keys = [_r1key(run, b) for b in range(sh.B)]
-    rec = G.serve(model, ids, mask, sh.new, keys, tok.pad_token_id)
+    rec = G.serve(model, ids, mask, sh.new, keys, tok.pad_token_id, cfg.get("cheat"))
     with open(_p(run, "private", "served.json"), "w") as f:           # what the client gets
         json.dump({"tokens": [s.pop("tokens") for s in rec["sequences"]]}, f)
     for b, s in enumerate(rec["sequences"]):
@@ -129,7 +131,7 @@ def replay(run, loaded=None):
     ids, mask = _batch(cfg, tok)
     cols = _columns(run)
     t0 = time.time()
-    rows, r1, rope, seqs = G.replay(model, ids, mask, cfg["new_tokens"], cols, tok.pad_token_id)
+    rows, r1, rope, seqs = G.replay(model, ids, mask, cfg["new_tokens"], cols, tok.pad_token_id, cfg.get("cheat"))
     served = json.load(open(os.path.join(run, "private", "served.json")))["tokens"]
     sh = shape(cfg)
     same = all(list(seqs[b, sh.P - sh.lens[b]:]) == served[b] for b in range(sh.B))

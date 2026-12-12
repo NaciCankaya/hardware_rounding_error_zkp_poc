@@ -96,10 +96,26 @@ class _Forwards:
             h.remove()
 
 
-def _generate(model, ids, mask, new, pad_id):
+def _cheat(P, cheat):
+    """The dishonest prover's logits processor: at generated token `step` (0: the prefill's) sequence `sequence`
+    emits `token` instead of the argmax; everything else, and every later step, is honest generation."""
+    from transformers import LogitsProcessor, LogitsProcessorList
+
+    class Force(LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            if input_ids.shape[1] - P == cheat["step"]:
+                scores = scores.clone()
+                scores[cheat["sequence"]] = -float("inf")
+                scores[cheat["sequence"], cheat["token"]] = 0.0
+            return scores
+    return LogitsProcessorList([Force()])
+
+
+def _generate(model, ids, mask, new, pad_id, cheat=None):
+    kw = {"logits_processor": _cheat(ids.shape[1], cheat)} if cheat else {}
     with torch.no_grad():
         g = model.generate(ids, attention_mask=mask, do_sample=False, max_new_tokens=new, eos_token_id=None,
-                           pad_token_id=pad_id, return_dict_in_generate=True)
+                           pad_token_id=pad_id, return_dict_in_generate=True, **kw)
     torch.cuda.synchronize()
     return g
 
@@ -122,7 +138,7 @@ def _kernel_summary(prof_json, n_forwards):
     return out
 
 
-def serve(model, ids, mask, new, keys, pad_id):
+def serve(model, ids, mask, new, keys, pad_id, cheat=None):
     """One generate with round one.  keys[b]: sequence b's R1 key.  Returns the round-one record: per sequence its
     root, token ids and message size; per forward the kernels; the GPU hash rate; and whether every generated token is
     the argmax of its logits."""
@@ -137,7 +153,7 @@ def serve(model, ids, mask, new, keys, pad_id):
     try:
         t0 = time.perf_counter()
         with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-            g = _generate(model, ids, mask, new, pad_id)
+            g = _generate(model, ids, mask, new, pad_id, cheat)
         t_gen = time.perf_counter() - t0
     finally:
         fw.remove()
@@ -176,7 +192,7 @@ def serve(model, ids, mask, new, keys, pad_id):
             "data_bytes": nbytes, "every_token_is_its_logits_argmax": greedy}
 
 
-def replay(model, ids, mask, new, columns, pad_id):
+def replay(model, ids, mask, new, columns, pad_id, cheat=None):
     """The same generate, keeping the challenged columns' rows.  columns: [(b, i)].  Returns (rows {(b, i): {name:
     array}}, r1 {b: {"tokens", "hidden", "k", "v"}} of the challenged sequences, rope {"cos", "sin"} of positions
     0 .. P + new - 2, and the tokens generated)."""
@@ -220,7 +236,7 @@ def replay(model, ids, mask, new, columns, pad_id):
     from .gpu import module_hooks
     hs = module_hooks(model, put, rot)
     try:
-        g = _generate(model, ids, mask, new, pad_id)
+        g = _generate(model, ids, mask, new, pad_id, cheat)
     finally:
         fw.remove()
         for h in hs:
