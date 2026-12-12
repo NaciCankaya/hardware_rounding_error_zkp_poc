@@ -14,7 +14,8 @@ its lane total, its (o, lse), and the combine's max, logsum, weights and BF16 ou
 tests/splitkv.rs computes too), so the file need not hold them.
 
 `combines`: decode.combine on given LSEs (FP32, -inf for an empty split) and outputs from `outputs` (SplitMix64):
-ties, zeros of both signs, kMaxSplits from 2 to 128 (four splits per lane), weights flushed to zero.
+ties, zeros of both signs, kMaxSplits from 2 to 128 (four splits per lane), weights flushed to zero, and inputs on which
+a wrong combine order or rounding count changes a committed value (found by search).
 """
 import json
 import math
@@ -151,7 +152,7 @@ ROWS = [  # name, batch, T, T_max, kind
     ("ns3_one_key", 1, 1, 300, "wide"),
 ]
 
-# name, NS, splits with keys, LSEs (a list, or a seed for random ones), spread
+# name, NS, splits with keys, LSEs (a list, FP32 patterns, or (seed, spread[, mean]) for random ones)[, seed of the outputs]
 COMBINES = [
     ("tie2", 2, 2, [3.25, 3.25]),
     ("zeros4", 4, 4, [-0.0, 0.0, -0.0, -1.5]),
@@ -162,6 +163,13 @@ COMBINES = [
     ("random128_100", 128, 100, (103, 4.0)),
     ("flushed33", 33, 33, (104, 200.0)),                   # weights far below the max flush to +0
     ("large33", 33, 20, (105, 3.0, 85.0)),                 # LSEs near 85
+    # found by search (tests/splitkv.rs needs them): the FMA chain in reverse split order gives another BF16 output
+    ("order33", 33, 33, [1.0] * 33, 9060),
+    # logsum in two roundings, FADD(FMUL(lg, ln 2), max), gives other weights than the FFMA (LSEs as FP32 patterns)
+    ("logsum29", 29, 29, "3fb70a3e 400258bf 3fcda741 3f9851ec 40506d3a 40299999 4050369d 403a3d70 402eb852 3fef5c29 "
+                         "3fc44445 404d3a06 40358bf2 40162fc9 403369d0 40017e4b 4055c28f 3f9f92c6 40055555 40670a3d "
+                         "404dddde 402d0369 401f258c 3f162fca 400b4e82 3f47ae14 4005f92c 3f3851ec 40688888"),
+    ("logsum9", 9, 9, "c16c28f5 c157f258 c182da74 c182b851 c166b851 c174bf25 c1791110 c15e6666 c171c28e"),
 ]
 
 
@@ -204,13 +212,15 @@ def main(out_path):
                      "out": "".join(f"{int(v):04x}" for v in out)})
         print(f"{name}: T={T} T_max={T_max} NS={ns}, {filled} with keys")
     combines = []
-    for i, (name, ns, filled, spec) in enumerate(COMBINES):
-        if isinstance(spec, list):
+    for i, (name, ns, filled, spec, *out_seed) in enumerate(COMBINES):
+        if isinstance(spec, str):
+            lse = np.array([int(x, 16) for x in spec.split()], np.uint32).view(np.float32)
+        elif isinstance(spec, list):
             lse = np.array(spec, np.float32)
         else:
             rng = np.random.default_rng(spec[0])
             lse = (rng.standard_normal(filled) * spec[1] + (spec[2] if len(spec) > 2 else 0.0)).astype(np.float32)
-        seed = 9000 + i
+        seed = out_seed[0] if out_seed else 9000 + i
         o = outputs(seed, filled)
         lses = [F32(x) for x in lse] + [F32(-np.inf)] * (ns - filled)
         outs = [o[s] for s in range(filled)] + [None] * (ns - filled)
