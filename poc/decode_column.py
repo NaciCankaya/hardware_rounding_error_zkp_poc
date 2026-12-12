@@ -241,6 +241,18 @@ class Column(S.Token):
         return {"sequence": self.b, "position": self.i, "forward": self.step, "rows": self.rows, "fa2_splits": self.ns,
                 "split_k": {p: s for p, s in self.splits.items() if s > 1}, "lm_head": self.head}
 
+    @property
+    def proof_name(self):
+        """The directory of the column's zero-knowledge proofs under proofs/ (poc/zk.py)."""
+        return f"zk_{self.b}_{self.i}"
+
+    def zk_column(self):
+        """The column as poc-zk's job file has it (zk/src/job.rs, "column"; poc::Column): the forward's rows, R1's
+        token ids, whether the LM head runs, and FlashAttention's split-KV schedule (its splits, T_max, the tile
+        width), or None for the standard kernel.  All from the batch's shape."""
+        fa2 = None if self.sp is None else {"splits": self.ns, "t_max": self.shape.t_max(self.step), "tile": W}
+        return {"rows": self.rows, "n_tokens": self.layouts["R1"].n_tokens, "lm_head": self.head, "fa2": fa2}
+
     # ---------------- sampling families: (spec prefix, count, work, output bits) ----------------
     def families(self):
         d, m = self.d, self.m

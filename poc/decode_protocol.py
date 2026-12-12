@@ -13,9 +13,12 @@ sequence that a forward computes; the verifier samples columns, then elements of
                               interiors through the emulator; commit R2 per challenged column
   verifier  challenge2        pick elements per column (poc/sampling.py, by work, the prefill demo's budget): the LM
                               head's outputs and the next token's argmax are elements like any other
-  prover    prove             proofs of the sampled elements (the placeholder: plaintext openings, poc/placeholder.py)
+  prover    prove             zero-knowledge proofs of the sampled elements (poc/zk.py), as for a prefill token; the
+                              elements without a circuit yet (zk.uncovered: the next token's argmax, RMSNorm and
+                              QK-norm over fewer than 16 rows) keep the placeholder (plaintext openings)
   verifier  verify            every proof against the public roots, RoPE tables against its own, and the kernels the
-                              prover reports against those the shape implies
+                              prover reports against those the shape implies; the verdict counts the elements per
+                              proof system (by_system)
 
 Keys: "R1/<b>" for sequence b's round one, "R2/<b>/<i>" for column (b, i).  run_dir/public is the verifier's,
 run_dir/private the prover's.
@@ -32,7 +35,7 @@ from . import blake3 as B3
 from . import config
 from . import decode as DC
 from . import decode_column as DCOL
-from . import placeholder, sampling
+from . import placeholder, sampling, zk
 from . import r1 as R1
 from . import rope as RP
 from . import slices as S
@@ -239,24 +242,28 @@ class Prover:
         return BC.open_leaves(self.r1tree, self.r1read, self.keys["R1"], lay, "R1", group, start, count)
 
     def prove(self, spec):
+        """The element's statement and its placeholder proof, whose witness poc/zk.py proves from (and drops)."""
         spec = tuple(spec)
         col = self.col
         aux = {"token_id": int(self.r1["tokens"][col.i])} if spec[0] == "embed" else None
         witness = element_witness(col, spec, aux, self.open)
+        # a split's end writes its o and its log-sum-exp in one statement: the witness opens both
+        witness["extra"] = [self.open((o[0], o[1], o[2], 1)) for o in zk.extra_outputs(col, spec)]
         statement = {"column": [col.b, col.i], "element": list(spec), "roots": dict(self.roots)}
         return statement, placeholder.prove(statement, witness)
 
 
 def prove(run):
-    P, t0, n = Prover(run), time.time(), 0
+    P, t0, n, zs = Prover(run), time.time(), 0, {}
     for key, specs in load(run, "challenge2.json")["elements"].items():
         b, i = map(int, key.split("/"))
         P.column(b, i)
         proofs = [P.prove(s) for s in specs]
+        proofs, zs[key] = zk.prove_token(run, P.cfg, P.col, proofs)
         n += len(proofs)
         with open(_p(run, "proofs", f"column_{b}_{i}.pkl"), "wb") as f:
             pickle.dump(proofs, f)
-    return {"proofs": n, "prove_seconds": time.time() - t0}
+    return {"proofs": n, "prove_seconds": time.time() - t0, "zk": zs}
 
 
 # ============================================================
@@ -328,7 +335,8 @@ def verify(run):
     kernels = _kernels_as_shape_implies(cfg, r1pub)
     for k in kernels:
         failures.append({"reason": "a forward ran other kernels than the batch's shape implies", **k})
-    by_kind, n = {}, 0
+    # every covered element is the zero-knowledge proof's; the others (zk.uncovered) the placeholder's
+    by_kind, by_system, placeholder_kinds, n = {}, {"zk": 0, "placeholder": 0}, {}, 0
     for key, specs in load(run, "challenge2.json")["elements"].items():
         b, i = map(int, key.split("/"))
         col = _column(run, cfg, b, i, rope)
@@ -340,19 +348,30 @@ def verify(run):
         if [tuple(st["element"]) for st, _ in proofs] != [tuple(s) for s in specs]:
             failures.append({"column": [b, i], "reason": "proofs do not cover the challenged elements"})
             continue
+        checked = zk.verify_token(run, cfg, col, specs, want, proofs)
         for statement, proof in proofs:
             n += 1
-            kind = statement["element"][0]
+            kind, spec = statement["element"][0], tuple(statement["element"])
             if statement["roots"] != want or statement["column"] != [b, i]:
                 ok, reason = False, "statement names different commitment roots or another column"
+            elif spec in checked:
+                ok, reason = checked[spec]
+            elif proof.get("system") != "placeholder-plaintext":
+                ok, reason = False, "no circuit covers the element, and its proof is not the placeholder's"
             else:
                 ok, reason = placeholder.verify(statement, proof, col, E)
+            if spec in checked:
+                by_system["zk"] += 1
+            else:
+                by_system["placeholder"] += 1
+                placeholder_kinds[kind] = placeholder_kinds.get(kind, 0) + 1
             c = by_kind.setdefault(kind, [0, 0])
             c[0] += 1
             c[1] += int(not ok)
             if not ok:
                 failures.append({"column": [b, i], "element": statement["element"], "reason": reason})
-    return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind,
+    return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind, "by_system": by_system,
+                                       "placeholder_by_kind": placeholder_kinds,
                                        "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
                                        "kernels_as_shape_implies": not kernels,
                                        "failures": failures[:50], "n_failures": len(failures),
