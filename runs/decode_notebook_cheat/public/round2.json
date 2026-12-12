@@ -2,19 +2,19 @@
  "sequences": {
   "3": {
    "replay_reproduces_root": true,
-   "rebuild_seconds_cpu": 0.39464735984802246
+   "rebuild_seconds_cpu": 0.3840749263763428
   }
  },
  "columns": {
   "3/1860": {
-   "root": "a8f3177ef52d6430a03e56f759ed133e47f9fc08ac78cd02161982641207c778",
-   "key_commitment": "47233e4d2e5749e6a49c7b62dc2111eef0da621c2ece38166af94466e56953a1",
+   "root": "fbdfb546c465a7caaae6e21b6d4d36bb4e0f4bf0113c547bfd12da9594d161b9",
+   "key_commitment": "b9a5dd417c44130eaf38b69c80e35a85ce946564214060afc0ccf8c2fe8c432a",
    "groups": 8642,
    "leaves": 6712682,
    "chunks": 103334,
    "data_bytes": 100922368,
    "tree_bytes_kept": 1185888,
-   "hash_seconds_python": 43.82354784011841,
+   "hash_seconds_python": 18.021037340164185,
    "column": {
     "sequence": 3,
     "position": 1860,
@@ -27,9 +27,10 @@
     },
     "lm_head": true
    },
-   "commit_seconds": 43.90205693244934,
-   "fa2_rows_computed": 2304,
+   "commit_seconds": 18.099279403686523,
+   "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   }
- }
+ },
+ "replay_kernels_as_schedule_implies": true
 }

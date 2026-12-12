@@ -90,8 +90,8 @@
  "placeholder_by_kind": {},
  "rope_tables_ok": true,
  "rope_ambiguous_entries": 48,
- "kernels_as_shape_implies": true,
+ "shape_supported": true,
  "failures": [],
  "n_failures": 0,
- "verify_seconds": 96.86998152732849
+ "verify_seconds": 94.31563353538513
 }

@@ -1,377 +1,40 @@
 {
  "sequences": [
   {
-   "root": "51a543d61090112db4597a42c66fb767fa5357551d5ba1b580dcdd18cc295526",
+   "root": "6eab20e94b2ef10e7e2a53f102e15fffbcfa8eb7450963c09ea1d2eebcbba3aa",
    "kernel_error_flag": 0,
    "positions": 543,
    "token_ids": 544,
    "data_bytes": 82851840,
-   "key_commitment": "f9bbfb9093ffdae85cad67a5abbecb13e8548d8b02b1843e4c7914db45b8b423"
+   "key_commitment": "2f0d04d215fd90d5f4b8a9a98d0f628bc1c0cfad5f07737e66d725348025ea9d"
   },
   {
-   "root": "8f1bff5ea421556df366f16d3ff69be25f14ae648adf2a8c1d7d929d2b80456f",
+   "root": "73f039ee5e4eaf61f160bcef47053cea5c8c21996873200ad0855d3293286c89",
    "kernel_error_flag": 0,
    "positions": 985,
    "token_ids": 986,
    "data_bytes": 150291456,
-   "key_commitment": "3436ff7766c2cdabc650253a51c6ac9bd40d2fa9bc582d8940249d173d364b24"
+   "key_commitment": "88b5ed7e063691bc26d8da4236621ac4e4bff2473e188913a8447a3e8596f24f"
   },
   {
-   "root": "8e974fca13068f52f69283dad37eb6ab39514f6ee09778405d3719b542ea5c89",
+   "root": "770af95f4a4bb4ba309a268050e2e52b83ea11f6d326fbe314c79b01635cee64",
    "kernel_error_flag": 0,
    "positions": 1402,
    "token_ids": 1403,
    "data_bytes": 213917696,
-   "key_commitment": "de3a6fb48a25babaaee0f881941d7b928079c30f4722d20a423941361e68fcd9"
+   "key_commitment": "3de444a70e070aac4ffb6edf640d9e889ec8609029963b11ea6152faf53ff13a"
   },
   {
-   "root": "de41ca2e3d41d79c32337dea424ba19ce91fe185116374b34069eb04b972f808",
+   "root": "f9ec05619ef6b7d6205a1894084da8fc1903aa459d92315f9f7817299fb2ec8f",
    "kernel_error_flag": 0,
    "positions": 1874,
    "token_ids": 1875,
    "data_bytes": 285935616,
-   "key_commitment": "1da04c2d418864d9264fb18719bf33fe15ac60de349397d7acd2cdb9fca3cd9d"
+   "key_commitment": "dd1b7e575da4489f359ce76625fe300bb1078bb33ba79dc8752519dd23d058ba"
   }
  ],
- "forwards": {
-  "0": {
-   "kernels": 2759,
-   "flash": [
-    "flash::flash_fwd_kernel (15, 4, 32)"
-   ],
-   "gemm": [
-    "nvjet_sm90_tst_128x232_64x4_2x1_v_bz_coopA_TNT",
-    "nvjet_sm90_tst_192x208_64x4_1x2_h_bz_coopB_TNT",
-    "nvjet_sm90_tst_256x144_64x4_1x2_h_bz_coopA_TNT",
-    "nvjet_sm90_tst_256x152_64x4_2x1_v_bz_coopA_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT"
-   ]
-  },
-  "1": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "2": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "3": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "4": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "5": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "6": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "7": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "8": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "9": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "10": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "11": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "12": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "13": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "14": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "15": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "16": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "17": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "18": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "19": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "20": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "21": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "22": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  },
-  "23": {
-   "kernels": 3011,
-   "flash": [
-    "flash::flash_fwd_splitkv_combine_kernel (32, 1, 1)",
-    "flash::flash_fwd_splitkv_kernel (1, 8, 32)"
-   ],
-   "gemm": [
-    "cublasLt::splitKreduce_kernel",
-    "nvjet_sm90_tst_128x8_64x12_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_384x8_64x4_2x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
-    "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_splitK_TNT"
-   ]
-  }
- },
- "generate_seconds_profiled": 4.297919266013196,
- "hash_seconds": 0.06255680997855961,
+ "generate_seconds": 1.8041870379820466,
+ "hash_seconds": 0.06364833796396852,
  "data_bytes": 732996608,
  "every_token_is_its_logits_argmax": false,
  "shape": {
@@ -388,5 +51,5 @@
   "root": "e939d49603b9e17d4fcbc9503c664781ad5e57e7f8015bf93b51695782a554ca",
   "key_commitment": "4b3b28d8ffb45fc52144337172a960effac5b7e026ee34e3307a2749a5faadaf"
  },
- "hash_gpu_bytes_per_second": 11717295179.393312
+ "hash_gpu_bytes_per_second": 11516351116.897211
 }

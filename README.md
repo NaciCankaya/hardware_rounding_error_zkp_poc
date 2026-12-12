@@ -737,7 +737,9 @@ Limits, in the order of their weight:
 
 Runs `runs/b3_smoke500`, `runs/b3_smoke500_cheat` and `runs/b3_smoke8000`. Serving-path times are
 medians of 15 rounds, interleaved in rotating order; the hash alone is timed with CUDA events. The
-CPU times (round two, prove, verify) are from one job at a time on the node.
+CPU times (round two, prove, verify) are from one job at a time on the node. These runs predate the
+`benchmark` phase: their serve job ran the timing rounds itself. Serving is now one committed
+prefill and nothing else, and the timing is its own phase (`python -m poc.cli benchmark RUN`).
 
 | | 500 tokens | 8,000 tokens |
 |---|---|---|
@@ -888,11 +890,18 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
   - A column has every element a prefill token has, computed the way its forward computes it.
   - The forward's row count sets every norm's reduction tree and cuBLAS's split-K: B × P in the prefill, B in a
     decode step.
-  - FlashAttention's kernel and splits follow from the batch size and the batch's longest sequence.
+  - FlashAttention's kernel and splits follow from the batch size, the batch's longest sequence, and whether the
+    prompts are padded (`decode_column.Shape.forward`). With padding, HF calls FlashAttention's variable-length entry
+    point, which splits decode steps only. Without (one prompt, or prompts of equal length) it calls the dense one,
+    which also splits the prompt forward: one prompt of 129 to 320 tokens runs in 2 or 3 splits.
   - Decode adds FlashAttention's split-KV elements: each split's output and log-sum-exp, and the combine's
     weights and output. It also adds the next token's argmax.
 - **Round one, per sequence:** its token ids (the last generated one included), the last layer's hidden states
   and every layer's keys and values. They are gathered from HF's cache and hashed on the GPU while serving.
+  Nothing else runs on the request: no profiler, no timing (the `benchmark` phase times it separately).
+- **The replay** reruns the same generate under the profiler. The kernels it ran must be those the shape implies;
+  otherwise the request is outside the emulator's model and the prover stops. Kernel dispatch is a function of the
+  shapes, the libraries and the GPU model, so the replay runs the served request's kernels.
 - **Challenges.** Round one's challenge picks columns uniformly among all positions of all sequences. Round two's
   picks elements per column, with the prefill demo's per-token budget and work weighting. The LM head's outputs and
   the argmax are elements like any other.
@@ -904,9 +913,11 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
     with MUFU.LG2 in `lg2.rs`);
   - the next token's argmax (`argmax.rs`);
   - RMSNorm's reduction tree below 16 rows (`rmsnorm_tree.rs`).
-- **The verifier** builds every statement from the roots and the batch's shape, and checks every proof and the RoPE
-  tables. It also checks the kernels the prover reports for each
-  forward against what the batch's shape implies: FlashAttention's splits, and split-K from the table.
+- **The verifier** checks that the request's shape is inside what the emulator and the circuits model (Qwen3-4B on
+  the H100 NVL, 1 to 256 sequences). It builds every statement from the roots and the batch's shape, and checks every
+  proof and the RoPE tables. It reads no kernel report: that would only be the prover's own claim, and the circuits
+  bind the arithmetic. The split-K table covers 1 to 256 rows; between 257 and 512 rows no projection splits K
+  (`research/decode/splitk_rows.py`, which also reproduces the table), and prefill's runs from 385 rows show none.
 
 Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new tokens each (4,804 columns):
 
@@ -914,13 +925,19 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
   - Four columns were challenged: three prompt positions, and one decode step with eight FlashAttention splits and
     split-K in `o_proj` and `down_proj`. All 3,831 sampled elements held.
   - The replay gave the served tokens and every round-one root.
-  - The emulated FlashAttention interiors gave the GPU's output at all 5,760 head rows recomputed.
+  - The emulated FlashAttention interiors gave the GPU's output at all 4,608 head rows.
 - **Batch 64, honest prover: accepted.** The prompts were 64 unique passages of 500 to 3,500 tokens (126,500 in all,
   127,972 columns), with 24 new tokens each.
   - Four columns were challenged: three prompt positions in a prefill forward of 224,000 rows, and one decode step
     with FlashAttention's standard kernel and split-K in `down_proj`. All 4,221 sampled elements held.
   - Replay and round one agreed as at batch 4, and the FlashAttention interiors gave the GPU's output at all
     4,608 head rows.
+- **Short prompts, at the schedule's boundaries** (`research/decode/schedule_check.py`): one prompt of 128, 129, 192,
+  256, 257, 320 and 321 tokens, and two of 63 and 64 or 64 and 64, each with 2 new tokens and the last prompt
+  position challenged. The prompt forward ran in 1, 2, 2, 2, 3, 3 and 1 attention splits for the single prompts, and
+  with split-K for the 128-row pairs. In every case the replay ran the kernels the schedule implies, no emulated head
+  row differed from the GPU's, and every sampled element (107 to 132 per run) was proven in zero knowledge and
+  accepted.
 - **Prover that emits a wrong token: rejected.** It put token 1000 where the argmax was 13, at one generated
   position. When that column was challenged, its argmax element failed. The element was forced into the sample for
   this test (`force_elements`).
@@ -945,7 +962,8 @@ The runs above used the plaintext reference proofs. `decode.ipynb` runs the same
 splits and split-K.
 - **Honest prover: accepted.** All 4,081 sampled elements were proven in zero knowledge, every kind included, none by
   the plaintext reference. That took 276 proofs (one per bundle) of 922,512 BLAKE3 compressions, 4.1 GB in all, and
-  3 minutes end to end on 64 cores. Verifying took 97 s.
+  3 minutes end to end on 64 cores. Verifying took 94 s. Round one added 0.70% to generate (the `benchmark`
+  phase, apart from serving).
 - **The wrong-token prover: rejected.** Its argmax element could not be proven; its other 1,166 elements were.
   Without forcing, a single wrong token is caught with probability 3.2 × 10⁻⁵ per run: 0.083% that its column is
   challenged, times 3.9% that the argmax is then sampled.
@@ -1012,7 +1030,7 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
   decode protocol ([above](#the-decode-protocol)), greedy only; no sampler (temperature,
   top-p, random draw).
 - H100 only, and `seq_len >= 385`: below that FlashAttention-2 uses kernels the emulator does not
-  model. cuBLAS must not pick a split-K kernel; the round-one job reports the kernels it saw.
+  model. cuBLAS must not pick a split-K kernel; the replay checks the kernels it ran.
 - RoPE's cos/sin tables are produced on the GPU and checked against the verifier's own (above); at
   about 1e-4 of the entries either BF16 neighbour is accepted.
 - Layer-0 spot checks are off by default (`layer0_checks: 0`); each one is 3,082 elements in 65

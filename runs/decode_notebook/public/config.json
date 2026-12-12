@@ -27,6 +27,6 @@
   ]
  ],
  "force_elements": [],
- "time_round1": 5,
+ "benchmark_rounds": 9,
  "cheat": null
 }

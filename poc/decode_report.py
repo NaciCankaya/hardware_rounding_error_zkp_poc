@@ -82,7 +82,7 @@ def verdict(run):
     for kind, (n, bad) in sorted(v["by_kind"].items(), key=lambda kv: -kv[1][0]):
         print(f"   {kind:<12} {n:>8} {bad:>7}")
     print(f"   RoPE tables equal the verifier's own: {v['rope_tables_ok']} ({v['rope_ambiguous_entries']} entries where "
-          f"both neighbours are accepted); kernels as the batch's shape implies: {v['kernels_as_shape_implies']}")
+          f"both neighbours are accepted); the request's shape inside the modelled domain: {v['shape_supported']}")
     for f in v["failures"][:10]:
         print(f"   FAILED column {f.get('column')} element {f.get('element')}: {f['reason']}")
     return v

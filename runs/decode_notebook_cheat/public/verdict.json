@@ -42,7 +42,7 @@
  "placeholder_by_kind": {},
  "rope_tables_ok": true,
  "rope_ambiguous_entries": 48,
- "kernels_as_shape_implies": true,
+ "shape_supported": true,
  "failures": [
   {
    "column": [
@@ -56,5 +56,5 @@
   }
  ],
  "n_failures": 1,
- "verify_seconds": 26.72437882423401
+ "verify_seconds": 26.661497116088867
 }
