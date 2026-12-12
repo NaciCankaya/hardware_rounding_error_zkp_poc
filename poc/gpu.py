@@ -103,37 +103,47 @@ def cheat_hooks(model, cheat):
     return [mod.register_forward_hook(flip)]
 
 
-def _install(model, cap, cheat=None):
-    base, last = model.model, len(model.model.layers) - 1
-    hs = cheat_hooks(model, cheat)
-    out = lambda name: (lambda m, a, o: cap.add(name, o[0]))
-    inp = lambda name: (lambda m, a: cap.add(name, a[0][0]))
+def module_hooks(model, put, rot=None):
+    """Read-only hooks on every module whose output (or input) an element reads, shared by the prefill capture and the
+    decode replay (poc/decode_gpu.py).  put(name, x, layer): x the module's output, or its input for res1 and mul,
+    with its batch dimension; layer None for embed, final_norm and logits.  The layer's output is put as "res2" for
+    every layer (the last one's is round one's hidden state).  rot(cos, sin): the rotary tables, if given."""
+    base, hs = model.model, []
+    first = lambda o: o[0] if isinstance(o, tuple) else o
+    out = lambda name, l=None: (lambda m, a, o: put(name, first(o), l))
+    inp = lambda name, l: (lambda m, a: put(name, a[0], l))
     hs.append(base.embed_tokens.register_forward_hook(out("embed")))
     for l, layer in enumerate(base.layers):
         at, mlp = layer.self_attn, layer.mlp
-        hs += [layer.input_layernorm.register_forward_hook(out("rms1")),
-               at.q_proj.register_forward_hook(out("q_proj")), at.k_proj.register_forward_hook(out("k_proj")),
-               at.q_norm.register_forward_hook(out("q_norm")), at.k_norm.register_forward_hook(out("k_norm")),
-               at.o_proj.register_forward_hook(out("o_proj")),
-               layer.post_attention_layernorm.register_forward_pre_hook(inp("res1")),
-               layer.post_attention_layernorm.register_forward_hook(out("rms2")),
-               mlp.gate_proj.register_forward_hook(out("gate")), mlp.up_proj.register_forward_hook(out("up")),
-               mlp.act_fn.register_forward_hook(out("silu")),
-               mlp.down_proj.register_forward_pre_hook(inp("mul")), mlp.down_proj.register_forward_hook(out("down"))]
-
-        def layer_out(m, a, o, l=l):
-            if l == last:
-                cap.hidden = _bits(o[0])                  # last-layer hidden state of every token
-            else:
-                cap.add("res2", o[0])
-        hs.append(layer.register_forward_hook(layer_out))
+        hs += [layer.input_layernorm.register_forward_hook(out("rms1", l)),
+               at.q_proj.register_forward_hook(out("q_proj", l)), at.k_proj.register_forward_hook(out("k_proj", l)),
+               at.q_norm.register_forward_hook(out("q_norm", l)), at.k_norm.register_forward_hook(out("k_norm", l)),
+               at.o_proj.register_forward_hook(out("o_proj", l)),
+               layer.post_attention_layernorm.register_forward_pre_hook(inp("res1", l)),
+               layer.post_attention_layernorm.register_forward_hook(out("rms2", l)),
+               mlp.gate_proj.register_forward_hook(out("gate", l)), mlp.up_proj.register_forward_hook(out("up", l)),
+               mlp.act_fn.register_forward_hook(out("silu", l)),
+               mlp.down_proj.register_forward_pre_hook(inp("mul", l)), mlp.down_proj.register_forward_hook(out("down", l)),
+               layer.register_forward_hook(out("res2", l))]
     hs.append(base.norm.register_forward_hook(out("final_norm")))
     hs.append(model.lm_head.register_forward_hook(out("logits")))
-
-    def rot(m, a, o):
-        cap.cos, cap.sin = _bits(o[0][0]), _bits(o[1][0])
-    hs.append(base.rotary_emb.register_forward_hook(rot))
+    if rot is not None:
+        hs.append(base.rotary_emb.register_forward_hook(lambda m, a, o: rot(o[0], o[1])))
     return hs
+
+
+def _install(model, cap, cheat=None):
+    last = len(model.model.layers) - 1
+
+    def put(name, x, l):
+        if name == "res2" and l == last:
+            cap.hidden = _bits(x[0])                          # last-layer hidden state of every token
+        else:
+            cap.add(name, x[0])
+
+    def rot(cos, sin):
+        cap.cos, cap.sin = _bits(cos[0]), _bits(sin[0])
+    return cheat_hooks(model, cheat) + module_hooks(model, put, rot)
 
 
 def run(model, ids, rows=None, cheat=None, past=None):
@@ -236,17 +246,7 @@ def time_round1(model, ids, key, n=15, hash_repeats=20, commit_ids=None, kv=True
     roots = []
     fns = {"plain": lambda: forward(model, ids, past), "keep": lambda: _keep_only(model, ids, past),
            "serve": lambda: roots.append(commit_round1(model, ids, key, **kw)[0])}
-    for f in fns.values():                                 # warm-up
-        f()
-    times = {k: [] for k in fns}
-    order = list(fns)
-    for i in range(n):
-        for k in order[i % 3:] + order[:i % 3]:
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            fns[k]()
-            torch.cuda.synchronize()
-            times[k].append(time.perf_counter() - t0)
+    times = interleaved(fns, n)
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
     return {"root": root, "kernel_error_flag": err | err_chk, "bounds_checked_kernel_same_root": root_chk == root,
             "repeat_roots_identical": all(r == root for r in roots), "data_bytes": nbytes,
@@ -254,6 +254,21 @@ def time_round1(model, ids, key, n=15, hash_repeats=20, commit_ids=None, kv=True
             "timing_rounds": n, "timings_seconds": times,
             "hash_gpu_seconds_median": ts[len(ts) // 2], "hash_gpu_seconds_min": ts[0],
             "hash_gpu_bytes_per_second": nbytes / ts[len(ts) // 2]}
+
+
+def interleaved(fns, n):
+    """Wall times of each function, n rounds in rotating order after one warm-up call each: {name: [seconds]}."""
+    for f in fns.values():
+        f()
+    times, order = {k: [] for k in fns}, list(fns)
+    for i in range(n):
+        for k in order[i % len(order):] + order[:i % len(order)]:
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            fns[k]()
+            torch.cuda.synchronize()
+            times[k].append(time.perf_counter() - t0)
+    return times
 
 
 def kernels(model, ids, past=None):

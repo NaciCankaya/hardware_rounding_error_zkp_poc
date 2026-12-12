@@ -36,7 +36,7 @@ from . import placeholder, sampling
 from . import r1 as R1
 from . import rope as RP
 from . import slices as S
-from .protocol import _dump, _key, _p, _weights_pub, commit, load
+from .protocol import FA2Rows, _dump, _key, _p, _weights_pub, commit, element_witness, load, r2_getter
 
 DEFAULTS = {
     "model": "Qwen/Qwen3-4B",
@@ -141,54 +141,18 @@ def replay(run, loaded=None):
     return {"replay_seconds": time.time() - t0, "columns": cols, "same_tokens_as_served": same}
 
 
-class FA2Rows:
-    """FlashAttention's interiors of one column, per (layer, head), computed with the emulator when needed (the
-    standard kernel's, slices.fa2_row, or the split-KV kernel's, decode_column.split_row_interiors), each checked
-    against the GPU's output."""
-
-    def __init__(self, E, col, rows, r1, keep=64):
-        self.E, self.col, self.rows, self.r1, self.keep, self.cache = E, col, rows, r1, keep, {}
-        self.recomputed = self.differing = 0
-
-    def __call__(self, l, h):
-        if (l, h) not in self.cache:
-            if len(self.cache) >= self.keep:
-                self.cache.pop(next(iter(self.cache)))
-            col, d = self.col, self.col.d
-            g = h // (d.heads // d.kv_heads)
-            q = self.rows["q_rope"][l].reshape(d.heads, d.head_dim)[h]
-            k, v = self.r1["k"][l, :col.m, g], self.r1["v"][l, :col.m, g]
-            if col.sp is None:
-                r = S.fa2_row(self.E, q, k, v, col.c)
-            else:
-                r = DCOL.split_row_interiors(self.E, q, k, v, col.c, col.scale, col.sp)
-            self.differing += int(not np.array_equal(r["out"], self.rows["fa2_out"][l].reshape(d.heads, d.head_dim)[h]))
-            self.cache[(l, h)] = r
-            self.recomputed += 1
-        return self.cache[(l, h)]
-
-
-def r2_getter(col, rows, fa2):
-    """Values of R2's groups for column col: its interior rows (rows[name]: [L, ...] or one row) and FA2's."""
+def fa2_rows(E, col, rows, r1, keep=64, strict=True):
+    """FlashAttention's interiors of one column (protocol.FA2Rows): the standard kernel's (slices.fa2_row) or the
+    split-KV kernel's (decode_column.split_row_interiors)."""
     d = col.d
 
-    def get(name):
-        if name in ("embed", "final_norm"):
-            return rows[name][None]
-        if name == "logits":
-            return rows[name]
-        l, rest = name[1:].split("/", 1)
-        l = int(l)
-        if rest.startswith("fa2/"):
-            _, h, kind = rest.split("/")
-            return fa2(l, int(h))[kind]
-        a = rows[rest][l]
-        if rest in ("rms1", "rms2"):
-            return a[None]
-        if rest in ("q_norm", "k_norm", "fa2_out"):
-            return a.reshape(-1, d.head_dim)
-        return a.reshape(-1)
-    return get
+    def compute(l, h):
+        g = h // (d.heads // d.kv_heads)
+        q, k, v = rows["q_rope"][l][h], r1["k"][l, :col.m, g], r1["v"][l, :col.m, g]
+        if col.sp is None:
+            return S.fa2_row(E, q, k, v, col.c)
+        return DCOL.split_row_interiors(E, q, k, v, col.c, col.scale, col.sp)
+    return FA2Rows(compute, lambda l, h: rows["fa2_out"][l][h], keep, strict)
 
 
 def commit2(run):
@@ -213,9 +177,9 @@ def commit2(run):
         col = _column(run, cfg, b, i, rope)
         r1 = dict(np.load(os.path.join(run, "private", f"r1_{b}.npz")))
         rows = rows_all[(b, i)]
-        fa2 = FA2Rows(E, col, rows, r1)
+        fa2 = fa2_rows(E, col, rows, r1, strict=False)
         t0 = time.time()
-        tree, st = commit(_r2key(run, b, i), col.layouts["R2"], r2_getter(col, rows, fa2))
+        tree, st = commit(_r2key(run, b, i), col.layouts["R2"], r2_getter(rows, fa2, col.d))
         with open(_p(run, "private", f"r2_tree_{b}_{i}.pkl"), "wb") as f:
             pickle.dump(tree, f)
         st.update(column=col.describe(), commit_seconds=time.time() - t0, fa2_rows_computed=fa2.recomputed,
@@ -253,8 +217,8 @@ class Prover:
             self.seq = b
         self.col = _column(self.run, self.cfg, b, i, self.rope)
         rows = self.rows[(b, i)]
-        self.fa2 = FA2Rows(self.E, self.col, rows, self.r1)
-        self.r2read = r2_getter(self.col, rows, self.fa2)
+        self.fa2 = fa2_rows(self.E, self.col, rows, self.r1)
+        self.r2read = r2_getter(rows, self.fa2, self.d)
         self.r2tree = pickle.load(open(os.path.join(self.run, "private", f"r2_tree_{b}_{i}.pkl"), "rb"))
         r1s, r2s = self.r1pub["sequences"][b], self.r2pub[f"{b}/{i}"]
         self.roots = {"W": self.wpub["root"], "Wkey": self.wpub["key_commitment"], "R1": r1s["root"],
@@ -276,9 +240,7 @@ class Prover:
         spec = tuple(spec)
         col = self.col
         aux = {"token_id": int(self.r1["tokens"][col.i])} if spec[0] == "embed" else None
-        out = col.output(spec)
-        witness = {"inputs": [self.open(r) for r in col.inputs(spec, aux)],
-                   "output": self.open((out[0], out[1], out[2], 1)), "aux": aux}
+        witness = element_witness(col, spec, aux, self.open)
         statement = {"column": [col.b, col.i], "element": list(spec), "roots": dict(self.roots)}
         return statement, placeholder.prove(statement, witness)
 

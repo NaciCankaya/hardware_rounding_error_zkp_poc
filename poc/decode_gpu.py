@@ -188,15 +188,18 @@ def replay(model, ids, mask, new, columns, pad_id):
     for b, i in columns:
         f = 0 if i < lens[b] else i - lens[b] + 1
         want.setdefault(f, []).append((b, (P - lens[b] + i) if f == 0 else 0, i))
-    longest = int(np.argmax(lens))
+    longest, last_layer = int(np.argmax(lens)), len(model.model.layers) - 1
     rows, rope, hidden = {}, {}, []
     fw = _Forwards(model)
 
-    def put(name, x, last=False):                          # x: [B, S, ...] of the current forward
+    def put(name, x, layer=None):                          # x: [B, S, ...] of the current forward
+        if name == "res2" and layer == last_layer:
+            hidden.append(x)                                # round one's hidden states
+        last = name == "logits"                             # the LM head runs on the last position only
         for b, r, i in want.get(fw.n, []):
             if last and not (fw.n > 0 or i == lens[b] - 1):
                 continue
-            rows.setdefault((b, i), {}).setdefault(name, []).append(_bits(x[b, -1] if last else x[b, r]).reshape(-1))
+            rows.setdefault((b, i), {}).setdefault(name, []).append(_bits(x[b, -1] if last else x[b, r]))
 
     orig = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
 
@@ -206,31 +209,16 @@ def replay(model, ids, mask, new, columns, pad_id):
         put("fa2_out", o[0])
         return o
     AttentionInterface.register("flash_attention_2", fa2)
-    base, hs = model.model, []
-    out = lambda n, last=False: (lambda m, a, o: put(n, o[0] if isinstance(o, tuple) else o, last))
-    inp = lambda n: (lambda m, a: put(n, a[0]))
-    hs.append(base.embed_tokens.register_forward_hook(out("embed")))
-    for l, layer in enumerate(base.layers):
-        at, mlp = layer.self_attn, layer.mlp
-        for mod, n in ((layer.input_layernorm, "rms1"), (at.q_proj, "q_proj"), (at.k_proj, "k_proj"),
-                       (at.q_norm, "q_norm"), (at.k_norm, "k_norm"), (at.o_proj, "o_proj"),
-                       (layer.post_attention_layernorm, "rms2"), (mlp.gate_proj, "gate"), (mlp.up_proj, "up"),
-                       (mlp.act_fn, "silu"), (mlp.down_proj, "down"), (layer, "res2")):
-            hs.append(mod.register_forward_hook(out(n)))
-        hs.append(layer.post_attention_layernorm.register_forward_pre_hook(inp("res1")))
-        hs.append(mlp.down_proj.register_forward_pre_hook(inp("mul")))
-    hs.append(base.layers[-1].register_forward_hook(lambda m, a, o: hidden.append(o[0] if isinstance(o, tuple) else o)))
-    hs.append(base.norm.register_forward_hook(out("final_norm")))
-    hs.append(model.lm_head.register_forward_hook(out("logits", last=True)))
 
-    def rot(m, a, o):
-        cos, sin = o[0][longest], o[1][longest]              # the longest sequence: its real positions
+    def rot(cos, sin):
+        cos, sin = cos[longest], sin[longest]                # the longest sequence: its real positions
         if fw.n == 0:
             rope["cos"], rope["sin"] = [_bits(cos)], [_bits(sin)]
         else:
             rope["cos"].append(_bits(cos[-1:]))
             rope["sin"].append(_bits(sin[-1:]))
-    hs.append(base.rotary_emb.register_forward_hook(rot))
+    from .gpu import module_hooks
+    hs = module_hooks(model, put, rot)
     try:
         g = _generate(model, ids, mask, new, pad_id)
     finally:
@@ -284,22 +272,12 @@ def time_round1(model, ids, mask, new, keys, pad_id, n=9, hash_repeats=20):
     hidden states, generate + round one end to end (gather into R1's layout and hash, every sequence); and the hashes
     alone (CUDA events) on the gathered tensors."""
     from . import b3gpu
+    from .gpu import interleaved
+    roots = []
     fns = {"plain": lambda: _generate(model, ids, mask, new, pad_id),
            "keep": lambda: _round1(model, ids, mask, new, keys, pad_id, hash_=False),
-           "serve": lambda: _round1(model, ids, mask, new, keys, pad_id)}
-    roots = [fns["serve"]()]
-    for f in fns.values():
-        f()
-    times, order = {k: [] for k in fns}, list(fns)
-    for i in range(n):
-        for k in order[i % 3:] + order[:i % 3]:
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            r = fns[k]()
-            torch.cuda.synchronize()
-            times[k].append(time.perf_counter() - t0)
-            if k == "serve":
-                roots.append(r)
+           "serve": lambda: roots.append(_round1(model, ids, mask, new, keys, pad_id))}
+    times = interleaved(fns, n)
     # the hashes alone: every sequence's message, gathered once, hashed repeatedly
     B, P = ids.shape
     lens = mask.sum(1).tolist()

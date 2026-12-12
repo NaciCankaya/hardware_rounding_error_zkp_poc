@@ -169,23 +169,32 @@ def r2_getter(rows, fa2, d, hist=None, t=None):
 
 
 class FA2Rows:
-    """The prover's FA2 interiors of one challenged token, recomputed with the emulator per (layer, head)
-    when an opening needs them (they are not stored).  Sampled elements come in layer/head order, so a
-    small cache serves the consecutive openings of one head."""
+    """The prover's FA2 interiors of one challenged token (or decode column), recomputed with the emulator per
+    (layer, head) when an opening needs them (they are not stored).  Sampled elements come in layer/head order, so a
+    small cache serves the consecutive openings of one head.  compute(l, h): the interiors, with "out"; expected(l, h):
+    the GPU's output of that head row.  strict: a differing output raises (the prover), else it is counted (commit2)."""
 
-    def __init__(self, E, d, t, rows, hist, keep=64):
-        self.E, self.d, self.t, self.rows, self.hist, self.keep, self.cache = E, d, t, rows, hist, keep, {}
-        self.recomputed = 0
+    def __init__(self, compute, expected, keep=64, strict=True):
+        self.compute, self.expected, self.keep, self.strict, self.cache = compute, expected, keep, strict, {}
+        self.recomputed = self.differing = 0
+
+    @classmethod
+    def prefill(cls, E, d, t, rows, hist, keep=64):
+        m = t + 1
+
+        def compute(l, h):
+            g = h // (d.heads // d.kv_heads)
+            return S.fa2_row(E, rows["q_rope"][l, h], hist["k"][l, :m, g], hist["v"][l, :m, g], d.scale_log2)
+        return cls(compute, lambda l, h: rows["fa2_out"][l, h], keep)
 
     def __call__(self, l, h):
         if (l, h) not in self.cache:
             if len(self.cache) >= self.keep:
                 self.cache.pop(next(iter(self.cache)))
-            d, m = self.d, self.t + 1
-            g = h // (d.heads // d.kv_heads)
-            r = S.fa2_row(self.E, self.rows["q_rope"][l, h], self.hist["k"][l, :m, g], self.hist["v"][l, :m, g],
-                          d.scale_log2)
-            assert np.array_equal(r["out"], self.rows["fa2_out"][l, h]), (l, h)
+            r = self.compute(l, h)
+            if not np.array_equal(r["out"], self.expected(l, h)):
+                assert not self.strict, (l, h)
+                self.differing += 1
             self.cache[(l, h)] = r
             self.recomputed += 1
         return self.cache[(l, h)]
@@ -418,7 +427,7 @@ class Prover:
         self.tok = S.Token(self.d, self.cfg["seq_len"], t, self.rope["cos"][j], self.rope["sin"][j], self.kv, self.ctx)
         rows_t = {k: v[i] for k, v in self.rows.items()}
         hist = {"k": rows_t.pop("hist_k"), "v": rows_t.pop("hist_v")} if "hist_k" in rows_t else self.r1
-        self.fa2 = FA2Rows(self.E, self.d, t, rows_t, hist)
+        self.fa2 = FA2Rows.prefill(self.E, self.d, t, rows_t, hist)
         self.read["R2"] = r2_getter(rows_t, self.fa2, self.d, hist, t)
         self.keys["R2"] = BC.key(self.key, f"R2/{t}")
         self.trees["R2"] = pickle.load(open(os.path.join(self.run, "private", f"r2_tree_{t}.pkl"), "rb"))
@@ -448,11 +457,16 @@ class Prover:
     def prove(self, spec):
         spec = tuple(spec)
         aux = {"token_id": int(self.r1["tokens"][self.tok.t - self.tok.ctx])} if spec[0] == "embed" else None
-        out = self.tok.output(spec)
-        witness = {"inputs": [self.open(r) for r in self.tok.inputs(spec, aux)],
-                   "output": self.open((out[0], out[1], out[2], 1)), "aux": aux}
+        witness = element_witness(self.tok, spec, aux, self.open)
         statement = {"token": self.tok.t, "M": self.cfg["seq_len"], "element": list(spec), "roots": dict(self.roots)}
         return statement, placeholder.prove(statement, witness)
+
+
+def element_witness(tok, spec, aux, open_ref):
+    """The openings of an element's inputs and output (open_ref(tree, group, start, count) -> opening), and aux."""
+    out = tok.output(spec)
+    return {"inputs": [open_ref(r) for r in tok.inputs(spec, aux)], "output": open_ref((out[0], out[1], out[2], 1)),
+            "aux": aux}
 
 
 L0_ROOTS = ("W", "Wkey", "R1", "R1key")
