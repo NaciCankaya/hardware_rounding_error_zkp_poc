@@ -57,13 +57,18 @@ pub struct Key {
 /// its columns 8a + 2t + s in the order of 2a + s; the first one continues from the lane's last
 /// key of the tile after it, fused with the rescale.
 pub fn lane(n: usize, keys: usize) -> Key {
-    let (tile, col) = (n / TILE, n % TILE);
+    lane_in::<TILE>(n, keys)
+}
+
+/// `lane` for tiles of W keys: a lane's columns are 8a + 2t + s for a < W / 8.
+pub fn lane_in<const W: usize>(n: usize, keys: usize) -> Key {
+    let (tile, col) = (n / W, n % W);
     let (t, i) = (col % 8 / 2, 2 * (col / 8) + col % 2);
     let column = |i: usize| 8 * (i / 2) + 2 * t + i % 2;
     if i > 0 {
-        return Key { index: n, prev: Some(TILE * tile + column(i - 1)), fused: false };
+        return Key { index: n, prev: Some(W * tile + column(i - 1)), fused: false };
     }
-    let prev = (0..16).rev().map(|i| TILE * (tile + 1) + column(i)).find(|&k| k < keys);
+    let prev = (0..W / 4).rev().map(|i| W * (tile + 1) + column(i)).find(|&k| k < keys);
     Key { index: n, prev, fused: prev.is_some() }
 }
 
@@ -80,7 +85,7 @@ pub fn soft(score: u32, mx: u32, r: u32, l_prev: Option<u32>, fused: bool, scale
 }
 
 #[derive(Clone, Debug)]
-pub struct SoftAir {
+pub struct SoftAir<const W: usize = TILE> {
     pub keys: Vec<Key>,
     /// c, an FP32 pattern.
     pub scale: u32,
@@ -121,7 +126,7 @@ const NUM_COLS: usize = size_of::<SoftCols<u8>>();
 /// The inputs of one key: its score, its tile's (mx, r), the lane's sum before it.
 pub type Inputs = (u32, u32, u32, Option<u32>);
 
-impl SoftAir {
+impl<const W: usize> SoftAir<W> {
     pub fn height(&self) -> usize {
         self.keys.len().max(MIN_HEIGHT).next_power_of_two()
     }
@@ -162,7 +167,7 @@ impl SoftAir {
     }
 }
 
-impl<F: Field> BaseAir<F> for SoftAir {
+impl<F: Field, const W: usize> BaseAir<F> for SoftAir<W> {
     fn width(&self) -> usize {
         NUM_COLS
     }
@@ -176,7 +181,7 @@ impl<F: Field> BaseAir<F> for SoftAir {
         for (row, key) in values.chunks_mut(NUM_SCHEDULE_COLS).zip(&self.keys) {
             let s: &mut ScheduleCols<F> = view_mut(row);
             (s.active, s.chained, s.fused) = (F::ONE, F::from_bool(key.prev.is_some()), F::from_bool(key.fused));
-            (s.score_at, s.state_at) = (F::from_usize(2 * key.index), F::from_usize(4 * (key.index / TILE)));
+            (s.score_at, s.state_at) = (F::from_usize(2 * key.index), F::from_usize(4 * (key.index / W)));
             (s.prev_at, s.entry_at) = (F::from_usize(3 * key.prev.unwrap_or(0)), F::from_usize(3 * key.index));
         }
         Some(RowMajorMatrix::new(values, NUM_SCHEDULE_COLS))
@@ -195,7 +200,7 @@ impl<F: Field> BaseAir<F> for SoftAir {
     }
 }
 
-impl<AB: InteractionBuilder> Air<AB> for SoftAir
+impl<AB: InteractionBuilder, const W: usize> Air<AB> for SoftAir<W>
 where
     AB::F: Field,
 {
