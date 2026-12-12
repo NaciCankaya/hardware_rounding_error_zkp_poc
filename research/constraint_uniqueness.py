@@ -17,7 +17,8 @@ Inputs and outputs of a row:
     value it sends over the trace is one of them.  The schedule of an operation's rows is preprocessed, so a prover
     cannot move a message to another row; with every row's outputs fixed by its inputs, the trace's are, row after
     row.  The first row has no row before it: a column that every row hands on unchanged (RMSNorm's r, fixed on
-    its tail row) is given to it by the row after.
+    its tail row) is given to it by the row after; so is the first row of a segment the row before hands nothing
+    on to (a head row of the split-KV combine, whose logsum is fixed on its l-row).
 
 What it shows and what not.  Per row the answer is exact over the field (every equation is modulo the Goldilocks
 prime, every column a field element, a lookup is membership in its table).  It is a statement about the rows checked,
@@ -270,13 +271,13 @@ def system(air, r, known):
     prev = air.polys(air.prev_order, r, "prev", known) if air.linked else {}
     cons = [own[c] for c in air.constraints if not air.next[c]] + [prev[c] for c in air.linked]
     outs = [(own[c], 0) for c in air.linked]                   # what the row hands to the next one
-    if r == 0:
-        # the first row has no row before it: a column that every row hands on unchanged (next.c = c, a value
-        # fixed on another row, like RMSNorm's r) is given to it by the next row
-        for c in air.linked:
-            s = single(own[c])
-            if s and air.repeats(c):
-                cons.append(own[c])
+    # the first row has no row before it: a column that every row hands on unchanged (next.c = c, a value fixed on
+    # another row, like RMSNorm's r) is given to it by the next row.  So is the first row of a segment of rows that
+    # hand a column on (a head row of the split-KV combine: the row before hands it nothing, its constraint vanishes)
+    for c in air.linked:
+        s = single(own[c])
+        if s and air.repeats(c) and (r == 0 or const(prev[c]) == 0):
+            cons.append(own[c])
     lookups = []
     for k, m in enumerate(air.messages):
         bus, fields, count = m["bus"], [own[f] for f in m["fields"]], own[m["count"]]
