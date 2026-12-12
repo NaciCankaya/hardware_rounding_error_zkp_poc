@@ -15,7 +15,8 @@ the plaintext reference the proofs are tested against; no verdict depends on it.
 around the proofs is real.
 
 **Scenario:** prefill inference, Qwen3-4B, one H100, stock HuggingFace transformers with cuBLAS and
-FlashAttention-2 2.8.3, batch 1. Decode is out of scope.
+FlashAttention-2 2.8.3, batch 1. The protocol does not cover decode yet; the emulator does
+([below](#decode-and-batched-requests-the-emulator-measured)).
 
 Start with `poc.ipynb`. It runs the whole protocol and is checked in with its outputs.
 
@@ -837,6 +838,32 @@ the embedding commits it as one more weight tensor, `lm_head.w`, which the LM he
 - **Memory**: the weights take 65.5 GB of the H100's 80; the serving step, which keeps every layer's
   key and value rows on the GPU until they are hashed, ran at 16,000 tokens.
 
+## Decode and batched requests: the emulator (measured)
+
+The emulator also reproduces what the protocol does not cover yet: decode, and batched requests whose prompts are
+padded to one length (`poc/decode.py`). This holds for Qwen3-4B with HF transformers' greedy `generate` and
+FlashAttention 2.8.3, on an H100 NVL, at batch sizes 1 to 256, with equal or unequal prompt lengths and contexts up
+to 32,000 tokens.
+- **Whole generated tokens:** 12 tokens of a real `generate` at batch 4 and 64 were recomputed on the CPU from what a
+  verifier would have. That is the token id, its position, the sequence's earlier keys and values, the batch size and
+  the batch's longest sequence. All 34.2M values matched, every layer's intermediates, the final norm and the logits,
+  and so did the next token, 12 of 12.
+- **The prompt's forward of a padded batch** at batch 4 and 64: 12 positions, 33.0M values, all matched. The first
+  generated token matched at all 4 last positions.
+
+A step's batch matters even when the tokens agree. The same prompt at batch 4 and at batch 64 gave the same tokens,
+yet about 75% of its intermediate values differ between the two.
+
+What decode adds to prefill's model:
+- cuBLAS's split-K, at some batch sizes of `o_proj` and `down_proj`;
+- PyTorch's reduction tree for small row counts;
+- FlashAttention's split-KV kernel, with MUFU.LG2, and its combine kernel;
+- the next token's argmax.
+
+The checks behind each are in [`research/decode/`](research/decode/README.md). The split-K choices
+(`data/h100_decode_splitk.json`) were measured on the H100 NVL and differ on other GPU models. Commitments,
+sampling and zero-knowledge proofs for decode are not built yet.
+
 ## Setup
 
 One NVIDIA H100 (every result here is from an H100 80GB HBM3, SXM), CUDA 13, Python 3.12.
@@ -893,8 +920,9 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
 ## Limits
 
 - Prefill, batch 1, one sequence, optionally continuing an earlier request's KV cache
-  (`context_len`, a multiple of 16; honest prover only). No decode, no sampler (temperature, top-p,
-  random draw).
+  (`context_len`, a multiple of 16; honest prover only). No decode in the protocol (the emulator
+  covers it, [above](#decode-and-batched-requests-the-emulator-measured)), no sampler (temperature,
+  top-p, random draw).
 - H100 only, and `seq_len >= 385`: below that FlashAttention-2 uses kernels the emulator does not
   model. cuBLAS must not pick a split-K kernel; the round-one job reports the kernels it saw.
 - RoPE's cos/sin tables are produced on the GPU and checked against the verifier's own (above); at

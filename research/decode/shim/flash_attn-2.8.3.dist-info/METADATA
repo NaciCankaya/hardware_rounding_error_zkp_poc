@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: flash-attn
+Version: 2.8.3
+Summary: metadata-only shim: the package is a FlashAttention 2.8.3 source build on PYTHONPATH (local.env POC_FA2_PATH) (no pip install); lets transformers see flash_attn 2.8.3 so attn_implementation="flash_attention_2" loads it
