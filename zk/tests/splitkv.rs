@@ -877,7 +877,10 @@ fn prove_and_verify() {
 /// The honest traces for the uniqueness check (`export.rs`), every kind of row: the split's
 /// end (first, inner and last rows, a lane without keys, padding), the combine's weights (e-,
 /// l- and s-rows, rows with and without an add, padding), its outputs (a chain's first, inner
-/// and last rows, padding), and the main loop's AIRs at W = 128.
+/// and last rows, padding), and the main loop's AIRs at W = 128. The outputs are the entries the
+/// exported rows write, each on its own; a message that reads entries (a key's lane sum before
+/// it, a block's accumulator before it) also reads one no exported row writes, so the check takes
+/// it for an input, as it is (it tells reads from writes by that).
 #[test]
 fn export() {
     if std::env::var("POC_ZK_EXPORT").is_err() {
@@ -908,13 +911,16 @@ fn export() {
     export_trace("splitkv_state", &air, &trace, bus, &[1], Some(&[(4 * 31, 4 * 33)]));
     let keys: Vec<Key> = [3968, 3969, 3976, 4095, 4096].into_iter().map(|n| if n < 4096 { sp31.key(n) } else { sp32.key(n) }).collect();
     let (Stmt::Soft(air), trace) = soft_stmt(&t, &keys) else { unreachable!() };
-    export_trace("splitkv_soft", &air, &trace, bus, &[2], Some(&[(3 * 3968, 3 * 4097)]));
+    // 4095 continues 4094's lane sum, which no exported row writes
+    let entries: Vec<(usize, usize)> = [3968, 3969, 3976, 4095, 4096].iter().map(|&n| (3 * n, 3 * n + 3)).collect();
+    export_trace("splitkv_soft", &air, &trace, bus, &[2], Some(&entries));
     let sp3 = &t.splits[3];
     let mut small_v = t.clone();
     small_v.dim = 2;
     small_v.v = t.v.iter().map(|r| r[..2].to_vec()).collect();
     small_v.acc = t.acc.iter().map(|a| a.iter().take(2).copied().collect()).collect();
-    let blocks: Vec<Block> = [24, 25].into_iter().map(|b| sp3.block(b)).collect();
+    // a tile's first block (24, no block before it in its split) and a later one (26, after 25)
+    let blocks: Vec<Block> = [24, 26].into_iter().map(|b| sp3.block(b)).collect();
     let (Stmt::Value(air), trace) = value_stmt(&small_v, blocks) else { unreachable!() };
-    export_trace("splitkv_value", &air, &trace, bus, &[0], Some(&[(2 * 2 * 24, 2 * 2 * 26)]));
+    export_trace("splitkv_value", &air, &trace, bus, &[0], Some(&[(2 * 2 * 24, 2 * 2 * 25), (2 * 2 * 26, 2 * 2 * 27)]));
 }
