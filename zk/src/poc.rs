@@ -10,7 +10,8 @@
 //! Rms          rms2      = rmsnorm(res1, rms2.w)                       ("rms", l, 2)
 //! Gemm(proj)   proj[n]   = bf16(dot(x, proj.w[n]))                     ("gemm", l, proj, n)
 //!                          x = rms2 for gate and up, mul for down,
-//!                              rms1 for q and k, fa2_out for o
+//!                              rms1 for q and k, fa2_out for o;
+//!                          split-K (`Statement::splits` > 1): `splitk.rs`
 //! Silu         silu[j]   = silu(gate[j])                               ("silu", l, j)
 //! Mul          mul[j]    = bf16(silu[j] · up[j])                       ("mul", l, j)
 //! Res          res2[j]   = bf16(res1[j] + down[j])                     ("res", l, 2, j)
@@ -98,6 +99,7 @@ use crate::rmsnorm::{self, HiddenRmsNormAir, STREAM_W, STREAM_X, STREAM_Y};
 use crate::rope::{self, RopeAir, RopeRow};
 use crate::silu::silu;
 use crate::soft::{self, SoftAir};
+use crate::splitk::SplitKAir;
 use crate::stark::{self, FriChoice, HiddenProof, HidingConfig, Val};
 use crate::state::{StateAir, TILE, Tile};
 use crate::table::SILU;
@@ -706,6 +708,10 @@ pub struct Statement {
     /// An element of the layer-0 spot check of the token (`token`): R2's root and key
     /// commitment are the check's commitment's, of the tensors `L0_GROUPS`.
     pub layer0: bool,
+    /// A GEMM's split-K (`splitk.rs`): K in this many chunks, each its own chain from +0, the
+    /// FP32 partials added in chunk order. 1: one chain over all of K, and every other
+    /// operation. Public, from a table per shape and batch size.
+    pub splits: usize,
 }
 
 /// The tensors of a layer-0 spot check's commitment, in its order (`slices.l0_groups`): what
@@ -971,6 +977,10 @@ impl Statement {
         let spot = matches!(self.op, Op::Embed | Op::Rms1 | Op::Gemm(Proj::K, _) | Op::GemmV(_) | Op::QkNorm(Qk::K, _) | Op::Rope(Qk::K, _));
         if self.layer0 && (!spot || self.layer != 0 || self.ctx > 0 || d.kv_rows) {
             return Err(Error::Statement(format!("{} of layer {} after {} cached is no element of a layer-0 spot check", self.op.name(), self.layer, self.ctx)));
+        }
+        if self.splits != 1 {
+            let Op::Gemm(proj, _) = &self.op else { return Err(Error::Statement(format!("{} with split-K over {} chunks", self.op.name(), self.splits))) };
+            crate::splitk::chunks(d.r2_values(proj.io().0), self.splits).map_err(Error::Statement)?;
         }
         let (e, n) = self.elements();
         let mut sorted = e.to_vec();
@@ -1426,6 +1436,7 @@ impl Statement {
             Op::Embed => PocAir::Embed(self.embed_air(key.unwrap_or_default())),
             Op::Rms | Op::Rms1 | Op::FinalNorm => PocAir::Rms(HiddenRmsNormAir { h: d.hidden }),
             Op::QkNorm(..) => PocAir::Rms(HiddenRmsNormAir { h: d.head_dim }),
+            Op::Gemm(proj, e) if self.splits != 1 => PocAir::SplitK(SplitKAir::new(d.r2_values(proj.io().0), e.len(), self.splits).expect("a checked statement")),
             Op::Gemm(proj, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.r2_values(proj.io().0), m: 1, n: e.len() }, fp32: false }),
             Op::LmHead(e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.hidden, m: 1, n: e.len() }, fp32: false }),
             Op::GemmV(e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.hidden, m: 1, n: e.len() }, fp32: false }),
@@ -1544,6 +1555,12 @@ impl Statement {
                 let b: Vec<Vec<u16>> = e.iter().map(|&n| rows(n)).collect::<Result<_, _>>()?;
                 let (trace, results) = kwalk(&all(0)?, &b, air.height())?;
                 let outputs = e.iter().zip(&results).map(|(&n, &r)| Ok((n, at(out, n)?.into(), fp32_to_bf16_rne(r).into())));
+                (trace, outputs.collect::<Result<_, Error>>()?)
+            }
+            (Op::Gemm(_, e), PocAir::SplitK(air)) => {
+                let b: Vec<Vec<u16>> = e.iter().map(|&n| rows(n)).collect::<Result<_, _>>()?;
+                let (trace, results) = air.trace::<Val>(&all(0)?, &b.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+                let outputs = e.iter().zip(&results).map(|(&n, r)| Ok((n, at(out, n)?.into(), r.bf16.into())));
                 (trace, outputs.collect::<Result<_, Error>>()?)
             }
             (Op::GemmV(e), PocAir::KWalk(air)) => {
@@ -1843,6 +1860,7 @@ pub enum PocAir {
     Embed(EmbedAir),
     Rms(HiddenRmsNormAir),
     KWalk(HiddenKWalkAir),
+    SplitK(SplitKAir),
     Point(PointAir),
     Rope(RopeAir),
     State(StateAir),
@@ -1858,6 +1876,7 @@ macro_rules! each_air {
             PocAir::Embed($a) => $e,
             PocAir::Rms($a) => $e,
             PocAir::KWalk($a) => $e,
+            PocAir::SplitK($a) => $e,
             PocAir::Point($a) => $e,
             PocAir::Rope($a) => $e,
             PocAir::State($a) => $e,

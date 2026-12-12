@@ -619,6 +619,7 @@ pub fn blank(layer: usize, op: Op, tokens: usize, token: usize, ctx: usize) -> S
         cos,
         sin,
         layer0: false,
+        splits: 1,
     }
 }
 

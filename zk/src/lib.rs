@@ -8,7 +8,8 @@
 //! row (`embed.rs`), the final norm and the LM head. Every input and output is opened inside
 //! the proof from the PoC's keyed BLAKE3 commitments (`poc.rs`), the statements of a token
 //! share proofs (`bundle.rs`), and the lookups' terminals a proof publishes are masked
-//! (`mask.rs`). The command line is `main.rs` and `job.rs`.
+//! (`mask.rs`). A GEMM may be split-K, as cuBLAS runs some at decode's batch sizes (`splitk.rs`).
+//! The command line is `main.rs` and `job.rs`.
 
 pub mod air;
 pub mod align;
@@ -45,6 +46,7 @@ pub mod rmsnorm;
 pub mod rope;
 pub mod silu;
 pub mod soft;
+pub mod splitk;
 pub mod splitkv;
 pub mod stark;
 pub mod state;

@@ -19,6 +19,8 @@
 //!                                                                            is 0, of final_norm and lm_head the last
 //!               "head": h,                                                   score, state, soft, value
 //!               "rope": {"cos": [...], "sin": [...]},                        qrope, krope: the position's tables
+//!               "splits": s,                                                 a GEMM's split-K (`splitk.rs`): K in
+//!                                                                            s chunks; 1 if absent
 //!               "elements": [...],                                           none for rms, rms1, embed, final_norm
 //!               "challenge": [...],                                          verify: the challenged elements, if more
 //!               "absent": bool,                                              verify: the prover gave no proof of it
@@ -113,6 +115,9 @@ pub struct Batch {
     /// The RoPE tables of the token's position, for the RoPE operations.
     #[serde(default)]
     pub rope: Option<RopeTables>,
+    /// A GEMM's split-K: K in this many chunks (`poc::Statement::splits`); none: 1.
+    #[serde(default)]
+    pub splits: Option<usize>,
     #[serde(default)]
     pub elements: Vec<usize>,
     /// The challenged elements, where `elements` are only those the prover could prove.
@@ -249,6 +254,7 @@ impl Batch {
             cos: self.rope.as_ref().map_or(vec![], |r| r.cos.clone()),
             sin: self.rope.as_ref().map_or(vec![], |r| r.sin.clone()),
             layer0: jobs.layer0,
+            splits: self.splits.unwrap_or(1),
         };
         st.check()?;
         let (d, l) = (&st.dims, st.layer);
