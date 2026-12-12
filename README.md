@@ -122,8 +122,15 @@ challenge; in deployment, across requests or a day's pool), and which elements o
 get proven (round two; `phi` and the weighting). The KV commitment is what lets these multiply: it
 fixes every value one column reads from another before the challenge, so a request is correct exactly
 when every column is correct against the commitments, and one column is a self-contained check.
-With N columns checked, a fraction q of all positions whose column holds a lie, and s the chance that
-a checked column's lie is sampled, detection is about 1 − e^(−N·q·s).
+With N of M columns checked (drawn without replacement), K columns holding a lie, and s the chance that a
+checked lying column's lie is sampled, a lie evades with probability E[(1 − s)^J], J hypergeometric (N
+draws, K of M marked): about e^(−N·q·s) with q = K/M when N is much smaller than M. In general the
+columns' lies differ, and the exact probability is the mean over all N-column draws of the product of
+their miss probabilities (`sampling.request_evasion`). The two levels do not combine into a bound on
+the request's total faked work: a lie concentrated in few columns evades whenever none of them is
+drawn, however large it is. What a request's challenge does bound is the number of columns: with 2 of
+500 positions challenged, as in the demo, a lie must reach at least 277 of them to be caught with
+probability 80% (`sampling.columns_for_detection`); a deployment draws its N from many requests.
 
 | | Across columns | Within a column |
 |---|---|---|
@@ -151,22 +158,24 @@ token, would.
 
 **Within a column.** Each element is sampled with probability `min(1, λ · work)`, with λ chosen so that a fraction `phi`
 of a challenged token's work is proven (`poc/sampling.py`). A cheater then gains the same skipped
-work per unit of risk wherever they cheat, and can skip at most `ln(1/evasion) / (λ · token rate)`
-multiply-accumulates in the whole sequence while staying undetected with probability `evasion`.
-Sampling bounds how much can be wrong, not whether one element is wrong: the single flipped bit in
-the notebook's cheater demo is sampled with probability about 2·10⁻⁶ unless forced.
+work per unit of risk wherever they cheat within a column. Once a column is challenged, its faked
+elements are all missed with probability at most e^(−λ · their work), so faking more than
+`ln(1/evasion) / λ` multiply-accumulates in it is caught with probability at least 1 − `evasion`.
+This is a statement about a challenged column, not about the request (above). Sampling bounds how
+much can be wrong, not whether one element is wrong: the single flipped bit in the notebook's cheater
+demo is sampled with probability about 2·10⁻⁶ unless forced.
 
 **By threshold and confidence** (`bound` and `confidence` in the config, in place of `phi`):
 λ = ln(1/(1 − confidence)) / (bound · W) for a challenged token of work W, so faking more than a share
-`bound` of its work is caught with probability at least `confidence`. The expected number of samples,
+`bound` of its work is caught with probability at least `confidence`, given that the token is challenged. The expected number of samples,
 ln(1/(1 − confidence)) / bound, is then the same for every model (2,302 for 0.1% at 90%), while `phi`
 gives a larger model more of them: at `phi` = 0.1% Qwen3-32B draws about 3,000 per token, Qwen3-4B
 about 990.
 
 **Combined weighting** (`weighting: "combined"`, `phi_bits`): p = min(1, max(λ_w·work, λ_b·bits)),
 with λ_w set so the work rule alone proves `phi` of the work and λ_b so the bits rule alone samples
-`phi_bits` of the token's output bits. Both bounds hold at once: skipped work at most
-ln(1/evasion)/λ_w, falsified output bits at most ln(1/evasion)/λ_b. Work and output bits are fixed by
+`phi_bits` of the token's output bits. Both bounds hold at once in a challenged column: skipped work at
+most ln(1/evasion)/λ_w, falsified output bits at most ln(1/evasion)/λ_b. Work and output bits are fixed by
 the model's shapes and dtypes, so the probabilities reveal nothing about values. Per challenged token
 (500-token sequence, `phi` = 0.1%):
 
@@ -192,9 +201,9 @@ tokens from the whole sequence, not only challenged ones, and the prover proves 
 committed layer-0 key and value rows follow from its committed token id and its position: embedding
 lookup, RMSNorm, `k_proj`/`v_proj`, QK-norm, RoPE, each element of it proven in zero knowledge
 ([below](#layer-0-spot-checks-in-zero-knowledge)). One check is about 5.2M multiply-accumulates
-(0.13% of a token's work), so a verifier can afford many: with c checks, a replaced or shifted
-prefix of P tokens out of M is caught with probability 1 − (1 − P/M)^c (about 94% for 46 of 500
-with 30 checks). The RoPE tables come from the verifier: `poc/rope.py` computes them from the
+(0.13% of a token's work), so a verifier can afford many: with c checks drawn without replacement, a
+replaced or shifted prefix of P tokens out of M is caught with probability 1 − C(M − P, c)/C(M, c)
+(95.0% for 46 of 500 with 30 checks; 1 − (1 − P/M)^c = 94.5% is a slightly lower approximation). The RoPE tables come from the verifier: `poc/rope.py` computes them from the
 positions (float64 cos/sin) and accepts either BF16 neighbour only where the value lies within 4
 FP32 ulps of a rounding midpoint, where CUDA's cosf/sinf may land on the other side (6 of 128,000
 entries at 500 tokens, 8 of 2 million differ in practice at 8,000).
@@ -203,8 +212,8 @@ entries at 500 tokens, 8 of 2 million differ in practice at 8,000).
 layer-0 rows for the prefix positions and swaps those positions' residual stream for the hidden
 prompt's state after layer 0, or after any later layer; everything downstream is again honest
 arithmetic. The false elements are then the residual adds of one layer in the prefix positions' own
-columns. They are found only if one of those positions is challenged, about 1 − (1 − P/M)^n with
-n challenged tokens (18% for 46 of 500 with n = 2), and the false adds are sampled: 0.06% per
+columns. They are found only if one of those positions is challenged, 1 − C(M − P, n)/C(M, n) with
+n challenged tokens (17.6% for 46 of 500 with n = 2), and the false adds are sampled: 0.06% per
 layer's worth under work weighting, 36% under output-bits weighting. Sampling bounds the fraction of
 falsified positions; a short hidden prompt is a small fraction. Not demonstrated.
 

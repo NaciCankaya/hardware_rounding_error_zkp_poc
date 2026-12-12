@@ -586,19 +586,21 @@ def challenge2(run):
                                             "expected_elements", "proven_work_fraction", "sampled_bits_fraction",
                                             "work_weighted_mean_element")}
         plans[str(t)]["sampled"] = len(specs)
+        # what a challenged token's sample bounds (conditional on the token being challenged)
         if cfg["weighting"] in ("bits", "combined"):
-            rate = cfg["n_tokens"] / cfg["seq_len"]
             plans[str(t)]["falsifiable_bits_if_token_challenged"] = sampling.falsified_bits_bound(pl, cfg["evasion"])
-            plans[str(t)]["falsifiable_bits_overall"] = sampling.falsified_bits_bound(pl, cfg["evasion"], rate)
         if cfg["weighting"] in ("work", "combined"):
-            rate = cfg["n_tokens"] / cfg["seq_len"]
             plans[str(t)]["skippable_work_if_token_challenged"] = sampling.skipped_work_bound(pl, cfg["evasion"])
-            plans[str(t)]["skippable_work_overall"] = sampling.skipped_work_bound(pl, cfg["evasion"], rate)
     l0 = []
     if cfg.get("layer0_checks"):
         rng0 = np.random.default_rng([cfg["verifier_seed"], 3])
         l0 = sorted(int(j) for j in rng0.choice(cfg["seq_len"], size=min(cfg["layer0_checks"], cfg["seq_len"]), replace=False))
-    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "layer0_tokens": l0})
+    # across the request: n of its M positions are challenged; a lie in fewer positions than this evades more often
+    # than `evasion`, however large it is in each (sampling.columns_for_detection; forced tokens not counted)
+    M, n = cfg["seq_len"], cfg["n_tokens"]
+    request = {"positions": M, "challenged": n, "evasion": cfg["evasion"],
+               "positions_for_detection": sampling.columns_for_detection(M, n, cfg["evasion"])}
+    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request, "layer0_tokens": l0})
 
 
 def verify(run):

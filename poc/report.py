@@ -80,22 +80,26 @@ def challenge2(run):
         extra = f", {100 * pl['sampled_bits_fraction']:.2f}% of its output bits" if "sampled_bits_fraction" in pl else ""
         print(f"token {t}: {pl['sampled']:,} of {pl['elements']:,} elements sampled "
               f"({pl['weighting']} weighting, {100 * pl.get('proven_work_fraction', pl['phi']):.2f}% of the token's work proven{extra})")
-        if "falsifiable_bits_overall" in pl:
+        if "falsifiable_bits_if_token_challenged" in pl:
             print(f"   output bits a cheater can falsify with a {100 * cfg['evasion']:.0f}% chance of going undetected: "
                   f"{pl['falsifiable_bits_if_token_challenged']:,.0f} if this token is challenged "
                   f"(about {pl['falsifiable_bits_if_token_challenged'] / 16:,.0f} BF16 values)")
-        if "skippable_work_overall" in pl:
+        if "skippable_work_if_token_challenged" in pl:
             print(f"   work-weighted mean element: {pl['work_weighted_mean_element']:,.0f} multiply-accumulates")
             print(f"   work a cheater can skip with a {100 * cfg['evasion']:.0f}% chance of going undetected: "
-                  f"{pl['skippable_work_if_token_challenged'] / 16e6:.2f}M block FMAs if this token is challenged, "
-                  f"{pl['skippable_work_overall'] / 16e6:.0f}M overall ({cfg['n_tokens']} of {cfg['seq_len']} tokens challenged; "
-                  f"one token is {pl['total_work'] / 16e6:.0f}M)")
+                  f"{pl['skippable_work_if_token_challenged'] / 16e6:.2f}M block FMAs if this token is challenged "
+                  f"(one token is {pl['total_work'] / 16e6:.0f}M)")
+    if "request" in c:
+        r = c["request"]
+        print(f"across the request: {r['challenged']} of {r['positions']} positions challenged, so a lie must reach at least "
+              f"{r['positions_for_detection']} positions to be caught with probability {100 * (1 - r['evasion']):.0f}%, "
+              f"even if each of them is caught once challenged; a lie in fewer positions evades more often, however large")
     return c
 
 
 def verdict(run):
     v = P.load(run, "verdict.json")
-    print(f"ACCEPTED: {v['accepted']}   ({v['proofs_checked']:,} proofs checked in {v['verify_seconds']:.1f} s, {v['n_failures']} failed)")
+    print(f"ACCEPTED: {v['accepted']}   ({v['proofs_checked']:,} elements checked in {v['verify_seconds']:.1f} s, {v['n_failures']} failed)")
     print(f"   {'element kind':<12} {'checked':>8} {'failed':>7}")
     for kind, (n, bad) in sorted(v["by_kind"].items(), key=lambda kv: -kv[1][0]):
         print(f"   {kind:<12} {n:>8} {bad:>7}")
