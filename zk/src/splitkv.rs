@@ -454,3 +454,178 @@ where
         send(builder, STREAM_LSE, s.lse_at, [lse_lo, lse_hi], s.first);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+
+    use std::collections::BTreeSet;
+
+    use p3_field::PrimeCharacteristicRing;
+
+    use super::*;
+    use crate::faults::breaks;
+    use crate::stark::Val;
+
+    const DIM: usize = 4;
+    /// The softmax scale 1/sqrt(128).
+    const SCALE: u32 = 0x3DB5_04F3;
+    /// Rows 0..4: the end of a one-key split (the last of a row of 4097 keys and 33 splits),
+    /// lanes 1..3 without keys; rows 4..8: a split of a full tile; row 8: the first padding row.
+    const A: usize = 0;
+    const PAD: usize = 2 * DIM;
+    const ACC: [[f32; DIM]; 2] = [[1.5, -0.75, 3.0, 0.125], [-2.0, 0.5, 6.25, -0.375]];
+    const LANES: [[f32; 4]; 2] = [[1.5, 0.0, 0.0, 0.0], [0.5, 1.25, 2.0, 0.75]];
+    const MAX: [f32; 2] = [2.5, -1.0];
+
+    fn air() -> SplitEndAir {
+        let a = splits(4097, 33, 4097)[32].split_end();
+        assert_eq!(a.lanes.map(|l| l.is_some()), [true, false, false, false]);
+        SplitEndAir { ends: vec![a, splits(4200, 33, 4200)[3].split_end()], dim: DIM, scale: SCALE }
+    }
+
+    fn inputs() -> Vec<EndInputs> {
+        (0..2).map(|k| (ACC[k].map(f32::to_bits).to_vec(), core::array::from_fn(|t| (k == 1 || t == 0).then(|| LANES[k][t].to_bits())), MAX[k].to_bits())).collect()
+    }
+
+    fn honest() -> RowMajorMatrix<Val> {
+        let t = air().trace(&inputs()).unwrap().0;
+        assert!(breaks(&air(), &t).nothing());
+        t
+    }
+
+    fn row(t: &mut RowMajorMatrix<Val>, r: usize) -> &mut EndCols<Val> {
+        view_mut(&mut t.values[r * NUM_COLS..(r + 1) * NUM_COLS])
+    }
+
+    /// What a prover gives split A's gadgets; `None`: the honest operand for what the gadgets
+    /// before it give.
+    #[derive(Clone, Copy, Default)]
+    struct Claim {
+        /// The lane sums added on the first row, and the last add's operands.
+        lanes: Option<[u32; 4]>,
+        total: Option<(u32, u32)>,
+        /// The arguments of the reciprocal and of LG2.
+        rcp: Option<u32>,
+        lg2: Option<u32>,
+        /// inv on the first row, and from a later row on; the factor of a row's product.
+        inv: Option<u32>,
+        switch: Option<(usize, u32)>,
+        factor: Option<(usize, u32)>,
+        /// The operands of the FMUL and of the FFMA on the first row.
+        lmul: Option<(u32, u32)>,
+        ffma: Option<(u32, u32, u32)>,
+    }
+
+    /// Fills split A's rows from the claim, every gadget on the results of those before it.
+    fn fill(t: &mut RowMajorMatrix<Val>, claim: Claim) {
+        let b = f32::to_bits;
+        let mut inv = 0;
+        for d in 0..DIM {
+            let first = d == 0;
+            let row = row(t, A + d);
+            let l = if first { claim.lanes.unwrap_or(LANES[0].map(b)) } else { [0; 4] };
+            let s02 = fp32::fill_add(&mut row.sum02, l[0], l[2]).unwrap();
+            let s13 = fp32::fill_add(&mut row.sum13, l[1], l[3]).unwrap();
+            let (ta, tb) = if first { claim.total.unwrap_or((s02, s13)) } else { (s02, s13) };
+            let total = fp32::fill_add(&mut row.total, ta, tb).unwrap();
+            let v = if first { total } else { ONE };
+            let r = rcp::fill(&mut row.rcp, if first { claim.rcp.unwrap_or(v) } else { ONE }).unwrap();
+            if first {
+                inv = claim.inv.unwrap_or(r);
+            }
+            if let Some((_, other)) = claim.switch.filter(|s| s.0 == d) {
+                inv = other;
+            }
+            row.inv = Val::from_u32(inv);
+            let factor = claim.factor.filter(|f| f.0 == d).map_or(inv, |f| f.1);
+            let o = fp32::fill_mul(&mut row.scaled, b(ACC[0][d]), factor).unwrap();
+            (row.o_lo[0], row.o_hi[0]) = (Val::from_u32(o & 0xFFFF), Val::from_u32(o >> 16));
+            let lg = lg2::fill(&mut row.lg2, if first { claim.lg2.unwrap_or(v) } else { ONE }).unwrap();
+            let (ma, mb) = if first { claim.lmul.unwrap_or((lg, LN2)) } else { (lg, 0) };
+            let lx = fp32::fill_mul(&mut row.lmul, ma, mb).unwrap();
+            let (fa, fb, fc) = if first { claim.ffma.unwrap_or((b(MAX[0]), SCALE, lx)) } else { (0, 0, lx) };
+            let lse = fma::fill(&mut row.lse, fa, fb, fc).unwrap();
+            (row.lse_lo[0], row.lse_hi[0]) = (Val::from_u32(lse & 0xFFFF), Val::from_u32(lse >> 16));
+        }
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        let air = air();
+        let b = f32::to_bits;
+        let mut hit = BTreeSet::new();
+        let mut t = honest();
+        fill(&mut t, Claim::default());
+        assert_eq!(t, honest());
+        let mut cheat = |at: usize, claim: Claim| {
+            let mut t = honest();
+            fill(&mut t, claim);
+            assert_ne!(t, honest());
+            hit.insert(breaks(&air, &t).one_constraint(at));
+        };
+        // the last add on other operands than the two sums before it (l0 + l2 = 1.5, l1 + l3 = 0)
+        cheat(0, Claim { total: Some((b(2.0), 0)), ..Claim::default() });
+        cheat(0, Claim { total: Some((b(1.5), b(2.0))), ..Claim::default() });
+        // a sum for a lane without keys
+        cheat(0, Claim { lanes: Some([b(1.5), b(4.0), 0, 0]), ..Claim::default() });
+        // the reciprocal of another value than the total; another inv than the reciprocal;
+        // another inv from the third row on; another factor than inv on one row
+        cheat(0, Claim { rcp: Some(b(3.0)), ..Claim::default() });
+        cheat(0, Claim { inv: Some(b(0.25)), ..Claim::default() });
+        cheat(1, Claim { switch: Some((2, b(0.25))), ..Claim::default() });
+        cheat(2, Claim { factor: Some((2, b(0.25))), ..Claim::default() });
+        // LG2 of another value than the total; the FMUL of another value than its result, by
+        // another constant than ln 2; the FFMA with another scale, of another product
+        cheat(0, Claim { lg2: Some(b(3.0)), ..Claim::default() });
+        cheat(0, Claim { lmul: Some((b(2.0), LN2)), ..Claim::default() });
+        let lg = lg2::lg2(b(1.5)).unwrap();
+        cheat(0, Claim { lmul: Some((lg, b(0.5))), ..Claim::default() });
+        let lx = (f32::from_bits(lg) * f32::from_bits(LN2)).to_bits();
+        cheat(0, Claim { ffma: Some((b(MAX[0]), b(0.25), lx)), ..Claim::default() });
+        cheat(0, Claim { ffma: Some((b(MAX[0]), SCALE, b(0.5))), ..Claim::default() });
+        // a max off the first row (its FFMA idles on another value: harmless by itself)
+        let mut t = honest();
+        fma::fill(&mut row(&mut t, A + 1).lse, b(1.0), 0, 0).unwrap();
+        hit.insert(breaks(&air, &t).one_constraint(A + 1));
+        // a padding row: an inv, and an accumulator, that are not zero (its values are not
+        // sent: harmless by themselves)
+        let mut t = honest();
+        let padding = row(&mut t, PAD);
+        padding.inv = Val::from_u32(b(0.5));
+        fp32::fill_mul(&mut padding.scaled, 0, b(0.5)).unwrap();
+        hit.insert(breaks(&air, &t).one_constraint(PAD));
+        let mut t = honest();
+        fp32::fill_mul(&mut row(&mut t, PAD).scaled, b(1.0), 0).unwrap();
+        hit.insert(breaks(&air, &t).one_constraint(PAD));
+        // the halves of o and of lse: 2^16 more in the low one with one less in the high one; a
+        // low half one off with the high half the field element that fits; another value
+        for (r, of_o) in [(A + 1, true), (A, false)] {
+            let halves = |t: &mut RowMajorMatrix<Val>| -> (Val, Val) {
+                let x = row(t, r);
+                if of_o { (x.o_lo[0], x.o_hi[0]) } else { (x.lse_lo[0], x.lse_hi[0]) }
+            };
+            let set = |t: &mut RowMajorMatrix<Val>, lo: Val, hi: Val| {
+                let x = row(t, r);
+                if of_o {
+                    (x.o_lo[0], x.o_hi[0]) = (lo, hi);
+                } else {
+                    (x.lse_lo[0], x.lse_hi[0]) = (lo, hi);
+                }
+            };
+            let mut t = honest();
+            let (lo, hi) = halves(&mut t);
+            set(&mut t, lo + Val::from_u32(1 << 16), hi - Val::ONE);
+            breaks(&air, &t).one_range_check(r, 1);
+            let mut t = honest();
+            set(&mut t, lo + Val::ONE, hi - Val::from_u32(1 << 16).inverse());
+            breaks(&air, &t).one_range_check(r, 1);
+            let mut t = honest();
+            set(&mut t, lo, hi + Val::ONE);
+            hit.insert(breaks(&air, &t).one_constraint(r));
+        }
+
+        // 17 constraints, each broken alone by a witness above, and 4 range checks
+        assert_eq!(hit.len(), 17, "{hit:?}");
+    }
+}
