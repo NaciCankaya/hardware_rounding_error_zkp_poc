@@ -1,0 +1,404 @@
+"""The two-round protocol for a generated batch: the decode counterpart of poc/protocol.py.
+
+A request is a batch of B prompts, left-padded, through HF transformers' greedy `generate` for N new tokens each.
+The batch's shape (its prompts' lengths and N) is public: it decides the forwards' row counts, cuBLAS's split-K and
+FlashAttention's splits, which the verifier derives (poc/decode_column.py).  A *column* is one position of one
+sequence that a forward computes; the verifier samples columns, then elements of each.
+
+  prover    serve       GPU   generate; commit R1 per sequence (token ids, last-layer hidden states, key/value
+                              rows), hashed on the GPU; which kernels each forward ran
+  verifier  challenge1        pick columns, uniformly among all positions of all sequences
+  prover    replay      GPU   rerun the generate, keep the challenged columns' interior rows
+  prover    commit2           rebuild the challenged sequences' R1 (must give round one's roots); FlashAttention's
+                              interiors through the emulator; commit R2 per challenged column
+  verifier  challenge2        pick elements per column (poc/sampling.py, by work, the prefill demo's budget): the LM
+                              head's outputs and the next token's argmax are elements like any other
+  prover    prove             proofs of the sampled elements (the placeholder: plaintext openings, poc/placeholder.py)
+  verifier  verify            every proof against the public roots, RoPE tables against its own, and the kernels the
+                              prover reports against those the shape implies
+
+Keys: "R1/<b>" for sequence b's round one, "R2/<b>/<i>" for column (b, i).  run_dir/public is the verifier's,
+run_dir/private the prover's.
+"""
+import json
+import os
+import pickle
+import time
+
+import numpy as np
+
+from . import b3commit as BC
+from . import blake3 as B3
+from . import config
+from . import decode as DC
+from . import decode_column as DCOL
+from . import placeholder, sampling
+from . import r1 as R1
+from . import rope as RP
+from . import slices as S
+from .protocol import _dump, _key, _p, _weights_pub, commit, load
+
+DEFAULTS = {
+    "model": "Qwen/Qwen3-4B",
+    "gpu_profile": "H100",
+    "text_file": "data/moby_dick.txt",
+    "text_offset": 20000,
+    "prompt_tokens": [520, 962, 1379, 1851],   # one prompt per sequence: consecutive passages of the text
+    "new_tokens": 24,
+    "weights_dir": "runs/weights_qwen3_4b",
+    "n_columns": 4,             # columns challenged in round one
+    "phi": 0.001,
+    "bound": None,
+    "confidence": None,
+    "weighting": "work",
+    "phi_bits": 0.033,
+    "evasion": 0.2,
+    "min_per_kind": 0,
+    "verifier_seed": 1,
+    "force_columns": [],        # test aid: [[b, i], ...] always challenged
+    "force_elements": [],       # test aid: element specs sampled in every challenged column
+}
+
+
+def init(run, **overrides):
+    cfg = {**DEFAULTS, **overrides}
+    assert len(cfg["prompt_tokens"]) >= 1 and cfg["new_tokens"] >= 2
+    assert len(cfg["prompt_tokens"]) <= 256, "the split-K table covers batches up to 256"
+    _dump(run, "config.json", cfg)
+    key_path = _p(run, "private", "prover_key.bin")
+    if not os.path.exists(key_path):
+        with open(key_path, "wb") as f:
+            f.write(os.urandom(32))
+    return cfg
+
+
+def shape(cfg):
+    return DCOL.Shape(tuple(int(n) for n in cfg["prompt_tokens"]), int(cfg["new_tokens"]))
+
+
+def _batch(cfg, tok):
+    from . import decode_gpu as G
+    return G.batch(tok, G.prompts(tok, config.path(cfg["text_file"]), cfg["text_offset"], cfg["prompt_tokens"]))
+
+
+def _r1key(run, b):
+    return BC.key(_key(run), f"R1/{b}")
+
+
+def _r2key(run, b, i):
+    return BC.key(_key(run), f"R2/{b}/{i}")
+
+
+def _column(run, cfg, b, i, rope=None):
+    rope = rope if rope is not None else np.load(os.path.join(run, "public", "rope.npz"))
+    return DCOL.Column(S.Dims(), shape(cfg), b, i, rope["cos"][i], rope["sin"][i])
+
+
+def _columns(run):
+    return [tuple(c) for c in load(run, "challenge1.json")["columns"]]
+
+
+# ============================================================
+# Prover phases
+# ============================================================
+def serve(run, loaded=None):
+    """GPU.  The generate a client would get, plus each sequence's round-one commitment."""
+    from . import decode_gpu as G
+    cfg = load(run, "config.json")
+    tok, model = loaded or G.load(cfg["model"])
+    ids, mask = _batch(cfg, tok)
+    sh = shape(cfg)
+    assert mask.sum(1).tolist() == list(sh.lens)
+    keys = [_r1key(run, b) for b in range(sh.B)]
+    rec = G.serve(model, ids, mask, sh.new, keys, tok.pad_token_id)
+    with open(_p(run, "private", "served.json"), "w") as f:           # what the client gets
+        json.dump({"tokens": [s.pop("tokens") for s in rec["sequences"]]}, f)
+    for b, s in enumerate(rec["sequences"]):
+        s["key_commitment"] = BC.key_commitment(keys[b])
+    import torch
+    rec.update(shape={"lens": list(sh.lens), "new": sh.new}, gpu=torch.cuda.get_device_name(0), weights=_weights_pub(cfg),
+               hash_gpu_bytes_per_second=rec["data_bytes"] / max(rec["hash_seconds"], 1e-9))
+    return _dump(run, "round1.json", rec)
+
+
+def replay(run, loaded=None):
+    """GPU.  Rerun the same generate and keep the challenged columns' interior rows."""
+    from . import decode_gpu as G
+    cfg = load(run, "config.json")
+    tok, model = loaded or G.load(cfg["model"])
+    ids, mask = _batch(cfg, tok)
+    cols = _columns(run)
+    t0 = time.time()
+    rows, r1, rope, seqs = G.replay(model, ids, mask, cfg["new_tokens"], cols, tok.pad_token_id)
+    served = json.load(open(os.path.join(run, "private", "served.json")))["tokens"]
+    sh = shape(cfg)
+    same = all(list(seqs[b, sh.P - sh.lens[b]:]) == served[b] for b in range(sh.B))
+    with open(_p(run, "private", "rows.pkl"), "wb") as f:
+        pickle.dump(rows, f)
+    for b, a in r1.items():
+        np.savez(_p(run, "private", f"r1_{b}.npz"), **a)
+    np.savez(_p(run, "public", "rope.npz"), **rope)                  # cos/sin are public inputs
+    return {"replay_seconds": time.time() - t0, "columns": cols, "same_tokens_as_served": same}
+
+
+class FA2Rows:
+    """FlashAttention's interiors of one column, per (layer, head), computed with the emulator when needed (the
+    standard kernel's, slices.fa2_row, or the split-KV kernel's, decode_column.split_row_interiors), each checked
+    against the GPU's output."""
+
+    def __init__(self, E, col, rows, r1, keep=64):
+        self.E, self.col, self.rows, self.r1, self.keep, self.cache = E, col, rows, r1, keep, {}
+        self.recomputed = self.differing = 0
+
+    def __call__(self, l, h):
+        if (l, h) not in self.cache:
+            if len(self.cache) >= self.keep:
+                self.cache.pop(next(iter(self.cache)))
+            col, d = self.col, self.col.d
+            g = h // (d.heads // d.kv_heads)
+            q = self.rows["q_rope"][l].reshape(d.heads, d.head_dim)[h]
+            k, v = self.r1["k"][l, :col.m, g], self.r1["v"][l, :col.m, g]
+            if col.sp is None:
+                r = S.fa2_row(self.E, q, k, v, col.c)
+            else:
+                r = DCOL.split_row_interiors(self.E, q, k, v, col.c, col.scale, col.sp)
+            self.differing += int(not np.array_equal(r["out"], self.rows["fa2_out"][l].reshape(d.heads, d.head_dim)[h]))
+            self.cache[(l, h)] = r
+            self.recomputed += 1
+        return self.cache[(l, h)]
+
+
+def r2_getter(col, rows, fa2):
+    """Values of R2's groups for column col: its interior rows (rows[name]: [L, ...] or one row) and FA2's."""
+    d = col.d
+
+    def get(name):
+        if name in ("embed", "final_norm"):
+            return rows[name][None]
+        if name == "logits":
+            return rows[name]
+        l, rest = name[1:].split("/", 1)
+        l = int(l)
+        if rest.startswith("fa2/"):
+            _, h, kind = rest.split("/")
+            return fa2(l, int(h))[kind]
+        a = rows[rest][l]
+        if rest in ("rms1", "rms2"):
+            return a[None]
+        if rest in ("q_norm", "k_norm", "fa2_out"):
+            return a.reshape(-1, d.head_dim)
+        return a.reshape(-1)
+    return get
+
+
+def commit2(run):
+    """CPU.  Rebuild each challenged sequence's R1 (must reproduce its round-one root), FlashAttention's interiors
+    with the emulator (outputs must be the GPU's), commit R2 per column."""
+    from .emu import Emulator
+    cfg, key = load(run, "config.json"), _key(run)
+    r1pub, cols = load(run, "round1.json"), _columns(run)
+    rows_all = pickle.load(open(os.path.join(run, "private", "rows.pkl"), "rb"))
+    rope = np.load(os.path.join(run, "public", "rope.npz"))
+    E, d, out, seqs = Emulator(cfg["gpu_profile"]), S.Dims(), {}, {}
+    for b in sorted({b for b, _ in cols}):
+        r1 = dict(np.load(os.path.join(run, "private", f"r1_{b}.npz")))
+        M = shape(cfg).positions(b)
+        t0 = time.time()
+        tree = B3.Tree(R1.message(r1, d, M, True, 0, M + 1), _r1key(run, b), BC.KEEP_FROM)
+        with open(_p(run, "private", f"r1_tree_{b}.pkl"), "wb") as f:
+            pickle.dump(tree, f)
+        seqs[str(b)] = {"replay_reproduces_root": tree.root == r1pub["sequences"][b]["root"],
+                        "rebuild_seconds_cpu": time.time() - t0}
+    for b, i in cols:
+        col = _column(run, cfg, b, i, rope)
+        r1 = dict(np.load(os.path.join(run, "private", f"r1_{b}.npz")))
+        rows = rows_all[(b, i)]
+        fa2 = FA2Rows(E, col, rows, r1)
+        t0 = time.time()
+        tree, st = commit(_r2key(run, b, i), col.layouts["R2"], r2_getter(col, rows, fa2))
+        with open(_p(run, "private", f"r2_tree_{b}_{i}.pkl"), "wb") as f:
+            pickle.dump(tree, f)
+        st.update(column=col.describe(), commit_seconds=time.time() - t0, fa2_rows_computed=fa2.recomputed,
+                  fa2_heads_differing_from_hardware=fa2.differing)
+        out[f"{b}/{i}"] = st
+    return _dump(run, "round2.json", {"sequences": seqs, "columns": out})
+
+
+class Prover:
+    """Opens committed leaves and produces one proof per sampled element."""
+
+    def __init__(self, run):
+        from .emu import Emulator
+        from .weights import Checkpoint
+        self.run, self.cfg = run, load(run, "config.json")
+        self.d, self.E = S.Dims(), Emulator(self.cfg["gpu_profile"])
+        self.rows = pickle.load(open(os.path.join(run, "private", "rows.pkl"), "rb"))
+        self.rope = np.load(os.path.join(run, "public", "rope.npz"))
+        self.ck = Checkpoint(self.cfg["model"])
+        wd = config.path(self.cfg["weights_dir"])
+        self.wpub = json.load(open(os.path.join(wd, "root.json")))
+        self.wtree = pickle.load(open(os.path.join(wd, "tree.pkl"), "rb"))
+        self.wkey = BC.key(open(os.path.join(wd, "weights_key.bin"), "rb").read(), "W")
+        assert self.wtree.root == self.wpub["root"]
+        self.r1pub, self.r2pub = load(run, "round1.json"), load(run, "round2.json")["columns"]
+        self.seq = None
+
+    def column(self, b, i):
+        if self.seq != b:
+            self.r1 = dict(np.load(os.path.join(self.run, "private", f"r1_{b}.npz")))
+            M = shape(self.cfg).positions(b)
+            msg = R1.message(self.r1, self.d, M, True, 0, M + 1)
+            self.r1read = lambda lo, hi: msg[lo:hi]
+            self.r1tree = pickle.load(open(os.path.join(self.run, "private", f"r1_tree_{b}.pkl"), "rb"))
+            self.seq = b
+        self.col = _column(self.run, self.cfg, b, i, self.rope)
+        rows = self.rows[(b, i)]
+        self.fa2 = FA2Rows(self.E, self.col, rows, self.r1)
+        self.r2read = r2_getter(self.col, rows, self.fa2)
+        self.r2tree = pickle.load(open(os.path.join(self.run, "private", f"r2_tree_{b}_{i}.pkl"), "rb"))
+        r1s, r2s = self.r1pub["sequences"][b], self.r2pub[f"{b}/{i}"]
+        self.roots = {"W": self.wpub["root"], "Wkey": self.wpub["key_commitment"], "R1": r1s["root"],
+                      "R1key": r1s["key_commitment"], "R2": r2s["root"], "R2key": r2s["key_commitment"]}
+        self.keys = {"W": self.wkey, "R1": _r1key(self.run, b), "R2": _r2key(self.run, b, i)}
+        assert self.r1tree.root == self.roots["R1"] and self.r2tree.root == self.roots["R2"]
+        return self.col
+
+    def open(self, ref):
+        tree, group, start, count = ref
+        lay = self.col.layouts[tree]
+        if tree == "W":
+            return BC.open_hier(self.wtree, self.ck.group, self.keys["W"], lay, "W", group, start, count)
+        if tree == "R2":
+            return BC.open_hier(self.r2tree, self.r2read, self.keys["R2"], lay, "R2", group, start, count)
+        return BC.open_leaves(self.r1tree, self.r1read, self.keys["R1"], lay, "R1", group, start, count)
+
+    def prove(self, spec):
+        spec = tuple(spec)
+        col = self.col
+        aux = {"token_id": int(self.r1["tokens"][col.i])} if spec[0] == "embed" else None
+        out = col.output(spec)
+        witness = {"inputs": [self.open(r) for r in col.inputs(spec, aux)],
+                   "output": self.open((out[0], out[1], out[2], 1)), "aux": aux}
+        statement = {"column": [col.b, col.i], "element": list(spec), "roots": dict(self.roots)}
+        return statement, placeholder.prove(statement, witness)
+
+
+def prove(run):
+    P, t0, n = Prover(run), time.time(), 0
+    for key, specs in load(run, "challenge2.json")["elements"].items():
+        b, i = map(int, key.split("/"))
+        P.column(b, i)
+        proofs = [P.prove(s) for s in specs]
+        n += len(proofs)
+        with open(_p(run, "proofs", f"column_{b}_{i}.pkl"), "wb") as f:
+            pickle.dump(proofs, f)
+    return {"proofs": n, "prove_seconds": time.time() - t0}
+
+
+# ============================================================
+# Verifier phases
+# ============================================================
+def challenge1(run):
+    cfg = load(run, "config.json")
+    sh = shape(cfg)
+    rng = np.random.default_rng([cfg["verifier_seed"], 1])
+    forced = [tuple(int(x) for x in c) for c in cfg["force_columns"]]
+    pool = [(b, i) for b in range(sh.B) for i in range(sh.positions(b)) if (b, i) not in forced]
+    pick = rng.choice(len(pool), size=max(0, cfg["n_columns"] - len(forced)), replace=False)
+    cols = sorted(forced + [pool[k] for k in pick])
+    return _dump(run, "challenge1.json", {"columns": [list(c) for c in cols], "population": len(pool) + len(forced)})
+
+
+def challenge2(run):
+    cfg = load(run, "config.json")
+    rng = np.random.default_rng([cfg["verifier_seed"], 2])
+    elements, plans = {}, {}
+    for b, i in _columns(run):
+        col = _column(run, cfg, b, i)
+        pl = sampling.plan(col, cfg["phi"], cfg["weighting"], cfg.get("phi_bits"), cfg.get("bound"), cfg.get("confidence"))
+        specs = sampling.draw(col, pl, rng, cfg["min_per_kind"])
+        specs = list(dict.fromkeys([tuple(s) for s in cfg["force_elements"]] + [tuple(s) for s in specs]))
+        elements[f"{b}/{i}"] = [list(s) for s in specs]
+        plans[f"{b}/{i}"] = {k: pl[k] for k in ("lam", "phi", "weighting", "total_work", "elements", "expected_elements",
+                                                 "proven_work_fraction")}
+        plans[f"{b}/{i}"].update(sampled=len(specs), column=col.describe())
+    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans})
+
+
+def _kernels_as_shape_implies(cfg, r1pub):
+    """The kernels the prover reports, per forward, against what the public shape implies: FlashAttention's splits
+    (its own heuristic) and split-K (the measured table) in decode steps; neither in the prefill."""
+    sh, d, sk = shape(cfg), S.Dims(), DC.SplitK()
+    bad = []
+    for f, k in r1pub["forwards"].items():
+        f = int(f)
+        split = [x for x in k["flash"] if x.startswith("flash::flash_fwd_splitkv_kernel")]
+        if f == 0:
+            want_ns, want_splitk = 1, False
+        else:
+            want_ns = DC.fa2_num_splits(sh.B, d.kv_heads, sh.t_max(f), head_dim=d.head_dim)
+            want_splitk = any(sk.splits(p, sh.B) > 1 for p in ("o_proj", "down_proj"))
+        got_ns = int(split[0].split("(")[1].split(",")[1]) if split else 1
+        got_splitk = any("splitK" in g for g in k["gemm"])
+        if got_ns != want_ns or got_splitk != want_splitk:
+            bad.append({"forward": f, "fa2_splits": [got_ns, want_ns], "split_k": [got_splitk, want_splitk]})
+    return bad
+
+
+def verify(run):
+    from .emu import Emulator
+    cfg = load(run, "config.json")
+    t0 = time.time()
+    E = Emulator(cfg["gpu_profile"])
+    r1pub, r2pub = load(run, "round1.json"), load(run, "round2.json")["columns"]
+    wpub = json.load(open(os.path.join(config.path(cfg["weights_dir"]), "root.json")))
+    failures = []
+    if r1pub.get("weights") != {"root": wpub["root"], "key_commitment": wpub["key_commitment"]}:
+        failures.append({"reason": "the weights commitment differs from the one in force at round one"})
+    if r1pub["shape"] != {"lens": list(shape(cfg).lens), "new": shape(cfg).new}:
+        failures.append({"reason": "round one's batch shape is not the request's"})
+    rope = np.load(os.path.join(run, "public", "rope.npz"))
+    rope_ok, rope_bad, rope_amb = RP.check(rope["cos"], rope["sin"])
+    if not rope_ok:
+        failures.append({"reason": f"RoPE tables are not those of positions 0..{len(rope['cos']) - 1} ({rope_bad} entries differ)"})
+    kernels = _kernels_as_shape_implies(cfg, r1pub)
+    for k in kernels:
+        failures.append({"reason": "a forward ran other kernels than the batch's shape implies", **k})
+    by_kind, n = {}, 0
+    for key, specs in load(run, "challenge2.json")["elements"].items():
+        b, i = map(int, key.split("/"))
+        col = _column(run, cfg, b, i, rope)
+        r1s, r2s = r1pub["sequences"][b], r2pub[key]
+        want = {"W": wpub["root"], "Wkey": wpub["key_commitment"], "R1": r1s["root"], "R1key": r1s["key_commitment"],
+                "R2": r2s["root"], "R2key": r2s["key_commitment"]}
+        with open(os.path.join(run, "proofs", f"column_{b}_{i}.pkl"), "rb") as f:
+            proofs = pickle.load(f)
+        if [tuple(st["element"]) for st, _ in proofs] != [tuple(s) for s in specs]:
+            failures.append({"column": [b, i], "reason": "proofs do not cover the challenged elements"})
+            continue
+        for statement, proof in proofs:
+            n += 1
+            kind = statement["element"][0]
+            if statement["roots"] != want or statement["column"] != [b, i]:
+                ok, reason = False, "statement names different commitment roots or another column"
+            else:
+                ok, reason = placeholder.verify(statement, proof, col, E)
+            c = by_kind.setdefault(kind, [0, 0])
+            c[0] += 1
+            c[1] += int(not ok)
+            if not ok:
+                failures.append({"column": [b, i], "element": statement["element"], "reason": reason})
+    return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind,
+                                       "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
+                                       "kernels_as_shape_implies": not kernels,
+                                       "failures": failures[:50], "n_failures": len(failures),
+                                       "verify_seconds": time.time() - t0})
+
+
+PHASES = {"serve": serve, "challenge1": challenge1, "replay": replay, "commit2": commit2, "challenge2": challenge2,
+          "prove": prove, "verify": verify}
+
+if __name__ == "__main__":
+    import sys
+    run = sys.argv[2]
+    print(json.dumps(PHASES[sys.argv[1]](run), indent=1, default=str)[:4000])

@@ -44,7 +44,10 @@ population.
    
    The comparisons are cheap next to the LM head itself.
 
-## The decision this needs: how hard to check the chosen token
+## How hard to check the chosen token (decided 2026-12-12: as is)
+
+Naci's decision: the same per-token budget and work-weighted sampling as the prefill demo. The LM head's outputs and
+the argmax are elements like any other. The analysis that led to it:
 
 The argmax proof is dense, but it only binds the token to the committed logits. A prover that wants to emit another
 token corrupts one LM-head output: it either raises the wanted logit or lowers the true maximum. That is "one wrong
