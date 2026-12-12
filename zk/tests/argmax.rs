@@ -11,7 +11,7 @@
 //! ends of the row, and every index of the small rows. Proofs verify, and not for another token.
 //!
 //!     cargo test --release --test argmax -- --test-threads=1
-//!     POC_PYTHON=/data/naci/envs/zkpoc/bin/python cargo test --release --test argmax real_rows -- --ignored
+//!     POC_PYTHON=PYTHON cargo test --release --test argmax real_rows -- --ignored
 //!         (every real row of the demo, from its pickles: POC_DECODE_DEMO)
 
 mod public_values;

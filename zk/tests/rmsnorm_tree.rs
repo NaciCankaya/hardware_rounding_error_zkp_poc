@@ -13,7 +13,7 @@
 //! Proofs verify, and not for another output.
 //!
 //!     cargo test --release --test rmsnorm_tree -- --test-threads=1
-//!     POC_PYTHON=/data/naci/envs/zkpoc/bin/python POC_TABLES=... HF_HOME=... \
+//!     POC_PYTHON=PYTHON POC_TABLES=... HF_HOME=... \
 //!         cargo test --release --test rmsnorm_tree h100_rows -- --ignored
 //!         (every RMSNorm row of the batch-4 capture, from its pickle: POC_DECODE_DEMO)
 

@@ -1,7 +1,7 @@
 """Vectors for RMSNorm with fewer than 16 rows (tests/rmsnorm_tree.rs): rows of BF16 inputs and weights with the
 reference's sum of squares, var, v, r and outputs, for every block width a decode step gives PyTorch's reduce_kernel.
 
-    POC_TABLES=/data/naci/hardware_rounding_error_zkp_poc/tables HF_HOME=/data/naci/hf \\
+    POC_TABLES=tables POC_DECODE_DEMO=CAPTURE_DIR \\
         python zk/tests/gen_rmsnorm_tree_vectors.py              # writes zk/tests/rmsnorm_tree_vectors.json
     python zk/tests/gen_rmsnorm_tree_vectors.py --dump-gpu OUT   # every RMSNorm row of the batch-4 capture
 
@@ -48,7 +48,7 @@ H = base.H
 EPS = base.EPS
 ROWS = [1, 2, 4, 8]                       # 512, 256, 128, 64 threads
 WIDE = 500                                # the 32 threads of rmsnorm.rs
-DEMO = os.environ.get("POC_DECODE_DEMO", "/data/naci/decode_survey/demo_2026-12-11_v2")
+DEMO = os.environ.get("POC_DECODE_DEMO", "")         # research/decode/decode_demo.py's output directory
 rng = base.rng
 np.seterr(all="ignore")
 

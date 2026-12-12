@@ -1,7 +1,7 @@
 """Test vectors for the next token of greedy decoding (tests/argmax.rs): rows of BF16 logits with the token that
 generate(do_sample=False) picks, the first index of the maximum of the logits widened to FP32, NaN above everything.
 
-    POC_DECODE_DEMO=/data/naci/decode_survey/demo_2026-12-11_v2 \\
+    POC_DECODE_DEMO=CAPTURE_DIR \\
         python zk/tests/gen_argmax_vectors.py                 # writes zk/tests/argmax_vectors.json, argmax_real_rows.bin
     python zk/tests/gen_argmax_vectors.py --dump OUT          # every real row of the demo, for the ignored test
 
@@ -17,7 +17,7 @@ permuted order, with and without the NaNs (`perm`: value i is (a·i + b) mod 2^1
 Every row's token is checked three ways, which must agree: torch.argmax of the widened row (CPU), numpy.argmax of it
 (numpy's NaN is the maximum, its first occurrence wins), and the order key of zk/src/argmax.rs. The GPU's own rule
 (GreaterOrNan of ArgMaxOps) was checked on the H100 against numpy on real logits and planted ties
-(/data/naci/decode_survey/checks_2026-12-11/summary.md, task 3); the real rows' tokens are the H100's.
+(research/decode/README.md); the real rows' tokens are the H100's.
 
 Format of the .bin files: per row, u32 vocabulary V, u32 token, then V u16 patterns, little-endian.
 Needs numpy and torch (the pickles hold torch objects).
@@ -31,7 +31,7 @@ import sys
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEMO = os.environ.get("POC_DECODE_DEMO", "/data/naci/decode_survey/demo_2026-12-11_v2")
+DEMO = os.environ.get("POC_DECODE_DEMO", "")         # research/decode/decode_demo.py's output directory
 COMMITTED = [("B4", 1, 0), ("B64", 12, 44)]
 SEED = 20261212
 rng = np.random.default_rng(SEED)
