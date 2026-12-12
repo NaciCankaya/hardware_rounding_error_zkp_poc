@@ -43,15 +43,16 @@
 //!
 //! | statement | element | reads | writes | rows |
 //! |---|---|---|---|---|
-//! | `SplitStateAir` | tile j of a split | its scores, tile j + 1's max (not for the split's first tile) | state j | keys + 1 |
+//! | `SplitStateAir` | tile j of a split | its scores, tile j + 1's max (not for the split's first tile) | state j | keys (+ 1) |
 //! | `SplitSoftAir` | key n | score n, state n/128, the lane's sum before | soft n | 1 |
 //! | `SplitValueAir` | block b | 16 entries' p16, 16 value rows, acc of the block before, r | acc b | D |
 //! | `SplitEndAir` | split s with keys | acc of its last block, its 4 lane sums, its max (state of tile lo) | o[s], lse[s] | D |
 //! | `CombineWeightsAir` | a head row | lse of the splits with keys | their weights | 2·filled + 1 |
 //! | `CombineOutAir` | a head row | weights and o of the splits with keys | its D outputs | D·filled |
 //!
-//! Widths (main columns): `SplitEndAir` 395, `CombineWeightsAir` 298, `CombineOutAir` 94; the
-//! prefill AIRs' as before (state 313, soft 290, value 440, at any W).
+//! Widths, main columns (and preprocessed): `SplitEndAir` 395 (15), `CombineWeightsAir` 297 (17),
+//! `CombineOutAir` 94 (9); the prefill AIRs' as at W = 64: state 211 (9), soft 291 (7), value
+//! 440 (70).
 //!
 //! **Split end** (one row per value d, like `norm.rs`): total = (l0 + l2) + (l1 + l3) (FP32 adds,
 //! 0 for a lane without keys), inv = MUFU.RCP(total), o[d] = acc[d] · inv kept in FP32, and on the
@@ -61,14 +62,15 @@
 //!
 //! **Combine, one statement or two?** The combine is a few operations per split (the max, two
 //! EX2 weights, a tree of adds, LG2 and one FFMA) and then D·filled fused multiply-adds, its
-//! bulk. One AIR would carry the weights' gadgets (EX2, LG2, the compare, the add: 152 columns,
-//! with their lookups) on every one of those rows, about doubling the columns, and with them the
-//! lookup columns, of D·filled rows. So the combine is two AIRs: `CombineWeightsAir` (wide, at most
-//! 2·128 + 1 rows, so the 256-row minimum for 64 splits) and `CombineOutAir` (one FMA and the BF16
-//! rounding, 94 columns). For NS = 33, D = 128: 4,224 + 67 rows, padded to 8,192 either way; about
-//! 8,192 · 94 + 256 · 298 = 0.85 M main cells for two AIRs against 8,192 · (94 + 204) = 2.4 M for
-//! one, at the price of one more AIR in a proof (its own width at 114 queries, about 0.3 MB). The
-//! weights pass from one to the other as a committed tensor (`weight`), which makes each its own
+//! bulk. One AIR would carry the weights' gadgets beside the FMA (the compare, FMUL, EX2, the
+//! add, LG2: 208 columns, with their lookups) on every one of those rows, about three times the
+//! columns of the FMA and the BF16 rounding alone. So the combine is two AIRs: `CombineWeightsAir`
+//! (wide, 2·filled + 1 rows: the 256-row minimum up to 127 splits) and `CombineOutAir` (one FMA
+//! and the BF16 rounding, 94 columns). For NS = 33, D = 128: 4,224 + 67 rows, padded to 8,192
+//! either way; 8,192 · 94 + 256 · 297 = 0.85 M main cells for two AIRs against
+//! 8,192 · (297 + 5) = 2.5 M for one, at the price of one more AIR in a proof (estimated, not
+//! measured: its columns and lookup columns at 114 queries, a few tenths of a MB). The weights
+//! pass from one to the other as a committed tensor (`weight`), which makes each its own
 //! statement with committed inputs and outputs (one AIR per bundle part, as `bundle.rs` has it).
 //! With the weights not committed, the same messages could go over the wire bus instead, both
 //! AIRs then in one part.
