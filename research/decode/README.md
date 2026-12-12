@@ -50,12 +50,12 @@ Each script's docstring gives its command. One GPU, picked by UUID, and the repo
 
 ```bash
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=GPU-...      # one GPU, by UUID
-export PYTHONPATH=$POC_FA2_PATH:$PWD/research/decode/shim             # the FlashAttention build, and its metadata
+export PYTHONPATH=$POC_FA2_PATH:$PWD/poc/fa2_meta                    # the FlashAttention build, and its metadata
 export POC_TABLES=... HF_HOME=... HF_HUB_OFFLINE=1
 python research/decode/decode_demo.py gpu OUT 4 24 && python research/decode/decode_demo.py emu OUT
 ```
 
-`shim/` holds only package metadata (`flash_attn-2.8.3.dist-info`). It lets transformers find a FlashAttention
+`poc/fa2_meta/` holds only package metadata (`flash_attn-2.8.3.dist-info`). It lets transformers find a FlashAttention
 that was built from source and put on `PYTHONPATH` rather than installed with pip.
 
 The scripts with a `gpu` and an `emu` phase save the GPU's outputs first. The CPU then recomputes them, on as many

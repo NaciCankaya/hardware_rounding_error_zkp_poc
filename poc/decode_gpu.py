@@ -8,7 +8,7 @@
            their sequences, and the public RoPE tables
 
 transformers only uses FlashAttention 2 if the package's metadata says 2.x: a FlashAttention built from source and
-put on PYTHONPATH has none, so `load` adds research/decode/shim (metadata only) when it is missing.
+put on PYTHONPATH has none, so `load` adds poc/fa2_meta (metadata only) when it is missing.
 End-of-sequence stopping is off (eos_token_id=None): every generated token is the argmax of its logits, which `serve`
 checks on every forward.
 """
@@ -30,7 +30,7 @@ from . import r1 as R1
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 
-SHIM = os.path.join(config.ROOT, "research", "decode", "shim")
+SHIM = os.path.join(config.ROOT, "poc", "fa2_meta")
 
 
 def _bits(t):
