@@ -45,6 +45,6 @@ def submit(phase, run, sets=(), gpu=False, cpus=16, mem="64G", minutes=60, wait=
             return r.stdout.strip()
         rc = r.returncode
     text = open(log).read() if os.path.exists(log) else ""
-    if rc != 0:
+    if rc != 0 and not (phase == "verify" and rc == 3):       # 3: verify ran and rejected the run (poc/cli.py)
         raise RuntimeError(f"{phase} failed (exit {rc}):\n{text[-3000:]}")
     return text

@@ -2,13 +2,16 @@
 
 A request is a batch of B prompts, left-padded, through HF transformers' greedy `generate` for N new tokens each.
 The batch's shape (its prompts' lengths and N) is public: it decides the forwards' row counts, cuBLAS's split-K and
-FlashAttention's splits, which the verifier derives (poc/decode_column.py).  A *column* is one position of one
+FlashAttention's splits (decode_column.Shape.forward), which the verifier derives.  A *column* is one position of one
 sequence that a forward computes; the verifier samples columns, then elements of each.
 
   prover    serve       GPU   generate; commit R1 per sequence (token ids, last-layer hidden states, key/value
-                              rows), hashed on the GPU; which kernels each forward ran
+                              rows), hashed on the GPU.  Nothing else on the request (no profiler, no timing)
+  prover    benchmark   GPU   (optional, separate) generate with and without round one, timed
   verifier  challenge1        pick columns, uniformly among all positions of all sequences
-  prover    replay      GPU   rerun the generate, keep the challenged columns' interior rows
+  prover    replay      GPU   rerun the generate, keep the challenged columns' interior rows; profile it: the
+                              kernels must be those the shape implies (kernel dispatch is reproducible from the
+                              shapes, libraries and GPU model), else the prover stops
   prover    commit2           rebuild the challenged sequences' R1 (must give round one's roots); FlashAttention's
                               interiors through the emulator; commit R2 per challenged column
   verifier  challenge2        pick elements per column (poc/sampling.py, by work, the prefill demo's budget): the LM
@@ -16,9 +19,10 @@ sequence that a forward computes; the verifier samples columns, then elements of
   prover    prove             zero-knowledge proofs of the sampled elements (poc/zk.py), as for a prefill token, the
                               next token's argmax and RMSNorm and QK-norm over fewer than 16 rows included; an
                               element without a circuit (zk.uncovered: none left) would keep the placeholder
-  verifier  verify            every proof against the public roots, RoPE tables against its own, and the kernels the
-                              prover reports against those the shape implies; the verdict counts the elements per
-                              proof system (by_system)
+  verifier  verify            the request's shape inside the modelled domain (`unsupported`), every proof against the
+                              public roots and statements built from the shape, RoPE tables against its own; the
+                              verdict counts the elements per proof system (by_system).  It reads no kernel report:
+                              the prover's would be its own claim, and the circuits bind the arithmetic
 
 Keys: "R1/<b>" for sequence b's round one, "R2/<b>/<i>" for column (b, i).  run_dir/public is the verifier's,
 run_dir/private the prover's.
@@ -60,7 +64,7 @@ DEFAULTS = {
     "verifier_seed": 1,
     "force_columns": [],        # test aid: [[b, i], ...] always challenged
     "force_elements": [],       # test aid: element specs sampled in every challenged column
-    "time_round1": 0,           # serve also times generate with and without round one, in this many rounds (0: off)
+    "benchmark_rounds": 9,      # benchmark (its own phase, not on the request): rounds of each timed variant
     "cheat": None,              # dishonest prover: {"sequence": b, "step": j, "token": id} emits token id as generated
                                 # token j of sequence b (0: the prefill's) instead of the argmax, then generates on
 }
@@ -72,10 +76,28 @@ def is_decode(run):
     return os.path.exists(path) and "new_tokens" in json.load(open(path))
 
 
+def unsupported(cfg):
+    """Why a request's public shape is outside what the emulator and the circuits model, or [] if it is inside.  The
+    verifier's check of the kernels: they follow from the shape (Shape.forward), so a shape inside the domain fixes
+    them, and the replay is the prover's own check that the GPU ran them."""
+    why = []
+    if cfg["model"] != "Qwen/Qwen3-4B" or cfg["gpu_profile"] != "H100":
+        why.append(f"the decode protocol models Qwen/Qwen3-4B on the H100 NVL only, not {cfg['model']} on {cfg['gpu_profile']}")
+    lens, new = cfg["prompt_tokens"], cfg["new_tokens"]
+    if not 1 <= len(lens) <= 256:
+        why.append(f"{len(lens)} sequences: the split-K table covers batches of 1 to 256")
+    if new < 2:
+        why.append(f"{new} new tokens: at least 2 (the last generated token is committed, not computed by a forward)")
+    if min(lens, default=0) < 1:
+        why.append("an empty prompt")
+    return why
+
+
 def init(run, **overrides):
     cfg = {**DEFAULTS, **overrides}
-    assert len(cfg["prompt_tokens"]) >= 1 and cfg["new_tokens"] >= 2
-    assert len(cfg["prompt_tokens"]) <= 256, "the split-K table covers batches up to 256"
+    why = unsupported(cfg)
+    if why:
+        raise ValueError("unsupported request: " + "; ".join(why))
     _dump(run, "config.json", cfg)
     key_path = _p(run, "private", "prover_key.bin")
     if not os.path.exists(key_path):
@@ -130,11 +152,21 @@ def serve(run, loaded=None):
     import torch
     rec.update(shape={"lens": list(sh.lens), "new": sh.new}, gpu=torch.cuda.get_device_name(0), weights=_weights_pub(cfg),
                hash_gpu_bytes_per_second=rec["data_bytes"] / max(rec["hash_seconds"], 1e-9))
-    if cfg.get("time_round1") and not cfg.get("cheat"):
-        t = G.time_round1(model, ids, mask, sh.new, keys, tok.pad_token_id, n=cfg["time_round1"])
-        t["same_roots_as_served"] = t.pop("roots") == [s["root"] for s in rec["sequences"]]
-        rec["timing"] = t
     return _dump(run, "round1.json", rec)
+
+
+def benchmark(run, loaded=None):
+    """GPU, separate from serving.  Times generate with and without round one (interleaved rounds, medians) and the
+    hashes alone, on the run's own batch; checks that every round gives the served roots."""
+    from . import decode_gpu as G
+    cfg = load(run, "config.json")
+    tok, model = loaded or G.load(cfg["model"])
+    ids, mask = _batch(cfg, tok)
+    sh = shape(cfg)
+    keys = [_r1key(run, b) for b in range(sh.B)]
+    t = G.time_round1(model, ids, mask, sh.new, keys, tok.pad_token_id, n=cfg["benchmark_rounds"])
+    t["same_roots_as_served"] = t.pop("roots") == [s["root"] for s in load(run, "round1.json")["sequences"]]
+    return _dump(run, "benchmark.json", t)
 
 
 def replay(run, loaded=None):
@@ -145,16 +177,22 @@ def replay(run, loaded=None):
     ids, mask = _batch(cfg, tok)
     cols = _columns(run)
     t0 = time.time()
-    rows, r1, rope, seqs = G.replay(model, ids, mask, cfg["new_tokens"], cols, tok.pad_token_id, cfg.get("cheat"))
+    rows, r1, rope, seqs, kern = G.replay(model, ids, mask, cfg["new_tokens"], cols, tok.pad_token_id, cfg.get("cheat"))
     served = json.load(open(os.path.join(run, "private", "served.json")))["tokens"]
     sh = shape(cfg)
     same = all(list(seqs[b, sh.P - sh.lens[b]:]) == served[b] for b in range(sh.B))
+    differ = kernels_differ(cfg, kern)
+    with open(_p(run, "private", "replay_kernels.json"), "w") as f:
+        json.dump({"forwards": kern, "differ_from_schedule": differ}, f)
+    if differ:                                         # the emulator's model would not be the GPU's: nothing to prove
+        raise RuntimeError(f"the GPU ran other kernels than the batch's shape implies: {differ[:3]}")
     with open(_p(run, "private", "rows.pkl"), "wb") as f:
         pickle.dump(rows, f)
     for b, a in r1.items():
         np.savez(_p(run, "private", f"r1_{b}.npz"), **a)
     np.savez(_p(run, "public", "rope.npz"), **rope)                  # cos/sin are public inputs
-    return {"replay_seconds": time.time() - t0, "columns": cols, "same_tokens_as_served": same}
+    return {"replay_seconds": time.time() - t0, "columns": cols, "same_tokens_as_served": same,
+            "kernels_as_schedule_implies": not differ}
 
 
 def fa2_rows(E, col, rows, r1, keep=64, strict=True):
@@ -168,7 +206,8 @@ def fa2_rows(E, col, rows, r1, keep=64, strict=True):
         if col.sp is None:
             return S.fa2_row(E, q, k, v, col.c)
         return DCOL.split_row_interiors(E, q, k, v, col.c, col.scale, col.sp)
-    return FA2Rows(compute, lambda l, h: rows["fa2_out"][l][h], keep, strict)
+    return FA2Rows(compute, lambda l, h: rows["fa2_out"][l][h], keep, strict,
+                   retain=("o", "lse", "weight") if col.sp is not None else ())
 
 
 def commit2(run):
@@ -201,7 +240,9 @@ def commit2(run):
         st.update(column=col.describe(), commit_seconds=time.time() - t0, fa2_rows_computed=fa2.recomputed,
                   fa2_heads_differing_from_hardware=fa2.differing)
         out[f"{b}/{i}"] = st
-    return _dump(run, "round2.json", {"sequences": seqs, "columns": out})
+    kp = os.path.join(run, "private", "replay_kernels.json")       # the replay's own check (replay)
+    kern_ok = not json.load(open(kp))["differ_from_schedule"] if os.path.exists(kp) else None
+    return _dump(run, "round2.json", {"sequences": seqs, "columns": out, "replay_kernels_as_schedule_implies": kern_ok})
 
 
 class Prover:
@@ -307,23 +348,20 @@ def challenge2(run):
     return _dump(run, "challenge2.json", {"elements": elements, "plans": plans})
 
 
-def _kernels_as_shape_implies(cfg, r1pub):
-    """The kernels the prover reports, per forward, against what the public shape implies: FlashAttention's splits
-    (its own heuristic) and split-K (the measured table) in decode steps; neither in the prefill."""
-    sh, d, sk = shape(cfg), S.Dims(), DC.SplitK()
+def kernels_differ(cfg, forwards):
+    """The kernels the replay ran, per forward, against the shape's schedule (Shape.forward): FlashAttention's splits
+    and whether cuBLAS split any GEMM's K.  Returns the forwards that differ."""
+    sh, sk = shape(cfg), DC.SplitK()
     bad = []
-    for f, k in r1pub["forwards"].items():
+    for f, k in forwards.items():
         f = int(f)
+        fs = sh.forward(f, S.Dims(), sk)
         split = [x for x in k["flash"] if x.startswith("flash::flash_fwd_splitkv_kernel")]
-        if f == 0:
-            want_ns, want_splitk = 1, False
-        else:
-            want_ns = DC.fa2_num_splits(sh.B, d.kv_heads, sh.t_max(f), head_dim=d.head_dim)
-            want_splitk = any(sk.splits(p, sh.B) > 1 for p in ("o_proj", "down_proj"))
         got_ns = int(split[0].split("(")[1].split(",")[1]) if split else 1
         got_splitk = any("splitK" in g for g in k["gemm"])
-        if got_ns != want_ns or got_splitk != want_splitk:
-            bad.append({"forward": f, "fa2_splits": [got_ns, want_ns], "split_k": [got_splitk, want_splitk]})
+        want_splitk = any(s > 1 for s in fs["split_k"].values())
+        if got_ns != fs["fa2_splits"] or got_splitk != want_splitk:
+            bad.append({"forward": f, "fa2_splits": [got_ns, fs["fa2_splits"]], "split_k": [got_splitk, want_splitk]})
     return bad
 
 
@@ -343,9 +381,9 @@ def verify(run):
     rope_ok, rope_bad, rope_amb = RP.check(rope["cos"], rope["sin"])
     if not rope_ok:
         failures.append({"reason": f"RoPE tables are not those of positions 0..{len(rope['cos']) - 1} ({rope_bad} entries differ)"})
-    kernels = _kernels_as_shape_implies(cfg, r1pub)
-    for k in kernels:
-        failures.append({"reason": "a forward ran other kernels than the batch's shape implies", **k})
+    why = unsupported(cfg)
+    for reason in why:
+        failures.append({"reason": "unsupported request: " + reason})
     # every covered element is the zero-knowledge proof's; the others (zk.uncovered) the placeholder's
     by_kind, by_system, placeholder_kinds, n = {}, {"zk": 0, "placeholder": 0}, {}, 0
     for key, specs in load(run, "challenge2.json")["elements"].items():
@@ -384,13 +422,13 @@ def verify(run):
     return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind, "by_system": by_system,
                                        "placeholder_by_kind": placeholder_kinds,
                                        "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
-                                       "kernels_as_shape_implies": not kernels,
+                                       "shape_supported": not why,
                                        "failures": failures[:50], "n_failures": len(failures),
                                        "verify_seconds": time.time() - t0})
 
 
-PHASES = {"serve": serve, "challenge1": challenge1, "replay": replay, "commit2": commit2, "challenge2": challenge2,
-          "prove": prove, "verify": verify}
+PHASES = {"serve": serve, "benchmark": benchmark, "challenge1": challenge1, "replay": replay, "commit2": commit2,
+          "challenge2": challenge2, "prove": prove, "verify": verify}
 
 if __name__ == "__main__":
     import sys

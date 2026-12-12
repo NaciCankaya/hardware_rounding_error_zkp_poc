@@ -72,9 +72,33 @@ class Shape:
     def rows(self, step):
         return self.B * self.P if step == 0 else self.B
 
+    @property
+    def padded(self):
+        """Whether the prompts differ in length.  HF then calls FlashAttention's variable-length entry point; without
+        padding (masking_utils.flash_attention_mask: no mask) the dense one."""
+        return len(set(self.lens)) > 1
+
     def t_max(self, step):
         """FlashAttention's longest sequence in keys (params.seqlen_k) at a decode step."""
         return self.P + step
+
+    def forward(self, step, dims=None, splitk=None):
+        """Forward `step`'s schedule, from the shape alone: its rows, FlashAttention's splits and the keys its split
+        ranges span, and cuBLAS's split-K per projection (the measured table up to 256 rows, none above).  The column,
+        the replay's check of the kernels it ran, and the verifier all take it from here."""
+        d = dims or S.Dims()
+        rows = self.rows(step)
+        if step == 0:
+            ns = DC.fa2_prompt_splits(self.B, d.heads, self.P, self.padded, head_dim=d.head_dim)
+        else:
+            ns = DC.fa2_num_splits(self.B, d.kv_heads, self.t_max(step), head_dim=d.head_dim)
+        if rows <= 256:
+            sk = splitk or DC.SplitK()
+            split_k = {p: sk.splits(SPLITK_NAME[p], rows) for p in S.PROJ}
+            lm_head = sk.splits("lm_head", self.B)
+        else:                                                   # a batch's prefill: cuBLAS runs no split-K
+            split_k, lm_head = {p: 1 for p in S.PROJ}, 1
+        return {"rows": rows, "fa2_splits": ns, "t_max": self.t_max(step), "split_k": split_k, "lm_head_split_k": lm_head}
 
 
 _LG2 = None
@@ -219,19 +243,14 @@ class Column(S.Token):
         super().__init__(dims, M, i, cos_bits, sin_bits)
         self.shape, self.b, self.i = shape, b, i
         self.step = shape.step(b, i)
-        self.rows = shape.rows(self.step)
         self.head = i >= shape.lens[b] - 1                     # the LM head and the next token
-        self.ns = 1 if self.step == 0 else DC.fa2_num_splits(shape.B, dims.kv_heads, shape.t_max(self.step),
-                                                             head_dim=dims.head_dim)
-        self.sp = Splits(self.m, self.ns, shape.t_max(self.step)) if self.ns > 1 else None
+        fs = shape.forward(self.step, dims, splitk)            # the forward's schedule (Shape.forward)
+        self.rows, self.ns, self.t_max, self.splits = fs["rows"], fs["fa2_splits"], fs["t_max"], fs["split_k"]
+        # a split column's keys are its own (the prompt's causal row: positions 0..i); the split ranges are those of
+        # the forward's longest sequence
+        self.sp = Splits(self.m, self.ns, self.t_max) if self.ns > 1 else None
         self.scale = F32(1.0 / math.sqrt(dims.head_dim))      # FlashAttention's softmax scale (lse's factor)
-        if self.rows <= 256:
-            sk = splitk or DC.SplitK()
-            self.splits = {p: sk.splits(SPLITK_NAME[p], self.rows) for p in S.PROJ}
-            self.splits_lm_head = sk.splits("lm_head", shape.B)
-        else:                                                   # the prefill of a batch: cuBLAS runs no split-K
-            self.splits, self.splits_lm_head = {p: 1 for p in S.PROJ}, 1   # (checked on the GPU by round one's kernels)
-        assert self.splits_lm_head == 1
+        assert fs["lm_head_split_k"] == 1
         self.groups["R1"] = S.r1_groups(dims, M, True, M + 1)
         self.layouts["R1"] = R1.Layout(dims, M, True, M + 1)
         self.groups["R2"] = r2_groups(dims, i, self.sp, self.head)
@@ -250,7 +269,7 @@ class Column(S.Token):
         """The column as poc-zk's job file has it (zk/src/job.rs, "column"; poc::Column): the forward's rows, R1's
         token ids, whether the LM head runs, and FlashAttention's split-KV schedule (its splits, T_max, the tile
         width), or None for the standard kernel.  All from the batch's shape."""
-        fa2 = None if self.sp is None else {"splits": self.ns, "t_max": self.shape.t_max(self.step), "tile": W}
+        fa2 = None if self.sp is None else {"splits": self.ns, "t_max": self.t_max, "tile": W}
         return {"rows": self.rows, "n_tokens": self.layouts["R1"].n_tokens, "lm_head": self.head, "fa2": fa2}
 
     # ---------------- sampling families: (spec prefix, count, work, output bits) ----------------

@@ -24,7 +24,8 @@ import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))     # the repository
+sys.path.insert(0, ROOT)
 
 MODEL = "Qwen/Qwen3-4B"
 TASKS = ["Explain in simple terms", "Write a short poem about", "List three surprising facts about",
@@ -37,7 +38,7 @@ SUBJECTS = ["tides", "the printing press", "honeybees", "error-correcting codes"
 def prompts(B):
     """A passage of Moby-Dick (data/moby_dick.txt) of a different length per sequence, then an instruction: unequal
     lengths of a few hundred to about two thousand tokens, so attention spans several 128-key blocks."""
-    text = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "moby_dick.txt")).read()
+    text = open(os.path.join(ROOT, "data", "moby_dick.txt")).read()
     out = []
     for i in range(B):
         t, s = TASKS[i % len(TASKS)], SUBJECTS[(i // len(TASKS) + 3 * i) % len(SUBJECTS)]

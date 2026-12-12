@@ -162,7 +162,7 @@ def r2_getter(rows, fa2, d, hist=None, t=None):
         l = int(l)
         if rest.startswith("fa2/"):
             _, h, kind = rest.split("/")
-            return fa2(l, int(h))[kind] if callable(fa2) else fa2[kind][l, int(h)]
+            return fa2.value(l, int(h), kind) if callable(fa2) else fa2[kind][l, int(h)]
         a = rows[rest][l]
         return a[None] if rest in ("rms1", "rms2") else a.reshape(-1) if rest == "q_rope" else a
     return get
@@ -172,11 +172,20 @@ class FA2Rows:
     """The prover's FA2 interiors of one challenged token (or decode column), recomputed with the emulator per
     (layer, head) when an opening needs them (they are not stored).  Sampled elements come in layer/head order, so a
     small cache serves the consecutive openings of one head.  compute(l, h): the interiors, with "out"; expected(l, h):
-    the GPU's output of that head row.  strict: a differing output raises (the prover), else it is counted (commit2)."""
+    the GPU's output of that head row.  strict: a differing output raises (the prover), else it is counted (commit2).
+    retain: interior kinds kept for every head row once computed (small ones read after the cache has moved on: the
+    split-KV outputs, whose R2 groups follow all others), so no head row is computed twice."""
 
-    def __init__(self, compute, expected, keep=64, strict=True):
+    def __init__(self, compute, expected, keep=64, strict=True, retain=()):
         self.compute, self.expected, self.keep, self.strict, self.cache = compute, expected, keep, strict, {}
+        self.retain, self.kept = tuple(retain), {}
         self.recomputed = self.differing = 0
+
+    def value(self, l, h, kind):
+        """One interior kind of head row (l, h)."""
+        if (l, h) not in self.cache and kind in self.retain and (l, h) in self.kept:
+            return self.kept[(l, h)][kind]
+        return self(l, h)[kind]
 
     @classmethod
     def prefill(cls, E, d, t, rows, hist, keep=64):
@@ -196,6 +205,8 @@ class FA2Rows:
                 assert not self.strict, (l, h)
                 self.differing += 1
             self.cache[(l, h)] = r
+            if self.retain:
+                self.kept[(l, h)] = {k: r[k] for k in self.retain if k in r}
             self.recomputed += 1
         return self.cache[(l, h)]
 
@@ -244,7 +255,6 @@ def serve(run, loaded=None):
     if cfg.get("context_len"):
         return _serve_ctx(run, cfg, tok, model)
     ids, used, P = _ids(cfg, tok)
-    kern = gpu.kernels(model, used)
     key = R1.key(_key(run))
     patch = None
     if _per_challenge(cfg):                               # commit the declared text's states for the prefix positions
@@ -252,14 +262,49 @@ def serve(run, loaded=None):
         patch = lambda h: __import__("torch").cat([hA[:P], h[P:]])
     hs = gpu.cheat_hooks(model, cfg["cheat"])             # the dishonest prover's flipped bit, if any
     try:
-        stats = gpu.time_round1(model, used, key, commit_ids=ids, kv=cfg.get("r1_kv", True), hidden_patch=patch)
+        stats = gpu.serve_round1(model, used, key, commit_ids=ids, kv=cfg.get("r1_kv", True), hidden_patch=patch)
     finally:
         for h in hs:
             h.remove()
-    stats.update(key_commitment=R1.key_commitment(key), chunks=stats["data_bytes"] // R1.CH, kernels=kern,
+    stats.update(key_commitment=R1.key_commitment(key), chunks=stats["data_bytes"] // R1.CH,
                  gpu=__import__("torch").cuda.get_device_name(0), M=cfg["seq_len"], first_tokens=tok.decode(ids[0, :16]),
                  weights=_weights_pub(cfg))
     return _dump(run, "round1.json", stats)
+
+
+def benchmark(run, loaded=None):
+    """GPU, separate from serving.  Times the prefill with and without round one (gpu.time_round1: interleaved rounds,
+    medians) and the hash alone, on the run's own request; for a request continuing an earlier one, both requests."""
+    from . import gpu
+    cfg = load(run, "config.json")
+    tok, model = loaded or gpu.load(cfg["model"])
+    if cfg.get("context_len"):
+        C = cfg["context_len"]
+        ctx_ids, ids = _ctx_ids(cfg, tok)
+        prior = gpu.time_round1(model, ctx_ids, R1.key(_key(run), "R0"))
+        past = gpu.prefill_cache(model, ctx_ids)
+        out = {**gpu.time_round1(model, ids, R1.key(_key(run)), past=past, kv_from=C), "prior_request": prior}
+    else:
+        ids, used, P = _ids(cfg, tok)
+        patch = None
+        if _per_challenge(cfg):
+            hA = gpu.last_hidden(model, ids)
+            patch = lambda h: __import__("torch").cat([hA[:P], h[P:]])
+        hs = gpu.cheat_hooks(model, cfg["cheat"])
+        try:
+            out = gpu.time_round1(model, used, R1.key(_key(run)), commit_ids=ids, kv=cfg.get("r1_kv", True), hidden_patch=patch)
+        finally:
+            for h in hs:
+                h.remove()
+    out["same_root_as_served"] = out["root"] == load(run, "round1.json")["root"]
+    return _dump(run, "benchmark.json", out)
+
+
+def gpu_hash_rate(run):
+    """The GPU BLAKE3 rate for estimates: the benchmark's median (warm) if the run has one, else the served commitment's
+    single launch (which includes the launch's first-call costs)."""
+    b = os.path.join(run, "public", "benchmark.json")
+    return json.load(open(b))["hash_gpu_bytes_per_second"] if os.path.exists(b) else load(run, "round1.json")["hash_gpu_bytes_per_second"]
 
 
 def _weights_pub(cfg):
@@ -284,13 +329,11 @@ def _serve_ctx(run, cfg, tok, model):
     C = cfg["context_len"]
     ctx_ids, ids = _ctx_ids(cfg, tok)
     k0, k1 = R1.key(_key(run), "R0"), R1.key(_key(run))
-    prior = gpu.time_round1(model, ctx_ids, k0)
-    prior.update(key_commitment=R1.key_commitment(k0), chunks=prior["data_bytes"] // R1.CH, M=C,
-                 kernels=gpu.kernels(model, ctx_ids))
-    past = gpu.prefill_cache(model, ctx_ids)
-    kern = gpu.kernels(model, ids, past)
-    stats = gpu.time_round1(model, ids, k1, past=past, kv_from=C)
-    stats.update(key_commitment=R1.key_commitment(k1), chunks=stats["data_bytes"] // R1.CH, kernels=kern,
+    prior = gpu.serve_round1(model, ctx_ids, k0)
+    prior.update(key_commitment=R1.key_commitment(k0), chunks=prior["data_bytes"] // R1.CH, M=C)
+    past = gpu.prefill_cache(model, ctx_ids)       # the earlier request's cache (a server would keep it from that request)
+    stats = gpu.serve_round1(model, ids, k1, past=past, kv_from=C)
+    stats.update(key_commitment=R1.key_commitment(k1), chunks=stats["data_bytes"] // R1.CH,
                  gpu=torch.cuda.get_device_name(0), M=cfg["seq_len"], context=C, prior_request=prior,
                  r0_root=prior["root"], r0_key_commitment=prior["key_commitment"],
                  first_tokens=tok.decode(ids[0, :16]), weights=_weights_pub(cfg))
@@ -305,6 +348,8 @@ def _replay_ctx(run, cfg, tok, model, tokens):
     r0, _, _ = gpu.run(model, ctx_ids)                    # the earlier request's round-one data
     past = gpu.prefill_cache(model, ctx_ids)
     r1, rope, rows = gpu.run(model, ids, rows=[t - C for t in tokens], past=past)   # k/v: all C + N positions
+    # this request's kernels (the earlier request's own prefill is its own proof's business)
+    _check_kernels(run, gpu.kernels(model, ids, past))
     rope["offset"] = np.array(C)
     np.savez(_p(run, "private", "r0.npz"), **r0)
     np.savez(_p(run, "private", "r1.npz"), **r1)
@@ -313,8 +358,18 @@ def _replay_ctx(run, cfg, tok, model, tokens):
     return {"replay_seconds": time.time() - t0, "tokens": tokens}
 
 
+def _check_kernels(run, kern):
+    """The prover's own check, on the replay, that the GPU ran kernels inside the emulator's model (kernel dispatch is
+    a function of the shapes, libraries and GPU model, so the replay runs the served request's).  The verifier needs
+    no report: seq_len >= MIN_SEQ puts the request inside, and the circuits bind the arithmetic."""
+    with open(_p(run, "private", "replay_kernels.json"), "w") as f:
+        json.dump(kern, f)
+    if not kern["in_emulator_domain"]:
+        raise RuntimeError(f"the GPU ran kernels outside the emulator's model: {kern}")
+
+
 def replay(run, loaded=None):
-    """GPU.  Rerun the same prefill and keep the challenged tokens' interior rows."""
+    """GPU.  Rerun the same prefill and keep the challenged tokens' interior rows; check the kernels it ran."""
     from . import gpu
     cfg = load(run, "config.json")
     tokens = load(run, "challenge1.json")["tokens"]
@@ -337,6 +392,7 @@ def replay(run, loaded=None):
                     rows[name][i] = rowsA[name][i]
         rows["hist_k"] = np.stack([(r1A if pick[i] else r1)["k"] for i in range(len(tokens))])
         rows["hist_v"] = np.stack([(r1A if pick[i] else r1)["v"] for i in range(len(tokens))])
+    _check_kernels(run, gpu.kernels(model, used))
     np.savez(_p(run, "private", "r1.npz"), **r1)
     np.savez(_p(run, "private", "rows.npz"), **rows)
     np.savez(_p(run, "public", "rope.npz"), **rope)        # cos/sin are public inputs
@@ -367,7 +423,7 @@ def commit2(run):
                                                             and np.array_equal(r0["v"], r1["v"][:, :C]))}
         del r0
     E, out = Emulator(cfg["gpu_profile"]), {}
-    rate = load(run, "round1.json")["hash_gpu_bytes_per_second"]          # this run's GPU BLAKE3 rate
+    rate = gpu_hash_rate(run)                                          # this run's GPU BLAKE3 rate
     for i, t in enumerate(tokens):
         rows_t = {k: v[i] for k, v in rows.items()}
         hist = {"k": rows_t.pop("hist_k"), "v": rows_t.pop("hist_v")} if "hist_k" in rows_t else r1
@@ -384,7 +440,10 @@ def commit2(run):
         s2.update(fa2_replay_seconds=t_fa2, fa2_heads_differing_from_hardware=bad, fa2_interior_bytes=fa2_bytes,
                   hash_seconds_gpu_estimate=s2["data_bytes"] / rate)
         out[str(t)] = s2
-    return _dump(run, "round2.json", {"replay_reproduces_round1_root": s1["root"] == load(run, "round1.json")["root"],
+    kp = os.path.join(run, "private", "replay_kernels.json")        # the replay's own check (_check_kernels)
+    kern_ok = json.load(open(kp))["in_emulator_domain"] if os.path.exists(kp) else None
+    return _dump(run, "round2.json", {"replay_kernels_in_emulator_domain": kern_ok,
+                                      "replay_reproduces_round1_root": s1["root"] == load(run, "round1.json")["root"],
                                       "r1_rebuild_seconds_cpu": s1["rebuild_seconds"], **extra,
                                       "tokens": out, "gpu_blake3_bytes_per_second": rate})
 

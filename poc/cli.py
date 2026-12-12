@@ -1,14 +1,20 @@
 """python -m poc.cli PHASE RUN_DIR [--decode] [--set key=json ...]
 
 Phases: init, commit-weights, serve, challenge1, replay, commit2, challenge2, prove, verify, and
-`all` (everything in one process; needs a GPU; prefill runs only).
+`all` (everything in one process; needs a GPU; prefill runs only).  `benchmark` (GPU, optional) times the request with
+and without round one, apart from serving.
 
 A run is a prefill request's (poc/protocol.py) or a generated batch's (poc/decode_protocol.py): `init --decode`
-makes a batch's run, and every later phase takes the protocol from the run's config."""
+makes a batch's run, and every later phase takes the protocol from the run's config.
+
+Exit status: 0 when the phase ran (and, for verify, the run was accepted); REJECTED (3) when verify ran and rejected the
+run (its verdict.json says why); anything else is a failure to run."""
 import argparse
 import json
 import os
 import sys
+
+REJECTED = 3
 
 from . import decode_protocol as DP
 from . import protocol as P
@@ -33,6 +39,8 @@ def main():
     run = a.run
     if a.phase == "init" and a.decode:
         return _show("config", DP.init(run, **over))
+    if a.decode and a.phase != "init":
+        sys.exit("--decode is init's: every later phase takes the protocol from the run's config")
     if a.phase != "init" and DP.is_decode(run):
         return _decode(a.phase, run)
     if a.phase == "init" or (a.phase == "all" and not os.path.exists(os.path.join(run, "public", "config.json"))):
@@ -46,9 +54,8 @@ def main():
         from . import gpu
         loaded = gpu.load(cfg["model"])
         r1 = P.serve(run, loaded)
-        _show("round1", r1, ["root", "data_bytes", "forward_seconds", "forward_keeping_tensors_seconds", "serve_seconds",
-                             "hash_gpu_seconds_median", "hash_gpu_bytes_per_second", "bounds_checked_kernel_same_root",
-                             "kernel_error_flag", "kernels"])
+        _show("round1", r1, ["root", "data_bytes", "serve_seconds_once", "hash_gpu_seconds", "hash_gpu_bytes_per_second",
+                             "kernel_error_flag"])
         _show("challenge1", P.challenge1(run))
         _show("replay", P.replay(run, loaded))
         del loaded
@@ -62,11 +69,13 @@ def main():
         _show("prove", P.prove(run))
         v = P.verify(run)
         _show("verdict", v)
-        sys.exit(0)
-    fn = {"serve": P.serve, "challenge1": P.challenge1, "replay": P.replay, "commit2": P.commit2,
-          "challenge2": P.challenge2, "prove": P.prove, "verify": P.verify}[a.phase]
+        sys.exit(0 if v["accepted"] else REJECTED)
+    fn = {"serve": P.serve, "benchmark": P.benchmark, "challenge1": P.challenge1, "replay": P.replay,
+          "commit2": P.commit2, "challenge2": P.challenge2, "prove": P.prove, "verify": P.verify}[a.phase]
     out = fn(run)
     _show(a.phase, {k: v for k, v in out.items() if k not in ("elements",)})
+    if a.phase == "verify" and not out["accepted"]:
+        sys.exit(REJECTED)
 
 
 def _decode(phase, run):
@@ -76,6 +85,8 @@ def _decode(phase, run):
         sys.exit(f"{phase}: not a phase of a generated batch's run ({', '.join(DP.PHASES)})")
     out = DP.PHASES[phase](run)
     _show(phase, {k: v for k, v in out.items() if k not in ("elements", "forwards", "sequences")} if isinstance(out, dict) else out)
+    if phase == "verify" and not out["accepted"]:
+        sys.exit(REJECTED)
 
 
 if __name__ == "__main__":

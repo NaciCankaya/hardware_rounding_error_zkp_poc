@@ -166,13 +166,15 @@ def run(model, ids, rows=None, cheat=None, past=None):
     return r1, rope, rowdata
 
 
-def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden_patch=None, past=None, kv_from=0):
+def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden_patch=None, past=None, kv_from=0,
+                  stats=None):
     """The serving path: one prefill that keeps FA2's key/value inputs and the last-layer hidden state
     on the GPU, then the keyed BLAKE3 of the round-one message over them in place (poc/r1.py).
     kv=False: the variant without key/value rows in round one.  hidden_patch: a dishonest prover's
     edit of the committed hidden states (a function of the GPU tensor).  past: KV cache of a context
     committed by an earlier request; kv_from: first position whose key/value rows this request commits.
-    Returns (root hex, kernel error flag, message bytes)."""
+    stats: a dict that gets the hash's time on the GPU (CUDA events around its launch).
+    Returns (root hex, kernel error flag, message bytes, the hasher: it holds the tensors, release it)."""
     global _CAP
     from . import b3gpu
     from . import r1 as R1
@@ -191,8 +193,30 @@ def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden
     hidden = cap.hidden if hidden_patch is None else hidden_patch(cap.hidden)
     tensors = R1.gpu_tensors(ids if commit_ids is None else commit_ids, hidden, cap.k if kv else [], cap.v if kv else [])
     hs = b3gpu.Hasher(tensors, key, check)
+    if stats is not None:
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record()
     root, err = hs.digest()
+    if stats is not None:
+        e1.record()
+        torch.cuda.synchronize()
+        stats["hash_gpu_seconds"] = e0.elapsed_time(e1) / 1e3
     return root, err, sum(t.numel() * t.element_size() for t in tensors), hs
+
+
+def serve_round1(model, ids, key, **kw):
+    """The serving path and nothing else: one prefill with the round-one commitment (commit_round1).  No profiler
+    (`kernels` is the replay's), no timing harness (`time_round1` is the benchmark's); the hasher, which holds the
+    round's key/value rows, is released before returning."""
+    st = {}
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    root, err, nbytes, hs = commit_round1(model, ids, key, stats=st, **kw)
+    torch.cuda.synchronize()
+    seconds = time.perf_counter() - t0
+    del hs
+    return {"root": root, "kernel_error_flag": err, "data_bytes": nbytes, "serve_seconds_once": seconds,
+            "hash_gpu_seconds": st["hash_gpu_seconds"], "hash_gpu_bytes_per_second": nbytes / st["hash_gpu_seconds"]}
 
 
 def last_hidden(model, ids, past=None):

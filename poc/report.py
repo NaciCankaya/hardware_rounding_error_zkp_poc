@@ -16,33 +16,49 @@ def _fmt_bytes(n):
         n /= 1000
 
 
+def _timing(r):
+    """The serving timings of a run: the benchmark phase's (benchmark.json), or round one's in runs from before it was
+    a phase of its own (serve then ran the timing harness)."""
+    return r if "forward_seconds" in r else None
+
+
 def round1(run):
     r = P.load(run, "round1.json")
+    bpath = os.path.join(run, "public", "benchmark.json")
+    t = json.load(open(bpath)) if os.path.exists(bpath) else _timing(r)
     M = r["M"]
     if "prior_request" in r:
-        p = r["prior_request"]
-        print(f"earlier request  {p['M']} tokens, its own round one R0 {p['root'][:16]}…: {_fmt_bytes(p['data_bytes'])}; "
-              f"prefill {1e3 * p['forward_seconds']:.1f} ms, + commitment {1e3 * p['serve_seconds']:.1f} ms "
-              f"(+{100 * (p['serve_seconds'] / p['forward_seconds'] - 1):.2f}%), hash alone {1e3 * p['hash_gpu_seconds_median']:.2f} ms")
+        p, tp = r["prior_request"], (t or {}).get("prior_request")
+        print(f"earlier request  {p['M']} tokens, its own round one R0 {p['root'][:16]}…: {_fmt_bytes(p['data_bytes'])}"
+              + (f"; prefill {1e3 * tp['forward_seconds']:.1f} ms, + commitment {1e3 * tp['serve_seconds']:.1f} ms "
+                 f"(+{100 * (tp['serve_seconds'] / tp['forward_seconds'] - 1):.2f}%), hash alone "
+                 f"{1e3 * tp['hash_gpu_seconds_median']:.2f} ms" if tp else ""))
         print(f"this request     reads the earlier request's {r['context']} cached positions; commits only its own rows")
     print(f"round-one root   {r['root']}  (keyed BLAKE3; key commitment {r['key_commitment'][:16]}…)")
     print(f"sequence         {M} tokens, starting {r['first_tokens']!r}")
     print(f"committed        {_fmt_bytes(r['data_bytes'])} ({_fmt_bytes(r['data_bytes'] / M)} per token), "
           f"{r['chunks']:,} BLAKE3 chunks, hashed in place on the GPU")
-    print(f"timing           plain prefill {1e3 * r['forward_seconds']:.1f} ms; prefill + commitment "
-          f"{1e3 * r['serve_seconds']:.1f} ms end to end (+{100 * (r['serve_seconds'] / r['forward_seconds'] - 1):.1f}%)")
-    print(f"GPU hash alone   {1e3 * r['hash_gpu_seconds_median']:.3f} ms median "
-          f"({r['hash_gpu_bytes_per_second'] / 1e12:.2f} TB/s); same root with bounds checks: "
-          f"{r['bounds_checked_kernel_same_root']}, error flag {r['kernel_error_flag']}")
-    print(f"kernels          inside the emulator's domain: {r['kernels']['in_emulator_domain']}")
-    for k, v in r["kernels"].items():
-        if k != "in_emulator_domain":
-            print(f"                   {k:<10} {', '.join(v)}")
+    if t:
+        print(f"timing           plain prefill {1e3 * t['forward_seconds']:.1f} ms; prefill + commitment "
+              f"{1e3 * t['serve_seconds']:.1f} ms end to end (+{100 * (t['serve_seconds'] / t['forward_seconds'] - 1):.1f}%)")
+        print(f"GPU hash alone   {1e3 * t['hash_gpu_seconds_median']:.3f} ms median "
+              f"({t['hash_gpu_bytes_per_second'] / 1e12:.2f} TB/s); same root with bounds checks: "
+              f"{t['bounds_checked_kernel_same_root']}, error flag {t['kernel_error_flag']}")
+    else:
+        print(f"GPU hash         {1e3 * r['hash_gpu_seconds']:.3f} ms (one launch, CUDA events), error flag "
+              f"{r['kernel_error_flag']}; timings: the benchmark phase")
+    if "kernels" in r:                                     # runs from before the kernels were the replay's check
+        print(f"kernels          inside the emulator's domain: {r['kernels']['in_emulator_domain']}")
+        for k, v in r["kernels"].items():
+            if k != "in_emulator_domain":
+                print(f"                   {k:<10} {', '.join(v)}")
     return r
 
 
 def round2(run):
     r = P.load(run, "round2.json")
+    if r.get("replay_kernels_in_emulator_domain") is not None:
+        print(f"the replay's kernels inside the emulator's model (the prover's own check): {r['replay_kernels_in_emulator_domain']}")
     print(f"replay reproduces the round-one root: {r['replay_reproduces_round1_root']} "
           f"(CPU rebuild of the BLAKE3 tree: {r['r1_rebuild_seconds_cpu']:.1f} s)")
     if "replay_reproduces_r0_root" in r:
@@ -141,8 +157,8 @@ def extrapolate(run, contexts=(500, 8000, 64000), r1_rate_run=None):
     m0 = int(t) + 1
     py_per_byte = v["hash_seconds_python"] / v["data_bytes"]
     fa2_per_key = v["fa2_replay_seconds"] / m0
-    r1_rate = P.load(r1_rate_run or run, "round1.json")["hash_gpu_bytes_per_second"]
-    gpu_rate = lambda b: r1["hash_gpu_bytes_per_second"] if b <= r1["data_bytes"] else r1_rate
+    r1_rate = P.gpu_hash_rate(r1_rate_run or run)
+    gpu_rate = lambda b: P.gpu_hash_rate(run) if b <= r1["data_bytes"] else r1_rate
     print(f"rates measured on token {t} of this run: numpy BLAKE3 {1 / py_per_byte / 1e6:.0f} MB/s, "
           f"{1e3 * fa2_per_key:.2f} ms of FA2 replay per key position; "
           f"GPU BLAKE3 {r1_rate / 1e12:.2f} TB/s (from {os.path.basename(os.path.normpath(r1_rate_run or run))})")

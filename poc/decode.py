@@ -78,12 +78,12 @@ def gemm(E, x_bits, w_bits, splits=1):
 # ============================================================
 # FlashAttention 2.8.3: how many splits, the split-KV kernel and the combine
 # ============================================================
-def fa2_num_splits(batch, kv_heads, max_seqlen_k, num_sms=132, head_dim=128, max_splits=128):
-    """flash_api.cpp's set_params_splitkv + num_splits_heuristic for a decode step (GQA swap: seqlen_q = the group, one
-    64-row block; heads = the KV heads)."""
+def fa2_splits(batch_nheads_mblocks, max_seqlen_k, num_sms=132, head_dim=128, max_splits=128):
+    """flash_api.cpp's set_params_splitkv + num_splits_heuristic: the splits of a launch with this many (sequence, head,
+    64-row query block) work units over keys of max_seqlen_k."""
     block_n = 256 if head_dim <= 64 else (128 if head_dim <= 128 else 64)
     n_blocks = (max_seqlen_k + block_n - 1) // block_n
-    bm, sms = batch * kv_heads * 1, num_sms * 2
+    bm, sms = batch_nheads_mblocks, num_sms * 2
     if bm >= F32(0.8) * sms:
         return 1
     max_splits = min(max_splits, sms, n_blocks)
@@ -100,6 +100,22 @@ def fa2_num_splits(batch, kv_heads, max_seqlen_k, num_sms=132, head_dim=128, max
         if eligible(s) and float(eff[s - 1]) >= 0.85 * float(best):
             return s
     return 1
+
+
+def fa2_num_splits(batch, kv_heads, max_seqlen_k, num_sms=132, head_dim=128, max_splits=128):
+    """A decode step's splits (GQA swap: the query heads of one KV head are one 64-row block; heads = the KV heads).
+    Both of FlashAttention's entry points apply it to a single-query launch."""
+    return fa2_splits(batch * kv_heads, max_seqlen_k, num_sms, head_dim, max_splits)
+
+
+def fa2_prompt_splits(batch, heads, seqlen, padded, num_sms=132, head_dim=128):
+    """The prompt forward's splits.  With padding HF calls FlashAttention's variable-length entry point, which splits
+    single-query launches only (flash_api.cpp, mha_varlen_fwd: "Only apply split-k for decoding"): 1.  Without (one
+    sequence, or prompts of one length) the dense entry point (mha_fwd), whose heuristic counts batch x heads x
+    ceil(seqlen / 64) query blocks: 2 or 3 splits for one prompt of 129 to 320 tokens on the H100 NVL."""
+    if padded:
+        return 1
+    return fa2_splits(batch * heads * -(-seqlen // 64), seqlen, num_sms, head_dim)
 
 
 def split_blocks(T, ns, T_max=None, tile=TILE_SPLIT):
@@ -208,13 +224,15 @@ def split_row(E, q_bits, k_bits, v_bits, scale, ns, lg2, T_max=None):
     return combine(E, [p[1] for p in parts], [p[0] for p in parts], lg2, q_bits.shape[0])
 
 
-def attention(E, q_bits, k_bits, v_bits, *, batch, T_max, lg2, scale=None, num_sms=132, prefill=False):
+def attention(E, q_bits, k_bits, v_bits, *, batch, T_max, lg2, scale=None, num_sms=132, prefill=False, ns=None):
     """One sequence's decode attention: q [H, D] (after RoPE), its own keys and values [T, HK, D] (positions 0..T-1, this
-    step's included).  Returns ([H, D] BF16 bits, the number of splits)."""
+    step's included).  ns: the splits, if not this function's own choice (one for a prompt row, as a padded batch's
+    prompt forward has it; fa2_prompt_splits).  Returns ([H, D] BF16 bits, the number of splits)."""
     H, D = q_bits.shape
     HK = k_bits.shape[1]
     scale = F32(1.0 / math.sqrt(D)) if scale is None else F32(scale)
-    ns = 1 if prefill else fa2_num_splits(batch, HK, T_max, num_sms, D)      # prefill: the causal standard kernel
+    if ns is None:
+        ns = 1 if prefill else fa2_num_splits(batch, HK, T_max, num_sms, D)  # a padded prefill: the standard kernel
     out = np.zeros((H, D), U2)
     for h in range(H):
         kb = np.ascontiguousarray(k_bits[:, h // (H // HK)])
