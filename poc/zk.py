@@ -18,9 +18,12 @@ runs, FlashAttention's split-KV schedule) and the GEMMs' split-K ("splits" of a 
 table).  In a decode step with split-KV, ("fa2_state" | "fa2_soft" | "fa2_value", l, head, i) are on
 128-key tiles within their split, ("fa2_end" | "fa2_lse", l, head, s) are one operation that writes both of
 split s's outputs (o and its log-sum-exp; its batch holds the split once, and its witness opens both:
-`extra_outputs`), and ("fa2_weights", l, head) and ("fa2_combine", l, head) are the combine's two.  Not
-covered yet (`uncovered`): the next token's ("argmax",), and RMSNorm or QK-norm over fewer than 16 rows
-(a decode step of a small batch); they keep the placeholder.
+`extra_outputs`), and ("fa2_weights", l, head) and ("fa2_combine", l, head) are the combine's two.  Where
+the LM head runs, ("argmax",) proves that round one's next token id (position i + 1 of R1's token ids) is the
+first index of the maximum of the column's logits (zk/src/argmax.rs; the last layer's, one per batch).  RMSNorm
+and QK-norm over fewer than 16 tensor rows (the forward's rows, times the heads for QK-norm: a decode step of a
+small batch) take PyTorch's tree for that many rows (zk/src/rmsnorm_tree.rs), which poc-zk derives from the
+column's rows.  No element of a decode column keeps the placeholder either (`uncovered`).
 
 A *batch* is one statement: covered elements of one operation in one layer of one token (and, for
 FlashAttention's per-head tensors, one head), in challenge order, at most CAPS[operation] of them (an
@@ -61,28 +64,16 @@ CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res":
         "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64,
         "qrope": 64, "krope": 64, "state": 32, "soft": 48, "norm": 16, "value": 8,
         "embed": 1, "final_norm": 1, "lm_head": 28,
-        "end": 8, "weights": 32, "combine": 4}
+        "end": 8, "weights": 32, "combine": 4, "argmax": 1}
 
 # The most a bundle holds, as zk/src/job.rs has it (`BUNDLE`): compressions of its openings, batches.
 BUNDLE = {"rows": 4096, "parts": 32}
 
 
-# RMSNorm's sum is the tree of `zk/src/rmsnorm.rs` from this many rows of the forward on (poc::RMS_MIN_TOKENS)
-RMS_MIN_ROWS = 16
-
-
 def uncovered(tok, spec):
-    """Why an element of a decode column has no circuit yet, or None: the next token's argmax, and RMSNorm or
-    QK-norm whose sum PyTorch reduces with another tree (fewer than 16 rows: a decode step of a small batch).
-    Their circuits are to come; until then such an element keeps the placeholder, and the verdict counts it
-    apart (`by_system`).  A prefill token (no `rows`) has every element covered."""
-    rows = getattr(tok, "rows", None)
-    if spec[0] == "argmax":
-        return "argmax"
-    if rows is not None and spec[0] in ("rms", "final_norm") and rows < RMS_MIN_ROWS:
-        return f"RMSNorm over {rows} rows"
-    if rows is not None and spec[0] == "qk_norm" and rows * (tok.d.heads if spec[2] == "q" else tok.d.kv_heads) < RMS_MIN_ROWS:
-        return f"QK-norm over {rows} rows"
+    """Why an element has no circuit, or None.  Such an element would keep the placeholder, and the verdict counts
+    it apart (`by_system`).  Every element of a prefill token and of a decode column has one: the next token's
+    argmax (zk/src/argmax.rs) and RMSNorm or QK-norm over fewer than 16 rows (zk/src/rmsnorm_tree.rs) too."""
     return None
 
 
@@ -100,7 +91,7 @@ def operation(tok, spec):
         return "combine", spec[1]
     if k == "embed":
         return "embed", 0
-    if k in ("final_norm", "lm_head"):
+    if k in ("final_norm", "lm_head", "argmax"):                # the next token: the last layer's, as the LM head
         return k, last
     if k == "gemm" and spec[2] == "v":                        # the key and value rows: R1's (R0's), or R2's
         return "v", spec[1]
@@ -150,8 +141,9 @@ def groups(tok, specs, caps=None):
 
 
 def _index(spec):
-    """The element's index within its operation (none for a row: RMSNorm, the embedding lookup, the final norm)."""
-    return None if spec[0] in ("rms", "embed", "final_norm") else spec[-1]
+    """The element's index within its operation (none for a row: RMSNorm, the embedding lookup, the final norm; and
+    for the next token)."""
+    return None if spec[0] in ("rms", "embed", "final_norm", "argmax") else spec[-1]
 
 
 def _elements(specs):

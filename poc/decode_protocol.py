@@ -13,9 +13,9 @@ sequence that a forward computes; the verifier samples columns, then elements of
                               interiors through the emulator; commit R2 per challenged column
   verifier  challenge2        pick elements per column (poc/sampling.py, by work, the prefill demo's budget): the LM
                               head's outputs and the next token's argmax are elements like any other
-  prover    prove             zero-knowledge proofs of the sampled elements (poc/zk.py), as for a prefill token; the
-                              elements without a circuit yet (zk.uncovered: the next token's argmax, RMSNorm and
-                              QK-norm over fewer than 16 rows) keep the placeholder (plaintext openings)
+  prover    prove             zero-knowledge proofs of the sampled elements (poc/zk.py), as for a prefill token, the
+                              next token's argmax and RMSNorm and QK-norm over fewer than 16 rows included; an
+                              element without a circuit (zk.uncovered: none left) would keep the placeholder
   verifier  verify            every proof against the public roots, RoPE tables against its own, and the kernels the
                               prover reports against those the shape implies; the verdict counts the elements per
                               proof system (by_system)
