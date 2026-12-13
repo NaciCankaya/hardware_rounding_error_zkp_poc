@@ -2,7 +2,7 @@
  "sequences": {
   "3": {
    "replay_reproduces_root": true,
-   "rebuild_seconds_cpu": 0.4001638889312744
+   "rebuild_seconds_cpu": 0.3929460048675537
   }
  },
  "columns": {
@@ -14,7 +14,7 @@
    "chunks": 45437,
    "data_bytes": 43119872,
    "tree_bytes_kept": 586624,
-   "hash_seconds_python": 8.591167449951172,
+   "hash_seconds_python": 7.395938873291016,
    "column": {
     "sequence": 3,
     "position": 768,
@@ -24,7 +24,7 @@
     "split_k": {},
     "lm_head": false
    },
-   "commit_seconds": 8.633398532867432,
+   "commit_seconds": 7.442033290863037,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   },
@@ -36,7 +36,7 @@
    "chunks": 67325,
    "data_bytes": 66408704,
    "tree_bytes_kept": 734080,
-   "hash_seconds_python": 12.5281240940094,
+   "hash_seconds_python": 10.804967403411865,
    "column": {
     "sequence": 3,
     "position": 1248,
@@ -46,7 +46,7 @@
     "split_k": {},
     "lm_head": false
    },
-   "commit_seconds": 12.574221134185791,
+   "commit_seconds": 10.850852489471436,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   },
@@ -58,7 +58,7 @@
    "chunks": 67325,
    "data_bytes": 67321088,
    "tree_bytes_kept": 734080,
-   "hash_seconds_python": 12.719367980957031,
+   "hash_seconds_python": 11.005091905593872,
    "column": {
     "sequence": 3,
     "position": 1276,
@@ -68,7 +68,7 @@
     "split_k": {},
     "lm_head": false
    },
-   "commit_seconds": 12.764989137649536,
+   "commit_seconds": 11.05064082145691,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   },
@@ -80,7 +80,7 @@
    "chunks": 103334,
    "data_bytes": 100922368,
    "tree_bytes_kept": 1185888,
-   "hash_seconds_python": 17.546860456466675,
+   "hash_seconds_python": 15.117676496505737,
    "column": {
     "sequence": 3,
     "position": 1860,
@@ -93,7 +93,7 @@
     },
     "lm_head": true
    },
-   "commit_seconds": 17.62524700164795,
+   "commit_seconds": 15.19950819015503,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   }

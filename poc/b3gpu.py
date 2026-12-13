@@ -699,6 +699,51 @@ def selftest_stream(seed=2):
     return {"cases": n, "failures": len(bad), "failed": bad[:10]}
 
 
+def selftest_decode(seed=3):
+    """DecodeStream (decode_hash.cu) against the CPU reference (r1.message, keyed BLAKE3) on random Qwen3-4B-shaped
+    batches: the shortest sequence (1 prompt token, 2 generated), unequal prompts in one batch, token ids across a
+    256-id chunk, a prompt whose hidden rows end exactly on a 128-chunk group, generated rows crossing groups inside
+    a step, and trees of two reduction levels."""
+    from types import SimpleNamespace
+    from . import blake3 as B
+    from . import r1 as R1
+    from . import slices
+    d = slices.Dims()
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+
+    def bits(t):
+        return t.contiguous().view(torch.int16).cpu().numpy().view(np.uint16)
+
+    def on_group(new):
+        """A prompt length whose hidden rows end on a group boundary (after the token ids' chunks)."""
+        return next(p for p in range(1, 4000) if (R1.tokens_padded(p + new) // 256 + 5 * p) % GROUP == 0)
+
+    bad, n = [], 0
+    for lens, new in (([1], 2), ([3, 1], 2), ([1, 25, 106, 250, 251], 6), ([255, 256, 257], 3), ([on_group(40)], 40),
+                      ([20, 7, 1], 60)):
+        nb, P = len(lens), max(lens)
+        T = P + new - 1                                    # hidden rows and cache positions per sequence, padding included
+        keys = [hashlib.sha256(bytes([seed, b])).digest() for b in range(nb)]
+        ids = torch.randint(0, d.vocab, (nb, P + new), device="cuda", generator=gen)
+        hidden = torch.randn(nb, T, d.hidden, dtype=torch.bfloat16, device="cuda", generator=gen)
+        kv = torch.randn(d.layers, 2, nb, d.kv_heads, T, d.head_dim, dtype=torch.bfloat16, device="cuda", generator=gen)
+        cache = SimpleNamespace(layers=[SimpleNamespace(keys=k, values=v) for k, v in kv])   # HF's cache layout
+        st = DecodeStream(lens, new, keys, ids.device)
+        st.add(hidden[:, :P].contiguous())                 # the prompt forward's last layer
+        for i in range(P, T):
+            st.add(hidden[:, i:i + 1].contiguous())        # one row per generated token
+        roots, errs = st.digest(ids, cache)
+        for b, length in enumerate(lens):
+            pad, m = P - length, length + new - 1
+            k, v = (bits(kv[:, j, b, :, pad:].transpose(1, 2)) for j in (0, 1))       # [layers, m, kv_heads, head_dim]
+            msg = R1.message({"tokens": ids[b, pad:].cpu().numpy(), "hidden": bits(hidden[b, pad:]), "k": k, "v": v},
+                             d, m, n_tokens=m + 1)
+            n += 1
+            if roots[b] != B.blake3(msg, keys[b]) or errs[b]:
+                bad.append((lens, new, b, errs[b]))
+    return {"cases": n, "failures": len(bad), "failed": bad[:10]}
+
+
 if __name__ == "__main__":
     import sys
     if sys.argv[1:] == ["selftest"]:
@@ -706,7 +751,9 @@ if __name__ == "__main__":
         print("B3GPU_SELFTEST", r, flush=True)
         r2 = selftest_stream()
         print("B3GPU_STREAM_SELFTEST", r2, flush=True)
-        sys.exit(0 if r["failures"] == 0 and r2["failures"] == 0 else 1)
+        r3 = selftest_decode()
+        print("B3GPU_DECODE_SELFTEST", r3, flush=True)
+        sys.exit(0 if r["failures"] == 0 and r2["failures"] == 0 and r3["failures"] == 0 else 1)
     if sys.argv[1:] == ["build"]:
         ext()
         print("built", flush=True)

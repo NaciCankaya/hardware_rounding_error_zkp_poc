@@ -2,7 +2,7 @@
  "sequences": {
   "3": {
    "replay_reproduces_root": true,
-   "rebuild_seconds_cpu": 0.39169907569885254
+   "rebuild_seconds_cpu": 0.40487051010131836
   }
  },
  "columns": {
@@ -14,7 +14,7 @@
    "chunks": 103334,
    "data_bytes": 100922368,
    "tree_bytes_kept": 1185888,
-   "hash_seconds_python": 18.18200397491455,
+   "hash_seconds_python": 15.778852224349976,
    "column": {
     "sequence": 3,
     "position": 1860,
@@ -27,7 +27,7 @@
     },
     "lm_head": true
    },
-   "commit_seconds": 18.25903630256653,
+   "commit_seconds": 15.858024597167969,
    "fa2_rows_computed": 1152,
    "fa2_heads_differing_from_hardware": 0
   }

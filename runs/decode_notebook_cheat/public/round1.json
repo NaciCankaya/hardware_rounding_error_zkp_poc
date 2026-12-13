@@ -33,8 +33,8 @@
    "key_commitment": "9d6153dec730eb6aed77e80d6956b4b2a015468d48398fa66d285af89901b334"
   }
  ],
- "generate_seconds": 1.8168880790180992,
- "hash_seconds": 0.004906621004920453,
+ "generate_seconds": 1.801259248983115,
+ "hash_seconds": 0.0020667839981615543,
  "data_bytes": 732996608,
  "every_token_is_its_logits_argmax": false,
  "shape": {
@@ -51,5 +51,5 @@
   "root": "e939d49603b9e17d4fcbc9503c664781ad5e57e7f8015bf93b51695782a554ca",
   "key_commitment": "4b3b28d8ffb45fc52144337172a960effac5b7e026ee34e3307a2749a5faadaf"
  },
- "hash_gpu_bytes_per_second": 149389285878.19135
+ "hash_gpu_bytes_per_second": 354655643091.8834
 }

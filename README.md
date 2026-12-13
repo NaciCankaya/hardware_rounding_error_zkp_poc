@@ -79,13 +79,22 @@ storage a layer keeps alive, an earlier request's context included).
 | Time added to the prefill, hashed as produced | +3.8% | +0.6% | +0.6% | |
 
 Times are medians of 15 rounds (7 at 16,000 tokens) in rotating order; at 16,000 tokens they vary by
-about 0.4% between rounds. Decode hashes hidden states as they are produced and finishes the batch
-directly from HF's cache. The comparison script measures peak memory across the entire generation.
-Same roots both ways in every case, prefill (with and without key and
-value rows, after an earlier request's context, with the hidden-prefix prover's patch, with
-device-checked kernels) and decode: `research/round1_stream_check.py`. The stream's kernels pass
-compute-sanitizer's memory, race, barrier and initialisation checks (`scripts/bringup_b3gpu.sh` and
-`tests/test_b3gpu.py` run its self-test).
+about 0.4% between rounds.
+
+Decode (`b3gpu.DecodeStream`, `poc/decode_hash.cu`) hashes each forward's last-layer output as it
+returns, every sequence with its own key, keeping 12 KiB per sequence plus 32 bytes for every 128 KiB
+hashed. When generate ends, one pass finishes all the sequences' trees: it adds their token ids and
+reads their keys and values in place from HF's cache. Over a whole generate this added less than
+0.01 MiB to the peak GPU memory, for one prompt of 520 or 16,000 tokens, four of 520 to 1,851 and
+two of 63 and 64; gathering each sequence's rows and hashing them after generate added up to
+1,223 MiB (at 16,000 tokens). The decode kernels are written for Qwen3-4B's shapes (36 layers, hidden
+size 2,560, 8 key/value heads of 128) and refuse others.
+
+Same roots both ways in every case, prefill (with and without key and value rows, after an earlier
+request's context, with the hidden-prefix prover's patch, with device-checked kernels) and decode:
+`research/round1_stream_check.py`. Both streams' kernels pass compute-sanitizer's memory, race,
+barrier and initialisation checks: `scripts/bringup_b3gpu.sh` runs the self-tests under all four
+tools, and `tests/test_b3gpu.py` runs them at full speed.
 
 **W: three levels, built once per model before any request** (`poc/weights.py`, `b3commit.HierTree`):
 
@@ -935,7 +944,7 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
   - Decode adds FlashAttention's split-KV elements: each split's output and log-sum-exp, and the combine's
     weights and output. It also adds the next token's argmax.
 - **Round one, per sequence:** its token ids (the last generated one included), the last layer's hidden states
-  and every layer's keys and values. Each forward hashes the last layer's output on the GPU. Once all token IDs
+  and every layer's keys and values. Each forward hashes the last layer's output on the GPU. Once all token ids
   are known, the GPU finishes the separate trees together, reading keys and values in place from HF's cache.
   CUDA events time the hash kernels. The `benchmark` phase separately compares plain and committed generation.
 - **The replay** reruns the same generate under the profiler. The kernels it ran must be those the shape implies;
@@ -980,18 +989,20 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
 - **Prover that emits a wrong token: rejected.** It put token 1000 where the argmax was 13, at one generated
   position. When that column was challenged, its argmax element failed. The element was forced into the sample for
   this test (`force_elements`).
-- **Historical round-one timings** from the earlier implementation that gathered every sequence's KV rows.
-  The table gives medians of 9 rounds in rotating order. Run `research/decode/round1_timing.py` for current timings.
+- **Round one's cost while serving** (`research/decode/round1_timing.py`; medians of 9 rounds in rotating order on
+  an otherwise idle node; the hash kernels timed with CUDA events, those that run during generate included):
 
-  | Batch | Prompt tokens in all | New tokens | generate | Round one adds | Round-one data | Hashes alone |
-  |---|---|---|---|---|---|---|
-  | 4 | 7,900 | 24 | 1.35 s | 0.75% | 1.2 GB | 1.3 ms |
-  | 4 | 7,900 | 256 | 11.1 s | 0.72% | 1.4 GB | 1.5 ms |
-  | 64 | 126,500 | 24 | 9.30 s | 1.35% | 19.5 GB | 20 ms |
-  | 64 | 126,500 | 256 | 37.4 s | 0.74% | 21.8 GB | 22 ms |
+  | Batch | Prompt tokens in all | New tokens | generate | Round one adds | Before (rows gathered after generate) | Round-one data | Hash kernels |
+  |---|---|---|---|---|---|---|---|
+  | 4 | 7,900 | 24 | 1.33 s | 0.69% | 0.75% | 1.2 GB | 2.2 ms |
+  | 4 | 7,900 | 256 | 10.9 s | 0.54% | 0.72% | 1.4 GB | 14 ms |
+  | 64 | 126,500 | 24 | 9.30 s | 0.26% | 1.35% | 19.5 GB | 15 ms |
+  | 64 | 126,500 | 256 | 37.3 s | 0.29% | 0.74% | 21.8 GB | 22 ms |
 
-  The hashes themselves took 0.01–0.2% of generate. Every sequence's root was the same in every
-  round. (Prefill's round one: +2.3% at 500 tokens, within noise at 8,000; [above](#results-h100-measured).)
+  The hash kernels take 0.06–0.17% of generate. The rest is CPU work on each step: the hooks, including the argmax
+  check that serving runs on every token (not in the earlier figures). It is sensitive to load: with a proving job
+  on the same CPU socket, the second row measured +1.7%. Every sequence's root was the same in every round.
+  (Prefill's round one: [above](#results-h100-measured).)
 - **Commit2 time:** each challenged column's round two takes 2–34 s on 96 cores (the split-KV column is the slow
   one).
 
