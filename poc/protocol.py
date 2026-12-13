@@ -72,6 +72,11 @@ def _p(run, *parts):
 
 
 def _dump(run, name, obj):
+    if name in ("config.json", "round1.json"):
+        try:
+            os.remove(_p(run, "public", "benchmark.json"))
+        except FileNotFoundError:
+            pass
     with open(_p(run, "public", name), "w") as f:
         json.dump(obj, f, indent=1)
     return obj
@@ -251,9 +256,10 @@ def serve(run, loaded=None):
     """GPU.  The prefill a client would get, plus the round-one commitment."""
     from . import gpu
     cfg = load(run, "config.json")
+    weights = _weights_pub(cfg)
     tok, model = loaded or gpu.load(cfg["model"])
     if cfg.get("context_len"):
-        return _serve_ctx(run, cfg, tok, model)
+        return _serve_ctx(run, cfg, tok, model, weights)
     ids, used, P = _ids(cfg, tok)
     key = R1.key(_key(run))
     patch = None
@@ -268,7 +274,7 @@ def serve(run, loaded=None):
             h.remove()
     stats.update(key_commitment=R1.key_commitment(key), chunks=stats["data_bytes"] // R1.CH,
                  gpu=__import__("torch").cuda.get_device_name(0), M=cfg["seq_len"], first_tokens=tok.decode(ids[0, :16]),
-                 weights=_weights_pub(cfg))
+                 weights=weights)
     return _dump(run, "round1.json", stats)
 
 
@@ -281,7 +287,7 @@ def benchmark(run, loaded=None):
     if cfg.get("context_len"):
         C = cfg["context_len"]
         ctx_ids, ids = _ctx_ids(cfg, tok)
-        prior = gpu.time_round1(model, ctx_ids, R1.key(_key(run), "R0"))
+        prior = gpu.time_round1(model, ctx_ids, R1.key(_key(run), "R0"), keep_cache=True)
         past = gpu.prefill_cache(model, ctx_ids)
         out = {**gpu.time_round1(model, ids, R1.key(_key(run)), past=past, kv_from=C), "prior_request": prior}
     else:
@@ -296,15 +302,31 @@ def benchmark(run, loaded=None):
         finally:
             for h in hs:
                 h.remove()
-    out["same_root_as_served"] = out["root"] == load(run, "round1.json")["root"]
+    out["same_root_as_served"] = benchmark_matches(out, load(run, "round1.json"))
     return _dump(run, "benchmark.json", out)
+
+
+def benchmark_matches(t, r):
+    """Compare measured roots with this request, including every sequence or the prior context."""
+    if "sequences" in r:
+        return t.get("roots") == [s["root"] for s in r["sequences"]]
+    return t.get("root") == r["root"] and t.get("prior_request", {}).get("root") == r.get("r0_root")
+
+
+def current_benchmark(run, r=None):
+    try:
+        t = load(run, "benchmark.json")
+    except FileNotFoundError:
+        return None
+    r = r or load(run, "round1.json")
+    return t if benchmark_matches(t, r) else None
 
 
 def gpu_hash_rate(run):
     """The GPU BLAKE3 rate for estimates: the benchmark's median (warm) if the run has one, else the served commitment's
     single launch (which includes the launch's first-call costs)."""
-    b = os.path.join(run, "public", "benchmark.json")
-    return json.load(open(b))["hash_gpu_bytes_per_second"] if os.path.exists(b) else load(run, "round1.json")["hash_gpu_bytes_per_second"]
+    r = load(run, "round1.json")
+    return (current_benchmark(run, r) or r)["hash_gpu_bytes_per_second"]
 
 
 def require_weights(cfg):
@@ -335,7 +357,7 @@ def _ctx_ids(cfg, tok):
     return ids[:, :C], ids[:, C:]
 
 
-def _serve_ctx(run, cfg, tok, model):
+def _serve_ctx(run, cfg, tok, model, weights):
     """The earlier request (C tokens, its own round one R0), then this request: N new tokens reading the
     earlier request's KV cache, committing only their own rows (R1)."""
     from . import gpu
@@ -350,7 +372,7 @@ def _serve_ctx(run, cfg, tok, model):
     stats.update(key_commitment=R1.key_commitment(k1), chunks=stats["data_bytes"] // R1.CH,
                  gpu=torch.cuda.get_device_name(0), M=cfg["seq_len"], context=C, prior_request=prior,
                  r0_root=prior["root"], r0_key_commitment=prior["key_commitment"],
-                 first_tokens=tok.decode(ids[0, :16]), weights=_weights_pub(cfg))
+                 first_tokens=tok.decode(ids[0, :16]), weights=weights)
     return _dump(run, "round1.json", stats)
 
 

@@ -1,5 +1,5 @@
 """Round one's cost in serving a generated batch: plain generate against generate + round one (each sequence's
-token ids, hidden states and key/value rows gathered from HF's cache into R1's layout and hashed on the GPU),
+token ids, streamed hidden states and key/value rows hashed in place from HF's cache),
 interleaved, medians (poc/decode_gpu.time_round1).  One GPU.
 
     python research/decode/round1_timing.py OUT.json B:N [B:N ...]      e.g. 4:24 4:256 64:24

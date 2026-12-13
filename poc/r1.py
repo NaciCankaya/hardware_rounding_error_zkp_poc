@@ -37,7 +37,7 @@ def tokens_padded(M):
     return -(-M // 256) * 256
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=128)
 def segments(d, M, kv=True, n_tokens=None):
     """({segment name: byte offset}, total bytes) in message order."""
     off, pos = {}, 0

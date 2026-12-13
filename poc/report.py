@@ -25,8 +25,7 @@ def _timing(r):
 
 def round1(run):
     r = P.load(run, "round1.json")
-    bpath = os.path.join(run, "public", "benchmark.json")
-    t = json.load(open(bpath)) if os.path.exists(bpath) else _timing(r)
+    t = P.current_benchmark(run, r) or _timing(r)
     M = r["M"]
     if "prior_request" in r:
         p, tp = r["prior_request"], (t or {}).get("prior_request")
@@ -72,7 +71,10 @@ def request_line(r, what="positions"):
 def benchmark(run):
     """The benchmark phase's timings (public/benchmark.json): the prefill with and without round one, and the hash
     kernels alone."""
-    t = json.load(open(os.path.join(run, "public", "benchmark.json")))
+    t = P.current_benchmark(run)
+    if t is None:
+        print("No matching benchmark for this request. Run the benchmark phase again.")
+        return
     print(f"timing           plain prefill {1e3 * t['forward_seconds']:.1f} ms; prefill + commitment "
           f"{1e3 * t['serve_seconds']:.1f} ms end to end (+{100 * (t['serve_seconds'] / t['forward_seconds'] - 1):.1f}%; "
           f"medians of {t['timing_rounds']} rounds in rotating order)")

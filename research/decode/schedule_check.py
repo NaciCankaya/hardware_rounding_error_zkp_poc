@@ -9,6 +9,7 @@ forward) and of 64 and 64 (equal lengths: the dense entry point, 128 rows).
 
     python schedule_check.py OUT_DIR [--prove] [--only NAME,...]     (one GPU; OUT_DIR/<shape>/ are runs)
 """
+import argparse
 import json
 import os
 import sys
@@ -24,6 +25,7 @@ SHAPES = {"p128": ([128], [0, 127]), "p129": ([129], [0, 128]), "p192": ([192], 
 
 def main(out, prove, only):
     from poc import decode_gpu as G
+    os.makedirs(out, exist_ok=True)
     weights = os.environ.get("POC_WEIGHTS_DIR")
     loaded = None
     summary = {}
@@ -36,11 +38,12 @@ def main(out, prove, only):
                     verifier_seed=11)
         if weights:
             over["weights_dir"] = weights
-        cfg = DP.init(run, **over)
-        if loaded is None:
-            loaded = G.load(cfg["model"])
-        rec = {"lens": lens, "column": col, "schedule": DP.shape(cfg).forward(0)}
+        rec = {"lens": lens, "column": col}
         try:
+            cfg = DP.init(run, **over)
+            if loaded is None:
+                loaded = G.load(cfg["model"])
+            rec["schedule"] = DP.shape(cfg).forward(0)
             DP.serve(run, loaded)
             DP.challenge1(run)
             rep = DP.replay(run, loaded)
@@ -61,10 +64,19 @@ def main(out, prove, only):
         rec["seconds"] = round(time.time() - t0, 1)
         summary[name] = rec
         print(name, json.dumps({k: v for k, v in rec.items() if k != "schedule"})[:600], flush=True)
-        json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=1)
+        with open(os.path.join(out, "summary.json"), "w") as f:
+            json.dump(summary, f, indent=1)
+    return all("error" not in r and r["kernels_as_schedule_implies"] and r["same_tokens"]
+               and r["replay_reproduces_root"] and r["fa2_heads_differing_from_hardware"] == 0
+               and (not prove or r["accepted"]) for r in summary.values())
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    only = next((a.split("=", 1)[1].split(",") for a in args if a.startswith("--only=")), None)
-    main(args[0], "--prove" in args, only)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out")
+    parser.add_argument("--prove", action="store_true")
+    parser.add_argument("--only", metavar="NAME,...", type=lambda s: s.split(","))
+    args = parser.parse_args()
+    if args.only and set(args.only) - SHAPES.keys():
+        parser.error("choose --only from " + ", ".join(SHAPES))
+    sys.exit(0 if main(args.out, args.prove, args.only) else 1)

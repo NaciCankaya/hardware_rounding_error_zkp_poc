@@ -3,7 +3,7 @@ hasher over them), on Qwen3-4B: the same roots, and the extra peak GPU memory ea
 
 Prefill (poc/gpu.commit_round1): 385 to 16,000 tokens; key/value rows in round one or not; a request reading an
 earlier request's cache (kv_from); the dishonest prover's hidden-state patch; device-checked kernels.  Decode
-(poc/decode_gpu._r1_hash): batches of 1 to 4 prompts, the keys and values read in place from HF's cache.
+(poc/decode_gpu.serve): peak over the full generate, including hidden outputs and the batched hash.
 
 Extra peak: max_memory_allocated during the call minus at entry, less the same for plain inference.
 
@@ -34,15 +34,16 @@ class _Keep(G.R1Stream):
 
 
 def old_prefill(model, ids, key, commit_ids=None, kv=True, hidden_patch=None, past=None, kv_from=0, check=False):
-    cap = G._CAP = _Keep()
+    cap = _Keep()
     out = {}
     h = model.model.layers[-1].register_forward_hook(
         lambda m, a, o: out.__setitem__("h", (o[0] if isinstance(o, tuple) else o)[0]))
+    capture_token = G._CAP.set(cap)
     try:
         G.forward(model, ids, past)
     finally:
         h.remove()
-        G._CAP = None
+        G._CAP.reset(capture_token)
     hid = out["h"] if hidden_patch is None else hidden_patch(out["h"])
     cids = ids if commit_ids is None else commit_ids
     M = ids.shape[-1]
@@ -86,7 +87,7 @@ def main(out):
         res[kind].append(r)
         print(kind, json.dumps(r), flush=True)
 
-    tok, model = DG.load("Qwen/Qwen3-4B")     # first: HF's FlashAttention path (padding masks), before transformers
+    tok, model = DG.load("Qwen/Qwen3-4B")
     pad_id = tok.pad_token_id
     for lens, new in (((520,), 24), ((520, 962, 1379, 1851), 24), ((63, 64), 2), ((16000,), 4)):
         P = max(lens)
@@ -96,20 +97,29 @@ def main(out):
             ids[b, P - p:] = torch.randint(1000, 100000, (p,), generator=gen)
             mask[b, P - p:] = 1
         ids, mask = ids.cuda(), mask.cuda()
-        hidden = []
-        h = model.model.layers[-1].register_forward_hook(lambda m, a, o: hidden.append(o[0] if isinstance(o, tuple) else o))
-        try:
-            g = DG._generate(model, ids, mask, new, pad_id)
-        finally:
-            h.remove()
-        for b, p in enumerate(lens):
-            key = bytes([b]) * 32
-            old, m_old = peak(lambda: old_decode(model, g, hidden, b, P - p, key))
-            (new_root, err, size, _), m_new = peak(lambda: DG._r1_hash(model, g, hidden, b, P - p, key, check=True))
-            record("decode", f"prompts {list(lens)}, {new} new tokens, sequence {b}", new_root, old,
-                   {"error_flag": err, "bytes": size, "extra_mib_gathered_then_hashed": round(m_old, 2),
-                    "extra_mib_streamed": round(m_new, 2)})
-        del g, hidden
+        keys = [bytes([b]) * 32 for b in range(len(lens))]
+
+        def plain():
+            DG._generate(model, ids, mask, new, pad_id)
+
+        def gathered():
+            hidden = []
+            h = model.model.layers[-1].register_forward_hook(lambda m, a, o: hidden.append(o[0] if isinstance(o, tuple) else o))
+            try:
+                g = DG._generate(model, ids, mask, new, pad_id)
+            finally:
+                h.remove()
+            return [old_decode(model, g, hidden, b, P - p, keys[b]) for b, p in enumerate(lens)]
+
+        plain()                          # warm up the model before measuring peak allocations
+        _, m_plain = peak(plain)
+        old, m_old = peak(gathered)
+        batch, m_new = peak(lambda: DG.serve(model, ids, mask, new, keys, pad_id))
+        seqs = batch["sequences"]
+        record("decode", f"prompts {list(lens)}, {new} new tokens", [s["root"] for s in seqs], old,
+               {"error_flag": max(s["kernel_error_flag"] for s in seqs), "bytes": batch["data_bytes"],
+                "plain_peak_mib": round(m_plain, 2), "extra_mib_gathered_then_hashed": round(m_old - m_plain, 2),
+                "extra_mib_streamed": round(m_new - m_plain, 2)})
     del model
     torch.cuda.empty_cache()
     tok, model = G.load("Qwen/Qwen3-4B")

@@ -6,7 +6,7 @@ FlashAttention's splits (decode_column.Shape.forward), which the verifier derive
 sequence that a forward computes; the verifier samples columns, then elements of each.
 
   prover    serve       GPU   generate; commit R1 per sequence (token ids, last-layer hidden states, key/value
-                              rows), hashed on the GPU.  Nothing else on the request (no profiler, no timing)
+                              rows), hashed on the GPU. CUDA events time the hash kernels. No profiler or retries.
   prover    benchmark   GPU   (optional, separate) generate with and without round one, timed
   verifier  challenge1        pick columns, uniformly among all positions of all sequences
   prover    replay      GPU   rerun the generate, keep the challenged columns' interior rows; profile it: the
@@ -43,7 +43,8 @@ from . import placeholder, sampling, zk
 from . import r1 as R1
 from . import rope as RP
 from . import slices as S
-from .protocol import FA2Rows, _dump, _key, _p, _weights_pub, commit, element_witness, load, r2_getter, require_weights
+from .protocol import (FA2Rows, _dump, _key, _p, _weights_pub, benchmark_matches, commit, element_witness,
+                       load, r2_getter, require_weights)
 
 DEFAULTS = {
     "model": "Qwen/Qwen3-4B",
@@ -139,18 +140,21 @@ def serve(run, loaded=None):
     """GPU.  The generate a client would get, plus each sequence's round-one commitment."""
     from . import decode_gpu as G
     cfg = load(run, "config.json")
+    weights = _weights_pub(cfg)
     tok, model = loaded or G.load(cfg["model"])
     ids, mask = _batch(cfg, tok)
     sh = shape(cfg)
     assert mask.sum(1).tolist() == list(sh.lens)
     keys = [_r1key(run, b) for b in range(sh.B)]
     rec = G.serve(model, ids, mask, sh.new, keys, tok.pad_token_id, cfg.get("cheat"))
+    if any(s["kernel_error_flag"] for s in rec["sequences"]):
+        raise RuntimeError("decode round-one hash kernel reported an error")
     with open(_p(run, "private", "served.json"), "w") as f:           # what the client gets
         json.dump({"tokens": [s.pop("tokens") for s in rec["sequences"]]}, f)
     for b, s in enumerate(rec["sequences"]):
         s["key_commitment"] = BC.key_commitment(keys[b])
     import torch
-    rec.update(shape={"lens": list(sh.lens), "new": sh.new}, gpu=torch.cuda.get_device_name(0), weights=_weights_pub(cfg),
+    rec.update(shape={"lens": list(sh.lens), "new": sh.new}, gpu=torch.cuda.get_device_name(0), weights=weights,
                hash_gpu_bytes_per_second=rec["data_bytes"] / max(rec["hash_seconds"], 1e-9))
     return _dump(run, "round1.json", rec)
 
@@ -164,8 +168,9 @@ def benchmark(run, loaded=None):
     ids, mask = _batch(cfg, tok)
     sh = shape(cfg)
     keys = [_r1key(run, b) for b in range(sh.B)]
-    t = G.time_round1(model, ids, mask, sh.new, keys, tok.pad_token_id, n=cfg["benchmark_rounds"])
-    t["same_roots_as_served"] = t.pop("roots") == [s["root"] for s in load(run, "round1.json")["sequences"]]
+    t = G.time_round1(model, ids, mask, sh.new, keys, tok.pad_token_id,
+                      n=cfg.get("benchmark_rounds", DEFAULTS["benchmark_rounds"]), cheat=cfg.get("cheat"))
+    t["same_roots_as_served"] = benchmark_matches(t, load(run, "round1.json"))
     return _dump(run, "benchmark.json", t)
 
 

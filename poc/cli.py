@@ -22,35 +22,46 @@ from . import protocol as P
 
 def _show(title, obj, keys=None):
     obj = {k: obj[k] for k in keys} if keys else obj
-    print(f"[{title}] " + json.dumps(obj, default=str)[:1500], flush=True)
+    text = json.dumps(obj, default=str)
+    print(f"[{title}] " + (text if title == "config" else text[:1500]), flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("phase")
     ap.add_argument("run")
-    ap.add_argument("--set", action="append", default=[], metavar="key=json")
+    ap.add_argument("--set", action="append", default=[], metavar="key=json",
+                    help="init or all only. For all, override the saved prefill settings")
     ap.add_argument("--decode", action="store_true", help="init: a generated batch's run (poc/decode_protocol.py)")
     a = ap.parse_args()
+    if a.set and a.phase not in ("init", "all"):
+        ap.error("--set requires init or all. Other phases use the saved configuration")
+    allowed = DP.DEFAULTS.keys() if a.decode else P.DEFAULTS.keys() | {"dims"}
     over = {}
     for kv in a.set:
-        k, v = kv.split("=", 1)
-        over[k] = json.loads(v)
+        try:
+            k, v = kv.split("=", 1)
+            over[k] = json.loads(v)
+        except ValueError:
+            ap.error(f"expected --set key=json, got {kv!r}")
+        if k not in allowed:
+            ap.error(f"unknown setting {k!r}")
     run = a.run
-    if a.phase == "init" and a.decode:
-        return _show("config", DP.init(run, **over))
-    if a.decode and a.phase != "init":
+    if a.phase == "init":
+        return _show("config", (DP if a.decode else P).init(run, **over))
+    if a.decode:
         sys.exit("--decode is init's: every later phase takes the protocol from the run's config")
-    if a.phase != "init" and DP.is_decode(run):
+    if DP.is_decode(run):
         return _decode(a.phase, run)
-    if a.phase == "init" or (a.phase == "all" and not os.path.exists(os.path.join(run, "public", "config.json"))):
-        _show("config", P.init(run, **over))
-        if a.phase == "init":
-            return
-    cfg = P.load(run, "config.json")
     if a.phase == "commit-weights":
-        return _show("weights", P.commit_weights(cfg))
+        return _show("weights", P.commit_weights(P.load(run, "config.json")))
     if a.phase == "all":
+        saved = P.load(run, "config.json") if os.path.exists(os.path.join(run, "public", "config.json")) else {}
+        if "model" in over and over["model"] != saved.get("model"):
+            saved.pop("dims", None)
+        cfg = P.init(run, **{**saved, **over})
+        _show("config", cfg)
+        P.require_weights(cfg)
         from . import gpu
         loaded = gpu.load(cfg["model"])
         r1 = P.serve(run, loaded)

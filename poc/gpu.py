@@ -2,6 +2,7 @@
 read what the commitments need (round one hashes it on the GPU as it is produced, R1Stream; the
 replay copies out the challenged rows).  Nothing here changes the computation: every hook only reads,
 except the optional `cheat`, which is the PoC's dishonest prover."""
+from contextvars import ContextVar
 import os
 import time
 
@@ -16,7 +17,7 @@ torch.backends.cudnn.allow_tf32 = False
 ATTN = "poc_fa2"
 LINEARS = {"q_proj": "q", "k_proj": "k", "v_proj": "v", "o_proj": "o", "gate_proj": "gate",
            "up_proj": "up", "down_proj": "down"}
-_CAP = None
+_CAP = ContextVar("poc_capture", default=None)
 
 
 def _bits(t):
@@ -43,17 +44,39 @@ def _fa2_attention(module, query, key, value, attention_mask, scaling=None, drop
     assert attention_mask is None and dropout == 0.0 and scaling == module.head_dim ** -0.5
     q, k, v = (x.transpose(1, 2).contiguous() for x in (query, key, value))
     out = flash_attn_func(q, k, v, causal=True)
-    if isinstance(_CAP, R1Stream):
-        _CAP.kv_rows(k, v)                                # the serving path: hashed here, the tensors FA2 read
-    elif _CAP is not None:
-        _CAP.k.append(_bits(k[0]))                        # [M, kv_heads, D]: FA2's key rows
-        _CAP.v.append(_bits(v[0]))
-        _CAP.add("q_rope", q[0])
-        _CAP.add("fa2_out", out[0])
+    cap = _CAP.get()
+    if isinstance(cap, R1Stream):
+        cap.kv_rows(k, v)                                # the serving path: hashed here, the tensors FA2 read
+    elif cap is not None:
+        cap.k.append(_bits(k[0]))                        # [M, kv_heads, D]: FA2's key rows
+        cap.v.append(_bits(v[0]))
+        cap.add("q_rope", q[0])
+        cap.add("fa2_out", out[0])
     return out, None
 
 
+def prepare_fa2():
+    """Expose the bundled metadata for the FlashAttention source build before Transformers scans packages."""
+    import importlib.metadata
+    import importlib.util
+    import sys
+    try:
+        importlib.metadata.version("flash_attn")
+    except importlib.metadata.PackageNotFoundError:
+        if importlib.util.find_spec("flash_attn") is None:
+            return
+        sys.path.append(os.path.join(os.path.dirname(__file__), "fa2_meta"))
+        importlib.invalidate_caches()
+        # A worker may already have loaded Transformers, e.g. for its tokenizer.
+        utils = sys.modules.get("transformers.utils.import_utils")
+        mapping = getattr(utils, "PACKAGE_DISTRIBUTION_MAPPING", None)
+        if mapping is not None:
+            mapping["flash_attn"] = ["flash-attn"]
+            utils.is_flash_attn_2_available.cache_clear()
+
+
 def load(model_name):
+    prepare_fa2()
     from transformers import AttentionInterface, AutoModelForCausalLM, AutoTokenizer
     AttentionInterface.register(ATTN, _fa2_attention)
     tok = AutoTokenizer.from_pretrained(model_name)
@@ -153,15 +176,15 @@ def _install(model, cap, cheat=None):
 
 def run(model, ids, rows=None, cheat=None, past=None):
     """One prefill with capture.  Returns (round-one arrays, public RoPE tables, per-token rows)."""
-    global _CAP
-    _CAP = cap = Capture(rows)
+    cap = Capture(rows)
     hs = _install(model, cap, cheat)
+    capture_token = _CAP.set(cap)
     try:
         forward(model, ids, past)
     finally:
         for h in hs:
             h.remove()
-        _CAP = None
+        _CAP.reset(capture_token)
     r1 = {"tokens": ids[0].cpu().numpy().astype(np.uint32), "hidden": cap.hidden,
           "k": np.stack(cap.k), "v": np.stack(cap.v)}                         # k, v: [L, M, kv_heads, D]
     rope = {"cos": cap.cos, "sin": cap.sin}                                    # [M, D] each
@@ -230,24 +253,26 @@ def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden
     position whose key/value rows this request commits.  stats: a dict that gets the hash kernels' GPU time, summed
     over their launches (CUDA events around each).  keep_cache: a dict that gets this prefill's KV cache ("past"), as
     a server keeps it for a later request.  Returns (root hex, kernel error flag, message bytes)."""
-    global _CAP
     from . import r1 as R1
     cids = ids if commit_ids is None else commit_ids
     M = ids.shape[-1]
     assert cids.shape[-1] == M, (cids.shape, ids.shape)
-    _CAP = cap = R1Stream(r1_dims(model), M, key, kv, kv_from, check=check, timing=stats is not None)
+    cap = R1Stream(r1_dims(model), M, key, kv, kv_from, check=check, timing=stats is not None)
     tok = torch.zeros(R1.tokens_padded(M), dtype=torch.int32, device=ids.device)
     tok[:M] = cids.reshape(-1).to(torch.int32)
 
     def last_out(m, a, o):
+        if _CAP.get() is not cap:
+            return
         h = (o[0] if isinstance(o, tuple) else o)[0]      # [M, hidden]
         cap.head(tok, (h if hidden_patch is None else hidden_patch(h)).contiguous())
     h = model.model.layers[-1].register_forward_hook(last_out)
+    capture_token = _CAP.set(cap)
     try:
         kept = forward(model, ids, past, keep_cache=keep_cache is not None)
     finally:
         h.remove()
-        _CAP = None
+        _CAP.reset(capture_token)
     if keep_cache is not None:
         keep_cache["past"] = kept
     assert cap.layer == model.config.num_hidden_layers, cap.layer
@@ -284,25 +309,27 @@ def last_hidden(model, ids, past=None):
 
 
 def time_round1(model, ids, key, n=15, hash_repeats=5, commit_ids=None, kv=True, hidden_patch=None, past=None,
-                kv_from=0):
+                kv_from=0, keep_cache=False):
     """Serving-path timings, interleaved in rotating order (n rounds; medians reported): plain prefill and prefill +
     round one end to end.  The hash kernels' own GPU time (CUDA events around each launch, summed) from hash_repeats
     more committed prefills.  Also checks the device-checked kernels give the same root."""
     kw = dict(commit_ids=commit_ids, kv=kv, hidden_patch=hidden_patch, past=past, kv_from=kv_from)
-    root_chk, err_chk, nbytes = commit_round1(model, ids, key, check=True, **kw)
-    root, err, _ = commit_round1(model, ids, key, **kw)
-    ts = []
-    for _ in range(hash_repeats):
-        st = {}
-        commit_round1(model, ids, key, stats=st, **kw)
-        ts.append(st["hash_gpu_seconds"])
-    ts.sort()
+    root_chk, err, nbytes = commit_round1(model, ids, key, check=True, keep_cache={} if keep_cache else None, **kw)
     roots = []
-    fns = {"plain": lambda: forward(model, ids, past),
-           "serve": lambda: roots.append(commit_round1(model, ids, key, **kw)[0])}
+
+    def request():
+        nonlocal err
+        rec = serve_round1(model, ids, key, keep_cache={} if keep_cache else None, **kw)
+        err |= rec["kernel_error_flag"]
+        roots.append(rec["root"])
+        return rec["hash_gpu_seconds"]
+
+    ts = sorted(request() for _ in range(hash_repeats))
+    fns = {"plain": lambda: forward(model, ids, past, keep_cache=keep_cache), "serve": request}
     times = interleaved(fns, n)
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
-    return {"root": root, "kernel_error_flag": err | err_chk, "bounds_checked_kernel_same_root": root_chk == root,
+    root = roots[0]
+    return {"root": root, "kernel_error_flag": err, "bounds_checked_kernel_same_root": root_chk == root,
             "repeat_roots_identical": all(r == root for r in roots), "data_bytes": nbytes,
             "forward_seconds": med["plain"], "serve_seconds": med["serve"], "timing_rounds": n, "timings_seconds": times,
             "hash_gpu_seconds_median": ts[len(ts) // 2], "hash_gpu_seconds_min": ts[0],

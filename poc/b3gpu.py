@@ -31,6 +31,7 @@ caller groups small parts into few launches (poc/gpu.R1Stream).
 """
 import hashlib
 import os
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -406,6 +407,9 @@ int64_t span(int64_t check, std::vector<torch::Tensor> ts, int64_t first, int64_
              int64_t ngroups, int64_t nslots, int64_t kw, int64_t gcv, int64_t edges, int64_t errp);
 void finish(int64_t edges, int64_t group_of, int64_t nslots, int64_t nchunks, int64_t ngroups, int64_t kw, int64_t gcv,
             int64_t b1, int64_t outp);
+void decode_hidden(torch::Tensor, std::vector<int64_t>, int64_t, int64_t, torch::Tensor, torch::Tensor, torch::Tensor);
+torch::Tensor decode_finish(torch::Tensor, std::vector<int64_t>, int64_t, std::vector<torch::Tensor>,
+                            torch::Tensor, torch::Tensor, torch::Tensor);
 """
 
 _ext = None
@@ -417,11 +421,13 @@ def ext():
         from torch.utils.cpp_extension import load_inline
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "9.0a")
         src = DEV_SRC.replace("@ROUNDS@", _rounds_src()) + HOST_SRC.replace("@TARGS@", f"{K}, {LOGK}, {BLK}, {MINB}")
+        src += Path(__file__).with_name("decode_hash.cu").read_text()
         tag = hashlib.sha1((src + CPP_DECL).encode()).hexdigest()[:10]
         bdir = os.path.join(BUILD, tag)
         os.makedirs(bdir, exist_ok=True)
         _ext = load_inline(name=f"b3gpu_ext_{tag}", cpp_sources=CPP_DECL, cuda_sources=src,
-                           functions=["launch", "span", "finish"], extra_cuda_cflags=["-O3", "-std=c++20"],
+                           functions=["launch", "span", "finish", "decode_hidden", "decode_finish"],
+                           extra_cuda_cflags=["-O3", "-std=c++20"],
                            build_directory=bdir, verbose=False)
     return _ext
 
@@ -473,7 +479,23 @@ def _root(misc):
 GROUP, MAXP = 128, 80
 
 
-class Stream:
+class _Timed:
+    def _timed(self, fn):
+        if self.events is None:
+            return fn()
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record()
+        r = fn()
+        e1.record()
+        self.events.append((e0, e1))
+        return r
+
+    def gpu_seconds(self):
+        torch.cuda.synchronize()
+        return sum(a.elapsed_time(b) for a, b in self.events) / 1e3
+
+
+class Stream(_Timed):
     """Keyed BLAKE3 of a message of `nchunks` 1024-byte chunks, fed as spans at known chunk offsets in any order, each
     hashed when added: the tensors need not be alive together, and the stream keeps 32 bytes per 128 chunks plus 4 KB
     per span boundary inside a group.  starts: every span's first chunk, declared up front (a span may start only
@@ -513,16 +535,6 @@ class Stream:
                 self._gcv, self._edges, self.misc.data_ptr() + 128)
         self.spans.append((first, self._timed(lambda: ext().span(*args))))
 
-    def _timed(self, fn):
-        if self.events is None:
-            return fn()
-        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        e0.record()
-        r = fn()
-        e1.record()
-        self.events.append((e0, e1))
-        return r
-
     def digest(self):
         """(root hex, error flag), after checking the spans tile the message."""
         spans, self.spans = sorted(self.spans), None
@@ -535,9 +547,34 @@ class Stream:
                                          self._gcv, self._b1, self.misc.data_ptr()))
         return _root(self.misc)
 
-    def gpu_seconds(self):
-        torch.cuda.synchronize()
-        return sum(a.elapsed_time(b) for a, b in self.events) / 1e3
+
+class DecodeStream(_Timed):
+    """Qwen3-4B's per-sequence R1 trees. Consume hidden rows at each forward, then finish the
+    batch from the generated IDs and HF cache. The GPU keeps three boundary groups and one
+    chaining value per complete group of hidden chunks per sequence (decode_hash.cu)."""
+
+    def __init__(self, lens, new, keys, device, timing=False):
+        if len(lens) != len(keys) or not all(len(k) == 32 for k in keys):
+            raise ValueError("decode needs one 32-byte key per sequence")
+        self.lens, self.new, self.step = list(lens), new, 0
+        self.keys = torch.from_numpy(np.frombuffer(b"".join(keys), "<i4").copy()).to(device)
+        self.err = torch.zeros(len(lens), device=device, dtype=torch.int32)
+        self.events = [] if timing else None
+
+    def add(self, hidden):
+        if self.step == 0:                   # allocate after the prompt's peak, when its last layer returns
+            m = max(self.lens) + self.new - 1
+            groups = (5 * m + (m + 256) // 256 + GROUP - 1) // GROUP
+            self.table = self.keys.new_empty((len(self.lens), 3 * GROUP + groups, 8))
+        self._timed(lambda: ext().decode_hidden(hidden, self.lens, self.new, self.step, self.keys, self.table, self.err))
+        self.step += 1
+
+    def digest(self, sequences, cache):
+        if self.step != self.new:
+            raise ValueError(f"expected {self.new} hidden outputs, got {self.step}")
+        kv = [t for layer in cache.layers for t in (layer.keys, layer.values)]
+        roots = self._timed(lambda: ext().decode_finish(sequences, self.lens, self.new, kv, self.keys, self.table, self.err))
+        return [r.tobytes().hex() for r in roots.cpu().numpy()], self.err.tolist()
 
 
 def hash_parts(tensors, key, check=True, timing=False):

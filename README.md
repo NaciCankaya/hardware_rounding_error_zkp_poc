@@ -79,11 +79,9 @@ storage a layer keeps alive, an earlier request's context included).
 | Time added to the prefill, hashed as produced | +3.8% | +0.6% | +0.6% | |
 
 Times are medians of 15 rounds (7 at 16,000 tokens) in rotating order; at 16,000 tokens they vary by
-about 0.4% between rounds. Decode reads each sequence's key and value rows and its prompt's hidden
-states in place from HF's cache and the prompt forward's output, in one launch per sequence: 0.7 MiB
-against 2,382 MiB for one 16,000-token sequence. The notebook's batch (`decode.ipynb`) measured +0.18%,
-+0.44% and +0.57% of generate in three runs, against +0.70% and +0.72% before: within the variation
-between runs. Same roots both ways in every case, prefill (with and without key and
+about 0.4% between rounds. Decode hashes hidden states as they are produced and finishes the batch
+directly from HF's cache. The comparison script measures peak memory across the entire generation.
+Same roots both ways in every case, prefill (with and without key and
 value rows, after an earlier request's context, with the hidden-prefix prover's patch, with
 device-checked kernels) and decode: `research/round1_stream_check.py`. The stream's kernels pass
 compute-sanitizer's memory, race, barrier and initialisation checks (`scripts/bringup_b3gpu.sh` and
@@ -937,9 +935,9 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
   - Decode adds FlashAttention's split-KV elements: each split's output and log-sum-exp, and the combine's
     weights and output. It also adds the next token's argmax.
 - **Round one, per sequence:** its token ids (the last generated one included), the last layer's hidden states
-  and every layer's keys and values. They are hashed on the GPU while serving, read in place from the prompt
-  forward's output and HF's cache (only the generated positions' hidden states are gathered, one row per step).
-  Nothing else runs on the request: no profiler, no timing (the `benchmark` phase times it separately).
+  and every layer's keys and values. Each forward hashes the last layer's output on the GPU. Once all token IDs
+  are known, the GPU finishes the separate trees together, reading keys and values in place from HF's cache.
+  CUDA events time the hash kernels. The `benchmark` phase separately compares plain and committed generation.
 - **The replay** reruns the same generate under the profiler. The kernels it ran must be those the shape implies;
   otherwise the request is outside the emulator's model and the prover stops. Kernel dispatch is a function of the
   shapes, the libraries and the GPU model, so the replay runs the served request's kernels.
@@ -982,8 +980,8 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
 - **Prover that emits a wrong token: rejected.** It put token 1000 where the argmax was 13, at one generated
   position. When that column was challenged, its argmax element failed. The element was forced into the sample for
   this test (`force_elements`).
-- **Round one's cost while serving** (`research/decode/round1_timing.py`; medians of 9 rounds in rotating order,
-  the hash alone timed with CUDA events):
+- **Historical round-one timings** from the earlier implementation that gathered every sequence's KV rows.
+  The table gives medians of 9 rounds in rotating order. Run `research/decode/round1_timing.py` for current timings.
 
   | Batch | Prompt tokens in all | New tokens | generate | Round one adds | Round-one data | Hashes alone |
   |---|---|---|---|---|---|---|
@@ -992,8 +990,7 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
   | 64 | 126,500 | 24 | 9.30 s | 1.35% | 19.5 GB | 20 ms |
   | 64 | 126,500 | 256 | 37.4 s | 0.74% | 21.8 GB | 22 ms |
 
-  The hashes themselves are 0.01–0.2% of generate. Most of the rest is the hook that keeps each step's hidden state
-  and gathering each sequence's keys and values from HF's cache. Every sequence's root was the same in every
+  The hashes themselves took 0.01–0.2% of generate. Every sequence's root was the same in every
   round. (Prefill's round one: +2.3% at 500 tokens, within noise at 8,000; [above](#results-h100-measured).)
 - **Commit2 time:** each challenged column's round two takes 2–34 s on 96 cores (the split-KV column is the slow
   one).
@@ -1042,7 +1039,10 @@ python -m pytest tests                   # CPU: BLAKE3 test vectors, commitment 
 ```
 python -m poc.cli all runs/NAME [--set seq_len=500 ...]   # everything in one GPU process
 ```
-or phase by phase (`init`, `commit-weights`, `serve`, `challenge1`, `replay`, `commit2`,
+For an existing prefill run, `all` merges `--set` values into the saved configuration and prints it before
+inference. Only `init` and `all` accept `--set`.
+
+You can also run phase by phase (`init`, `commit-weights`, `serve`, `challenge1`, `replay`, `commit2`,
 `challenge2`, `prove`, `verify`); `poc/jobs.py` runs a phase as a Slurm job or, without Slurm, as a
 local process. Settings and their defaults are in `poc/protocol.py` (`DEFAULTS`). `runs/NAME/public`
 is what the verifier sees, `runs/NAME/private` is the prover's. The repository keeps the `public/`

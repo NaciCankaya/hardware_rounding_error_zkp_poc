@@ -3,7 +3,7 @@
 
   serve    one generate: the tokens, and each sequence's round-one message (its token ids, its last-layer hidden
            states and its key/value rows, as poc/r1.py lays them out) hashed on the GPU, read in place from the
-           prompt forward's output and HF's cache (poc/b3gpu.py)
+           last layer's output and HF's cache (poc/b3gpu.py)
   replay   the same generate again, keeping every interior row of the challenged columns, the round-one arrays of
            their sequences, and the public RoPE tables; per forward, which kernels ran (FlashAttention's grids, the
            GEMMs, split-K), the prover's own check
@@ -13,10 +13,8 @@ put on PYTHONPATH has none, so `load` adds poc/fa2_meta (metadata only) when it 
 End-of-sequence stopping is off (eos_token_id=None): every generated token is the argmax of its logits, which `serve`
 checks on every forward.
 """
-import importlib.metadata
 import json
 import os
-import sys
 import tempfile
 import time
 
@@ -25,13 +23,10 @@ os.environ.setdefault("USE_HUB_KERNELS", "0")
 import numpy as np
 import torch
 
-from . import config
 from . import r1 as R1
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
-
-SHIM = os.path.join(config.ROOT, "poc", "fa2_meta")
 
 
 def _bits(t):
@@ -39,11 +34,8 @@ def _bits(t):
 
 
 def load(model_name):
-    try:
-        importlib.metadata.version("flash_attn")
-    except importlib.metadata.PackageNotFoundError:
-        sys.path.append(SHIM)
-        importlib.invalidate_caches()
+    from .gpu import prepare_fa2
+    prepare_fa2()
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(model_name)
     tok.padding_side = "left"
@@ -166,41 +158,40 @@ def _r1_hash(model, g, hidden, b, pad, key, check=False, timing=False):
 
 
 def serve(model, ids, mask, new, keys, pad_id, cheat=None):
-    """One generate with round one: the request as a client gets it, plus a hook that keeps each step's last-layer
-    hidden state and one that checks each generated token is the argmax of its logits; then each sequence's round-one
-    message hashed on the GPU, its key and value rows read in place from HF's cache (_r1_hash).  Nothing else runs on the request: no profiler (the kernels
-    are the replay's self-check, `replay`), no timing harness (`time_round1`).  keys[b]: sequence b's R1 key.  Returns
-    per sequence its root, token ids and message size; the hash time; and the argmax check."""
-    B, P = ids.shape
+    """Commit each sequence during one greedy generate. Hash last-layer outputs before the next
+    forward, then finish the trees together from token IDs and the KV cache. The GPU hash time
+    includes the hidden kernels that run within generate_seconds."""
+    from . import b3gpu
+    from .gpu import r1_dims
+    P = ids.shape[1]
     lens = mask.sum(1).tolist()
-    hidden, argmax = [], []
-    hs = [model.model.layers[-1].register_forward_hook(lambda m, a, o: hidden.append(o[0] if isinstance(o, tuple) else o)),
+    stream = b3gpu.DecodeStream(lens, new, keys, ids.device, timing=True)
+    argmax = []
+
+    def last_out(m, a, o):
+        stream.add(o[0] if isinstance(o, tuple) else o)
+
+    hs = [model.model.layers[-1].register_forward_hook(last_out),
           model.lm_head.register_forward_hook(lambda m, a, o: argmax.append(o[:, -1].float().argmax(-1)))]
     try:
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         g = _generate(model, ids, mask, new, pad_id, cheat)
-        torch.cuda.synchronize()
         t_gen = time.perf_counter() - t0
     finally:
         for h in hs:
             h.remove()
-    seqs = g.sequences                                      # [B, P + new]
-    gen = seqs[:, P:]
-    greedy = all(bool(torch.equal(argmax[j].to(gen.dtype), gen[:, j])) for j in range(new))
-    out, nbytes, t_hash = [], 0, 0.0
-    for b in range(B):
-        M = lens[b] + new - 1
-        tok_ids = seqs[b, P - lens[b]:]                      # M + 1 ids
-        torch.cuda.synchronize()
-        t1 = time.perf_counter()
-        root, err, size, _ = _r1_hash(model, g, hidden, b, P - lens[b], keys[b], check=True)
-        torch.cuda.synchronize()
-        t_hash += time.perf_counter() - t1
+    roots, errors = stream.digest(g.sequences, g.past_key_values)
+    greedy = torch.equal(torch.stack(argmax, dim=1), g.sequences[:, P:])
+    seqs = g.sequences.cpu().numpy()
+    dims, out, nbytes = r1_dims(model), [], 0
+    for b, length in enumerate(lens):
+        M = length + new - 1
+        size = R1.segments(dims, M, True, M + 1)[1]
         nbytes += size
-        out.append({"root": root, "kernel_error_flag": err, "positions": M, "token_ids": M + 1, "data_bytes": size,
-                    "tokens": tok_ids.cpu().tolist()})
-    return {"sequences": out, "generate_seconds": t_gen, "hash_seconds": t_hash, "data_bytes": nbytes,
+        out.append({"root": roots[b], "kernel_error_flag": errors[b], "positions": M, "token_ids": M + 1,
+                    "data_bytes": size, "tokens": seqs[b, P - length:].tolist()})
+    return {"sequences": out, "generate_seconds": t_gen, "hash_seconds": stream.gpu_seconds(), "data_bytes": nbytes,
             "every_token_is_its_logits_argmax": greedy}
 
 
@@ -280,8 +271,7 @@ def replay(model, ids, mask, new, columns, pad_id, cheat=None):
 
 
 def _round1(model, ids, mask, new, keys, pad_id, hash_=True):
-    """generate keeping the last-layer hidden states; with hash_, then each sequence's round-one message hashed on the
-    GPU (_r1_hash, no device checks).  Returns the roots."""
+    """Reference path for comparisons. Keep the hidden states, then hash one sequence at a time."""
     B, P = ids.shape
     lens = mask.sum(1).tolist()
     hidden = []
@@ -297,37 +287,27 @@ def _round1(model, ids, mask, new, keys, pad_id, hash_=True):
     return roots
 
 
-def time_round1(model, ids, mask, new, keys, pad_id, n=9, hash_repeats=20):
-    """Serving-path timings, interleaved in rotating order (n rounds; medians): plain generate, generate keeping the
-    hidden states, generate + round one end to end (every sequence hashed, _r1_hash); and the hash kernels alone (CUDA
-    events around each launch): hash_gpu_seconds is the sum over the sequences of each one's median."""
+def time_round1(model, ids, mask, new, keys, pad_id, n=9, *, cheat=None):
+    """Median wall times of plain generation and the actual serving path, in rotating order.
+    CUDA events measure all hash launches for the batch, including those during generation."""
     from .gpu import interleaved
-    roots = []
-    fns = {"plain": lambda: _generate(model, ids, mask, new, pad_id),
-           "keep": lambda: _round1(model, ids, mask, new, keys, pad_id, hash_=False),
-           "serve": lambda: roots.append(_round1(model, ids, mask, new, keys, pad_id))}
-    times = interleaved(fns, n)
-    # the hashes alone: every sequence's message, gathered once, hashed repeatedly
-    B, P = ids.shape
-    lens = mask.sum(1).tolist()
-    hidden = []
-    h = model.model.layers[-1].register_forward_hook(lambda m, a, o: hidden.append(o[0] if isinstance(o, tuple) else o))
-    try:
-        g = _generate(model, ids, mask, new, pad_id)
-    finally:
-        h.remove()
-    nbytes, per_seq = 0, []
-    for b in range(B):
-        tb = []
-        for _ in range(hash_repeats):
-            _, _, size, st = _r1_hash(model, g, hidden, b, P - lens[b], keys[b], timing=True)
-            tb.append(st.gpu_seconds())
-        nbytes += size
-        per_seq.append(sorted(tb)[len(tb) // 2])
-    t_hash = sum(per_seq)
+    roots, hashes = [], []
+    nbytes = 0
+
+    def committed():
+        nonlocal nbytes
+        rec = serve(model, ids, mask, new, keys, pad_id, cheat)
+        if any(s["kernel_error_flag"] for s in rec["sequences"]):
+            raise RuntimeError("decode round-one hash kernel reported an error")
+        roots.append([s["root"] for s in rec["sequences"]])
+        hashes.append(rec["hash_seconds"])
+        nbytes = rec["data_bytes"]
+
+    times = interleaved({"plain": lambda: _generate(model, ids, mask, new, pad_id, cheat), "serve": committed}, n)
+    t_hash = sorted(hashes[1:])[n // 2]                    # exclude the warm-up
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
-    return {"generate_seconds": med["plain"], "generate_keeping_hidden_seconds": med["keep"],
-            "serve_with_round1_seconds": med["serve"], "overhead_fraction": med["serve"] / med["plain"] - 1,
-            "hash_gpu_seconds": t_hash, "round1_bytes": nbytes, "hash_gpu_bytes_per_second": nbytes / t_hash,
+    return {"generate_seconds": med["plain"], "serve_with_round1_seconds": med["serve"],
+            "overhead_fraction": med["serve"] / med["plain"] - 1, "hash_gpu_seconds": t_hash,
+            "round1_bytes": nbytes, "hash_gpu_bytes_per_second": nbytes / t_hash,
             "repeat_roots_identical": all(r == roots[0] for r in roots), "roots": roots[0], "timing_rounds": n,
             "timings_seconds": times}

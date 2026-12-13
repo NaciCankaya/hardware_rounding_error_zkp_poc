@@ -3,6 +3,7 @@ import json
 import os
 
 from . import decode_protocol as DP
+from .protocol import current_benchmark
 from .report import _fmt_bytes, proving, request_line  # noqa: F401  (proving: the prove job's log, the same for both protocols)
 
 
@@ -23,18 +24,21 @@ def round1(run):
     for b, s in enumerate(r["sequences"]):
         print(f"sequence {b}       root {s['root'][:16]}… (keyed BLAKE3; key commitment {s['key_commitment'][:12]}…)  "
               f"{s['positions']:,} positions, {s['token_ids']:,} token ids, {_fmt_bytes(s['data_bytes'])}")
-    print(f"committed        {_fmt_bytes(r['data_bytes'])} in all, hashed on the GPU where it is (HF's cache, the prompt forward's output) "
+    print(f"committed        {_fmt_bytes(r['data_bytes'])} in all, hashed on the GPU from the last layer and HF's cache "
           f"in {1e3 * r['hash_seconds']:.0f} ms")
     return r
 
 
 def benchmark(run):
     """The benchmark phase's timings (poc/decode_protocol.benchmark): apart from serving."""
-    t = DP.load(run, "benchmark.json")
+    t = current_benchmark(run)
+    if t is None:
+        print("No matching benchmark for this batch. Run the benchmark phase again.")
+        return
     print(f"timing           plain generate {t['generate_seconds']:.3f} s; generate + round one {t['serve_with_round1_seconds']:.3f} s "
           f"(+{100 * t['overhead_fraction']:.2f}%; medians of {t['timing_rounds']} rounds in rotating order)")
     print(f"                 the hashes alone {1e3 * t['hash_gpu_seconds']:.1f} ms for {_fmt_bytes(t['round1_bytes'])} "
-          f"(each sequence's median, CUDA events); same roots every round and as served: "
+          f"(batch median, CUDA events); same roots every round and as served: "
           f"{t['repeat_roots_identical'] and t['same_roots_as_served']}")
     return t
 
