@@ -9,7 +9,7 @@ verification protocol on it.
 A proof of concept for verifying GPU inference bit for bit by sampling: the prover commits to its
 computation, the verifier samples small pieces of it, and each sampled piece is proven to be
 exactly what the hardware and software stack computes. Every element kind and the layer-0 spot
-checks have real zero-knowledge proofs (`zk/`, [below](#zero-knowledge-proofs-of-the-mlp-elements)).
+checks have real zero-knowledge proofs (`zk/`, [below](#zero-knowledge-proofs)).
 The **placeholder** (`poc/placeholder.py`), which hands the witness over in plaintext, is left as
 the plaintext reference the proofs are tested against; no verdict depends on it. Everything
 around the proofs is real.
@@ -273,7 +273,7 @@ the emulator. No verdict depends on it any more: `protocol.prove` hands the witn
 layer-0 spot check, remain the plaintext reference of the relations, which the tests hold the
 proofs to (`tests/test_zk_mlp.py`, `scripts/check_vectors.py`).
 
-## Zero-knowledge proofs of the MLP elements
+## Zero-knowledge proofs
 
 The elements of the MLP have real zero-knowledge proofs (`zk/`, Plonky3 STARKs, called from
 `poc/zk.py`): `("rms", l, 2)`, `("gemm", l, "gate" | "up" | "down", n)`, `("silu", l, j)`,
@@ -475,7 +475,8 @@ proven on a later attempt. These runs predate the proofs around the layers: thei
 elements (`embed`, `final_norm`, `lm_head`, the last layer's `res2`) are now proven in zero
 knowledge too, token 20's embedding lookup among them (its proof fails: the test vectors' set,
 below), so their counts, batches, bundles and times are no longer those of `prove`; they have not
-been measured again.
+been measured again. The current honest run is `poc.ipynb`'s: all 2,061 of its sampled elements are proven in
+zero knowledge.
 
 ### Bundles: batches that share a proof
 
@@ -779,6 +780,13 @@ Limits, in the order of their weight:
 
 ## Results (H100, measured)
 
+The runs in this section and in [Scaling up](#scaling-up-measured) were made in November on an H100 80GB HBM3
+(SXM), before every element had a zero-knowledge proof and before round one was hashed as the prefill produces it.
+Their verdicts and the emulator's matches stand; their proving and verifying times are the plaintext reference's,
+and their round-one costs are the earlier path's. Current figures: `poc.ipynb` on an H100 NVL (all 2,061 sampled
+elements of the honest run proven in zero knowledge; round one +4.4% of the 500-token prefill) and, for round one,
+[Commitments](#commitments).
+
 Runs `runs/b3_smoke500`, `runs/b3_smoke500_cheat` and `runs/b3_smoke8000`. Serving-path times are
 medians of 15 rounds, interleaved in rotating order; the hash alone is timed with CUDA events. The
 CPU times (round two, prove, verify) are from one job at a time on the node. These runs predate the
@@ -903,8 +911,8 @@ the embedding commits it as one more weight tensor, `lm_head.w`, which the LM he
 
 ## Decode and batched requests: the emulator (measured)
 
-The emulator also reproduces what the protocol does not cover yet: decode, and batched requests whose prompts are
-padded to one length (`poc/decode.py`). This holds for Qwen3-4B with HF transformers' greedy `generate` and
+The emulator also reproduces decode, and batched requests whose prompts are padded to one length (`poc/decode.py`);
+the decode protocol below builds on it. This holds for Qwen3-4B with HF transformers' greedy `generate` and
 FlashAttention 2.8.3, on an H100 NVL, at batch sizes 1 to 256, with equal or unequal prompt lengths and contexts up
 to 32,000 tokens.
 - **Whole generated tokens:** 12 tokens of a real `generate` at batch 4 and 64 were recomputed on the CPU from what a
@@ -1002,7 +1010,7 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
   The hash kernels take 0.06–0.17% of generate. The rest is CPU work on each step: the hooks, including the argmax
   check that serving runs on every token (not in the earlier figures). It is sensitive to load: with a proving job
   on the same CPU socket, the second row measured +1.7%. Every sequence's root was the same in every round.
-  (Prefill's round one: [above](#results-h100-measured).)
+  (Prefill's round one: [Commitments](#commitments).)
 - **Commit2 time:** each challenged column's round two takes 2–34 s on 96 cores (the split-KV column is the slow
   one).
 
@@ -1011,7 +1019,7 @@ The runs above used the plaintext reference proofs. `decode.ipynb` runs the same
 splits and split-K.
 - **Honest prover: accepted.** All 4,081 sampled elements were proven in zero knowledge, every kind included, none by
   the plaintext reference. That took 276 proofs (one per bundle) of 922,512 BLAKE3 compressions, 4.1 GB in all, and
-  3 minutes end to end on 64 cores. Verifying took 93 s. Round one added 0.57% to generate (the `benchmark`
+  3 minutes end to end on 64 cores. Verifying took 90 s. Round one added 0.35% to generate (the `benchmark`
   phase, apart from serving).
 - **The wrong-token prover: rejected.** Its argmax element could not be proven; its other 1,166 elements were.
   Without forcing, a single wrong token is caught with probability 3.2 × 10⁻⁵ per run: 0.083% that its column is
@@ -1021,7 +1029,9 @@ Not built yet: end-of-sequence stopping and sampled (non-greedy) tokens.
 
 ## Setup
 
-One NVIDIA H100 (every result here is from an H100 80GB HBM3, SXM), CUDA 13, Python 3.12.
+One NVIDIA H100, CUDA 13, Python 3.12. The November prefill runs ([Results](#results-h100-measured)) and the Qwen3-32B
+runs were made on an H100 80GB HBM3 (SXM); the notebooks, the decode work and the round-one streaming figures on an
+H100 NVL. The hardware tables measured on the two are identical (`data/h100_tables.sha256`).
 
 ```
 pip install -r requirements.txt          # pinned versions; FlashAttention 2.8.3: see requirements.txt
@@ -1039,8 +1049,9 @@ python -m pytest tests                   # CPU: BLAKE3 test vectors, commitment 
 - **Model:** `Qwen/Qwen3-4B` from Hugging Face, in the local cache (`HF_HOME`); `Qwen/Qwen3-32B` for
   the larger-model runs.
 - **GPU BLAKE3 kernel** (`poc/b3gpu.py`): compiled on first use (nvcc and ninja, `CUDA_HOME`),
-  cached in `build/b3gpu/`. `scripts/bringup_b3gpu.sh` runs its self-test under compute-sanitizer
-  first, then at full speed.
+  cached in `build/b3gpu/`. `scripts/bringup_b3gpu.sh` runs its self-tests (the hasher, the prefill
+  stream, decode's batched trees) under compute-sanitizer's memory, race, barrier and initialisation
+  checks first, then at full speed.
 - **Machine settings** (where the tables are, the Python and paths for jobs, Slurm partition and
   node) are environment variables, or lines in a `local.env` file in the repository root; see
   `poc/config.py`.
@@ -1085,8 +1096,9 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
   (`context_len`, a multiple of 16; honest prover only). Generated tokens and padded batches: the
   decode protocol ([above](#the-decode-protocol)), greedy only; no sampler (temperature,
   top-p, random draw).
-- H100 only, and `seq_len >= 385`: below that FlashAttention-2 uses kernels the emulator does not
-  model. cuBLAS must not pick a split-K kernel; the replay checks the kernels it ran.
+- H100 only. Prefill needs `seq_len >= 385`: below that FlashAttention-2 uses kernels the emulator
+  does not model; and cuBLAS must not pick a split-K kernel there (the decode protocol models
+  split-K). The replay checks the kernels it ran.
 - RoPE's cos/sin tables are produced on the GPU and checked against the verifier's own (above); at
   about 1e-4 of the entries either BF16 neighbour is accepted.
 - Layer-0 spot checks are off by default (`layer0_checks: 0`); each one is 3,082 elements in 65
