@@ -195,12 +195,13 @@ def serve(model, ids, mask, new, keys, pad_id, cheat=None):
             "every_token_is_its_logits_argmax": greedy}
 
 
-def replay(model, ids, mask, new, columns, pad_id, cheat=None):
+def replay(model, ids, mask, new, columns, pad_id, cheat=None, sequences=None):
     """The same generate, keeping the challenged columns' rows, under the profiler: the prover's own check that the
     kernels the GPU ran are those the batch's shape implies (kernel dispatch is a function of the shapes, the libraries
     and the GPU model, so the replay runs the served request's kernels).  columns: [(b, i)].  Returns (rows {(b, i):
     {name: array}}, r1 {b: {"tokens", "hidden", "k", "v"}} of the challenged sequences, rope {"cos", "sin"} of positions
-    0 .. P + new - 2, the tokens generated, and per forward the kernels that ran)."""
+    0 .. P + new - 2, the tokens generated, and per forward the kernels that ran).  sequences: those to return r1 of
+    (default: the challenged columns')."""
     from torch.profiler import ProfilerActivity, profile
     from transformers import AttentionInterface
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -260,7 +261,7 @@ def replay(model, ids, mask, new, columns, pad_id, cheat=None):
         out_rows[key] = {n: (v[0] if len(v) == 1 else np.stack(v)) for n, v in d.items()}
     r1 = {}
     cache = g.past_key_values
-    for b in sorted({b for b, _ in columns}):
+    for b in sequences if sequences is not None else sorted({b for b, _ in columns}):
         pad = P - lens[b]
         r1[b] = {"tokens": seqs[b, pad:].cpu().numpy().astype(np.uint32),
                  "hidden": _bits(torch.cat([hidden[0][b, pad:]] + [hidden[j][b] for j in range(1, new)])),

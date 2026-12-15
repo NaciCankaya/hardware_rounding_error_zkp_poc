@@ -134,11 +134,21 @@ def verdict(run):
         print(f"   {'layer-0 spot checks':<12} {v['layer0_checks'][0]:>8} {v['layer0_checks'][1]:>7}   (tokens {v['layer0_tokens']})")
     if "rope_tables_ok" in v:
         print(f"   RoPE tables equal the verifier's own: {v['rope_tables_ok']} ({v['rope_ambiguous_entries']} entries where both neighbours are accepted)")
+    if "tokens_bound" in v:
+        print(f"   the token ids are the client's (bound to its commitment, zero-knowledge proof): {v['tokens_bound']}")
     if not v.get("challenges_fresh"):
         print(f"   NOTE: {P.PINNED}")
     for f in v["failures"][:10]:
         print(f"   FAILED token {f.get('token')} element {f.get('element')}: {f['reason']}")
     return v
+
+
+def client(run):
+    """Each client's own check: round one's commitment T of its token ids is of the ids it sent and received, under
+    the key it got with the response (poc/tokens.py)."""
+    ok = P.client_check(run)
+    print(f"client's check of round one's token commitment: {ok[0] if len(ok) == 1 else ok}")
+    return ok
 
 
 def proving(run):

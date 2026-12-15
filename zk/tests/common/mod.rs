@@ -313,6 +313,8 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
     };
     let mut rows: BTreeMap<usize, Vec<u16>> = st.weights().map_or(BTreeMap::new(), |(w, rows)| rows.iter().map(|&n| (n, bf16(100 + n as u64, d.w_shape(w).1))).collect());
     match &st.op {
+        // T: R1's token section (`commit`)
+        Op::Tokens => {}
         Op::Embed => {
             // R1's token id, the row of embed.w at it, and R2's embed that row
             let id = token_id(st, salt);
@@ -537,12 +539,15 @@ pub struct Committed {
     pub w: Option<Hier>,
     pub r1: Option<FlatCommit>,
     pub r0: Option<FlatCommit>,
+    /// T, the client's commitment of the token ids: R1's token section under its own key.
+    pub t: Option<FlatCommit>,
 }
 
 pub const R2_KEY: u64 = 2;
 pub const W_KEY: u64 = 1;
 pub const R1_KEY: u64 = 3;
 pub const R0_KEY: u64 = 4;
+pub const T_KEY: u64 = 5;
 
 pub fn commit(st: &Statement, data: &Data) -> Committed {
     let (d, l) = (st.dims, st.layer);
@@ -562,13 +567,15 @@ pub fn commit(st: &Statement, data: &Data) -> Committed {
         Hier::new("W", key(W_KEY), d.w_groups(), 6, vec![(d.w_index(l, w), w.name(l), values, (n > 1).then_some(k))])
     });
     let flat = |tree: &'static str, seed: u64, msg: &Vec<u8>| (!msg.is_empty()).then(|| FlatCommit { tree, key: key(seed), msg: Tree::new(&key(seed), msg.clone()) });
-    Committed { r2, w, r1: flat("R1", R1_KEY, &data.r1), r0: flat("R0", R0_KEY, &data.r0) }
+    let t = st.token_flat().map(|n| FlatCommit { tree: "T", key: key(T_KEY), msg: Tree::new(&key(T_KEY), data.r1[..n].to_vec()) });
+    Committed { r2, w, r1: flat("R1", R1_KEY, &data.r1), r0: flat("R0", R0_KEY, &data.r0), t }
 }
 
 /// The statement with the roots of `c`.
 pub fn with_roots(st: &Statement, c: &Committed) -> Statement {
     let flat = |f: &Option<FlatCommit>| f.as_ref().map_or([0; 8], |f| f.msg.root());
-    Statement { r2_root: c.r2.root(), w_root: c.w.as_ref().map_or([0; 8], Hier::root), r1_root: flat(&c.r1), r0_root: flat(&c.r0), ..st.clone() }
+    let r2_root = if st.r2_groups() == 0 { [0; 8] } else { c.r2.root() };
+    Statement { r2_root, w_root: c.w.as_ref().map_or([0; 8], Hier::root), r1_root: flat(&c.r1), r0_root: flat(&c.r0), t_root: flat(&c.t), ..st.clone() }
 }
 
 /// Each element's openings, as `Prover.prove` makes them: the inputs, then the output.
@@ -582,6 +589,11 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
     // the token's hidden state in R1, from value j on
     let hidden = |j: usize, n: usize| c.r1.as_ref().unwrap().open("hidden", st.token - st.ctx, 2 * st.hidden_value(j), 2 * st.hidden_value(j + n));
     match &st.op {
+        Op::Tokens => {
+            // R1's token section and T's message, whole
+            let n = st.token_flat().unwrap();
+            vec![(None, vec![c.r1.as_ref().unwrap().open("tokens", 0, 0, n), c.t.as_ref().unwrap().open("tokens", 0, 0, n)])]
+        }
         Op::Embed => {
             // the row committed whole: the data's, at R1's token id as the prover opens it
             let rows = c.w.as_ref().unwrap().groups[&d.w_index(l, W::Embed)].rows.as_ref().unwrap();
@@ -754,6 +766,8 @@ pub fn blank(layer: usize, op: Op, tokens: usize, token: usize, ctx: usize) -> S
         r1_key: kc(R1_KEY),
         r0_root: [0; 8],
         r0_key: kc(R0_KEY),
+        t_root: [0; 8],
+        t_key: kc(T_KEY),
         cos,
         sin,
         layer0: false,

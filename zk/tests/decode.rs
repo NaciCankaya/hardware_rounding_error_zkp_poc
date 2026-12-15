@@ -850,7 +850,7 @@ fn small_trees_bind_the_rows() {
 /// The masks of the lookup terminals (`mask.rs`; `tests/mask.rs` checks them on a SiLU) on the
 /// statements only a decode column has: a split's end, the combine's weights and outputs (with
 /// MUFU.LG2's table), a split's 128-key tile of probabilities, cuBLAS's split-K, the argmax and
-/// RMSNorm under 16 rows. For each, a proof without masks publishes every AIR's own terminal,
+/// RMSNorm under 16 rows; and on the binding of a sequence's token ids (`bind.rs`). For each, a proof without masks publishes every AIR's own terminal,
 /// which anyone can recompute from a guess of its trace; the prover's proof and one with fresh
 /// masks publish none of them, every AIR but the mask's table looking up the mask's keys out of
 /// the height check, and the two publish other terminals.
@@ -867,6 +867,7 @@ fn decode_terminals_are_masked() {
         Statement { splits: 3, ..decode(Op::Gemm(Proj::Down, vec![5, 6])) },
         at(last, Op::Argmax, POS, SPLIT),
         with_rows(decode(Op::Rms), 8),
+        at(0, Op::Tokens, POS, SPLIT),
     ] {
         let op = blank.op.clone();
         let (st, _, o) = setup_st(&blank);
@@ -906,6 +907,41 @@ fn decode_terminals_are_masked() {
         }
         for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
             assert_ne!(a, b, "{op:?}: AIR {i}: the same terminal in two proofs");
+        }
+    }
+}
+
+/// A layer-0 spot check of a decode column (`poc/decode_protocol.py`, `layer0_checks`): the
+/// check's elements with the kernels of the forward that computed the position (the step's 4
+/// rows and a batch of 1, RMSNorm and QK-norm on PyTorch's tree for under 16 rows; the batch's
+/// prefill of 7404 rows), R2 the check's commitment. Each holds and is proven; the column's own
+/// statement (R2 of its tensors) takes neither the openings nor the proof; a key, value or
+/// token id in R1 other than the one the check computes is rejected.
+#[test]
+fn layer0_check_of_a_column() {
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let ops = [Op::Embed, Op::Rms1, Op::Gemm(Proj::K, vec![5, 1023]), Op::GemmV(vec![5, 1023]), Op::QkNorm(Qk::K, vec![7]), Op::Rope(Qk::K, vec![5, 1023])];
+    for op in ops {
+        for st in [
+            at(0, op.clone(), POS, SPLIT),
+            with_rows(at(0, op.clone(), POS, SPLIT), 1),
+            Statement { column: Some(Column { rows: 7404, ..column(None) }), ..blank(0, op.clone(), TOKENS, 519, 0) },
+        ] {
+            let what = format!("{op:?} of {} rows", st.column.unwrap().rows);
+            let (st, data, o) = setup_st(&Statement { layer0: true, ..st });
+            assert_eq!(check(&st, &o), (vec![vec![], vec![]], true), "{what}");
+            assert!(st.tensors().iter().all(|g| poc::L0_GROUPS.contains(g)), "{what}");
+            let proof = poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap();
+            poc::verify(HIDDEN_FRI, &config, &st, &proof).unwrap();
+            let own = Statement { layer0: false, ..st.clone() };
+            assert!(rejected(&own, &o) && poc::verify(HIDDEN_FRI, &config, &own, &proof).is_err(), "{what}: the column's R2");
+            if let Some((cached, at)) = flat_spot(&st) {
+                assert!(!cached);
+                let mut bad = data.clone();
+                bad.r1[at] ^= 1;
+                let (committed, o_bad) = open(&st, &bad);
+                assert!(rejected(&st, &o_bad) && rejected(&committed, &o_bad), "{what}: R1 value");
+            }
         }
     }
 }

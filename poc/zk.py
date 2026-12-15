@@ -64,7 +64,7 @@ CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res":
         "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64,
         "qrope": 64, "krope": 64, "state": 32, "soft": 48, "norm": 16, "value": 8,
         "embed": 1, "final_norm": 1, "lm_head": 28,
-        "end": 8, "weights": 32, "combine": 4, "argmax": 1}
+        "end": 8, "weights": 32, "combine": 4, "argmax": 1, "tokens": 1}
 
 # The most a bundle holds, as zk/src/job.rs has it (`BUNDLE`): compressions of its openings, batches.
 BUNDLE = {"rows": 4096, "parts": 32}
@@ -91,6 +91,8 @@ def operation(tok, spec):
         return "combine", spec[1]
     if k == "embed":
         return "embed", 0
+    if k == "tokens":                                          # the binding of the ids to the client's T (poc/tokens.py)
+        return "tokens", 0
     if k in ("final_norm", "lm_head", "argmax"):                # the next token: the last layer's, as the LM head
         return k, last
     if k == "gemm" and spec[2] == "v":                        # the key and value rows: R1's (R0's), or R2's
@@ -143,7 +145,7 @@ def groups(tok, specs, caps=None):
 def _index(spec):
     """The element's index within its operation (none for a row: RMSNorm, the embedding lookup, the final norm; and
     for the next token)."""
-    return None if spec[0] in ("rms", "embed", "final_norm", "argmax") else spec[-1]
+    return None if spec[0] in ("rms", "embed", "final_norm", "argmax", "tokens") else spec[-1]
 
 
 def _elements(specs):
@@ -184,7 +186,7 @@ def _batch(tok, op, layer, specs, roots, proof):
             else:                                             # R1, R0: one message; where its leaves are
                 f = flat.setdefault(tree, {"bytes": tok.layouts[tree].size, "leaves": []})
                 f["leaves"] += [[group, i, tok.layouts[tree].leaf(group, i)[0]] for i in range(start, start + count)]
-    used = ("W", "Wkey", "R2", "R2key") + tuple(k for t in flat for k in (t, t + "key"))
+    used = tuple(k for k in ("W", "Wkey", "R2", "R2key") if k in roots) + tuple(k for t in flat for k in (t, t + "key"))
     tables = {"cos": [int(x) for x in tok.cos], "sin": [int(x) for x in tok.sin]} if op in ("qrope", "krope") else None
     job = {"layer": layer, "op": op, "head": specs[0][2] if op in ("score", "state", "soft", "value", "end") else None, "rope": tables,
            "elements": _elements(specs),

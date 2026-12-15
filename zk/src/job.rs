@@ -29,21 +29,22 @@
 //!               "splits": s,                                                 a GEMM's split-K (`splitk.rs`): K in
 //!                                                                            s chunks; 1 if absent
 //!               "elements": [...],                                           none for rms, rms1, embed, final_norm,
-//!                                                                            argmax
+//!                                                                            argmax, tokens
 //!               "challenge": [...],                                          verify: the challenged elements, if more
 //!               "absent": bool,                                              verify: the prover gave no proof of it
-//!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them
-//!                         "R1", "R1key", "R0", "R0key"},                     if the batch reads them
+//!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them (no R2
+//!                         "R1", "R1key", "R0", "R0key", "T", "Tkey"},        for tokens); R1, R0, T if the batch
+//!                                                                            reads them
 //!               "layout": {"r2_groups", "w_groups",
 //!                          "index": {"R2": {tensor: index}, "W": {tensor: index}},
-//!                          "flat": {"R1" | "R0": {"bytes", "leaves": [[group, leaf, offset]]}}},
+//!                          "flat": {"R1" | "R0" | "T": {"bytes", "leaves": [[group, leaf, offset]]}}},
 //!               "proof": path,                                               of a bundle's first batch: written by
 //!                                                                            prove, read by verify
 //!               "witness": path}]}                                           prove only
 //! ```
 //!
 //! `layout` is the PoC's (`b3commit.Hier`, `r1.Layout`): the number of tensors of R2 and W, the
-//! index of every tensor the statement opens, and for R1 and R0 the message's length and the
+//! index of every tensor the statement opens, and for R1, R0 and T the message's length and the
 //! byte offset of every leaf read. A statement is rejected unless it is what `poc::Dims` gives. A witness file is `{"elements": [{"element", "openings"}]}`: the
 //! batch's elements in order (`null` for rms, rms1, embed and final_norm), each with its
 //! openings as the placeholder's witness holds them (`b3commit.open_hier`), bytes in hex (the
@@ -51,7 +52,7 @@
 //!
 //! ```text
 //! {"tree", "group", "start", "count", "key",
-//!  "chunks": [{"index", "bytes", "path"}], "rows", "top": {"index", "bytes", "path"}}     no rows, no top for R1, R0
+//!  "chunks": [{"index", "bytes", "path"}], "rows", "top": {"index", "bytes", "path"}}     no rows, no top for R1, R0, T
 //! ```
 //!
 //! A path lists the sibling chaining values from the chunk up, `null` where the node is
@@ -186,10 +187,11 @@ pub struct Roots {
     pub w: String,
     #[serde(rename = "Wkey")]
     pub w_key: String,
-    #[serde(rename = "R2")]
-    pub r2: String,
-    #[serde(rename = "R2key")]
-    pub r2_key: String,
+    /// R2's; none for Tokens, which reads no tensor of R2.
+    #[serde(rename = "R2", default)]
+    pub r2: Option<String>,
+    #[serde(rename = "R2key", default)]
+    pub r2_key: Option<String>,
     #[serde(rename = "R1", default)]
     pub r1: Option<String>,
     #[serde(rename = "R1key", default)]
@@ -198,6 +200,11 @@ pub struct Roots {
     pub r0: Option<String>,
     #[serde(rename = "R0key", default)]
     pub r0_key: Option<String>,
+    /// T, the client's commitment of the token ids (`bind.rs`), if the batch reads it.
+    #[serde(rename = "T", default)]
+    pub t: Option<String>,
+    #[serde(rename = "Tkey", default)]
+    pub t_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -286,12 +293,14 @@ impl Batch {
             op: Op::parse(&self.op, self.head, elements)?,
             w_root: root(&self.roots.w)?,
             w_key: root(&self.roots.w_key)?,
-            r2_root: root(&self.roots.r2)?,
-            r2_key: root(&self.roots.r2_key)?,
+            r2_root: flat(&self.roots.r2)?,
+            r2_key: flat(&self.roots.r2_key)?,
             r1_root: flat(&self.roots.r1)?,
             r1_key: flat(&self.roots.r1_key)?,
             r0_root: flat(&self.roots.r0)?,
             r0_key: flat(&self.roots.r0_key)?,
+            t_root: flat(&self.roots.t)?,
+            t_key: flat(&self.roots.t_key)?,
             cos: self.rope.as_ref().map_or(vec![], |r| r.cos.clone()),
             sin: self.rope.as_ref().map_or(vec![], |r| r.sin.clone()),
             layer0: jobs.layer0,
@@ -345,6 +354,19 @@ impl Batch {
                 }
             }
         }
+        // T: R1's token section, its leaves the token ids
+        if let Some(bytes) = st.token_flat() {
+            let theirs = self.layout.flat.get("T").ok_or_else(|| Error::Statement("the statement reads T, the batch has no layout of it".into()))?;
+            if self.roots.t.is_none() || theirs.bytes != bytes {
+                return Err(Error::Statement(format!("T has {bytes} bytes, in the PoC's layout {}; root named: {}", theirs.bytes, self.roots.t.is_some())));
+            }
+            if let Some((group, leaf, offset)) = theirs.leaves.iter().find(|(g, leaf, offset)| g != "tokens" || 4 * leaf != *offset) {
+                return Err(Error::Statement(format!("leaf {leaf} of T:{group} is at byte {offset} in the PoC's layout, not a token id's")));
+            }
+        }
+        if st.op != Op::Tokens && (self.roots.r2.is_none() || self.roots.r2_key.is_none()) {
+            return Err(Error::Statement("the batch names no R2 root".into()));
+        }
         Ok(st)
     }
 }
@@ -359,7 +381,8 @@ pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpen
     let (r1, r0) = st.flats();
     let mut r1 = r1.map(|n| Flat { key: [0; 8], msg: Message::new(n) });
     let mut r0 = r0.map(|n| Flat { key: [0; 8], msg: Message::new(n) });
-    let mut r2_top = Message::new(32 * st.r2_groups());
+    let mut t = st.token_flat().map(|n| Flat { key: [0; 8], msg: Message::new(n) });
+    let mut r2_top = Message::new(32 * st.r2_groups().max(1));        // Tokens: no R2, none read
     let mut w: Option<Weights> = weights.map(|(_, (n, _))| Weights {
         key: [0; 8],
         rows: BTreeMap::new(),
@@ -376,8 +399,13 @@ pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpen
         }
         let top = || o.top.as_ref().ok_or_else(|| at("no chunk of the tensor digests".into()));
         match (o.tree.as_str(), weights, w.as_mut()) {
-            ("R1" | "R0", _, _) => {
-                let flat = if o.tree == "R1" { r1.as_mut() } else { r0.as_mut() }.ok_or_else(|| at("the statement does not read it".into()))?;
+            ("R1" | "R0" | "T", _, _) => {
+                let flat = match o.tree.as_str() {
+                    "R1" => r1.as_mut(),
+                    "R0" => r0.as_mut(),
+                    _ => t.as_mut(),
+                }
+                .ok_or_else(|| at("the statement does not read it".into()))?;
                 for c in &o.chunks {
                     c.add_to(&mut flat.msg).map_err(at)?;
                 }
@@ -428,12 +456,13 @@ pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpen
         w.key = key("W")?;
         w.rows.extend(rows.iter().map(|(&n, bytes)| (n, Message::whole(bytes))));
     }
-    for (tree, flat) in [("R1", r1.as_mut()), ("R0", r0.as_mut())] {
+    for (tree, flat) in [("R1", r1.as_mut()), ("R0", r0.as_mut()), ("T", t.as_mut())] {
         if let Some(flat) = flat {
             flat.key = key(tree)?;
         }
     }
-    Ok(Opened { r2_key: key("R2")?, r2, r2_top, w, r1, r0 })
+    let r2_key = if st.op == Op::Tokens { [0; 8] } else { key("R2")? };
+    Ok(Opened { r2_key, r2, r2_top, w, r1, r0, t })
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {

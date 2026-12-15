@@ -31,6 +31,7 @@ from . import r1 as R1
 from . import rope as RP
 from . import placeholder, sampling, zk
 from . import slices as S
+from . import tokens as TK
 
 DEFAULTS = {
     "model": "Qwen/Qwen3-4B",
@@ -143,6 +144,24 @@ def _ids(cfg, tok):
     hidden = tok(cp["text"], return_tensors="pt", add_special_tokens=False)["input_ids"].to(ids.device)
     assert hidden.shape[1] < ids.shape[1]
     return ids, torch.cat([hidden, ids[:, hidden.shape[1]:]], 1), hidden.shape[1]
+
+
+def _bind_tokens(run, sequences):
+    """Round one's T of each sequence (poc/tokens.py): its public record, and the client's receipt (private/client.json:
+    the token ids each client sent and received, and the key of its T)."""
+    keys = [TK.fresh_key() for _ in sequences]
+    with open(_p(run, "private", "client.json"), "w") as f:
+        json.dump({"sequences": [{"tokens": [int(t) for t in ids], "token_key": k.hex()} for ids, k in zip(sequences, keys)]}, f)
+    return [TK.commit(ids, k)[1] for ids, k in zip(sequences, keys)]
+
+
+def client_check(run):
+    """Each client's check of round one's T against the token ids it sent and received and the key it got: [ok]."""
+    pub = load(run, "round1.json")
+    records = [s["tokens"] for s in pub["sequences"]] if "sequences" in pub else [pub["tokens"]]
+    with open(os.path.join(run, "private", "client.json")) as f:
+        mine = json.load(f)["sequences"]
+    return [TK.client_check(c["tokens"], c["token_key"], r) for c, r in zip(mine, records)] if len(mine) == len(records) else [False]
 
 
 def _per_challenge(cfg):
@@ -300,7 +319,7 @@ def serve(run, loaded=None):
             h.remove()
     stats.update(key_commitment=R1.key_commitment(key), chunks=stats["data_bytes"] // R1.CH,
                  gpu=__import__("torch").cuda.get_device_name(0), M=cfg["seq_len"], first_tokens=tok.decode(ids[0, :16]),
-                 weights=weights)
+                 weights=weights, tokens=_bind_tokens(run, [ids[0].tolist()])[0])
     return _dump(run, "round1.json", stats)
 
 
@@ -398,7 +417,7 @@ def _serve_ctx(run, cfg, tok, model, weights):
     stats.update(key_commitment=R1.key_commitment(k1), chunks=stats["data_bytes"] // R1.CH,
                  gpu=torch.cuda.get_device_name(0), M=cfg["seq_len"], context=C, prior_request=prior,
                  r0_root=prior["root"], r0_key_commitment=prior["key_commitment"],
-                 first_tokens=tok.decode(ids[0, :16]), weights=weights)
+                 first_tokens=tok.decode(ids[0, :16]), weights=weights, tokens=_bind_tokens(run, [ids[0].tolist()])[0])
     return _dump(run, "round1.json", stats)
 
 
@@ -575,6 +594,18 @@ class Prover:
         self.roots.update(R2=self.trees["R2"].root, R2key=BC.key_commitment(self.keys["R2"]))
         return [self.prove(s) for s in L0.specs(self.d)]
 
+    def binding(self):
+        """The binding of the request's token ids to the client's T (poc/tokens.py): [(statement, proof)]."""
+        M, C = self.cfg["seq_len"], self.ctx
+        self.tok = S.Token(self.d, M, C, self.rope["cos"][0], self.rope["sin"][0], self.kv, C)
+        b = TK.Binding(self.tok, "zk_tokens")
+        client = json.load(open(os.path.join(self.run, "private", "client.json")))["sequences"][0]
+        t = load(self.run, "round1.json")["tokens"]
+        statement = {"check": "tokens", "element": list(TK.Binding.SPEC),
+                     "roots": {**{k: self.roots[k] for k in ("W", "Wkey", "R1", "R1key")}, "T": t["root"], "Tkey": t["key_commitment"]}}
+        witness = b.witness(self.open, self.r1["tokens"].tolist(), bytes.fromhex(client["token_key"]))
+        return b, [(statement, placeholder.prove(statement, witness))]
+
     def prove(self, spec):
         spec = tuple(spec)
         aux = {"token_id": int(self.r1["tokens"][self.tok.t - self.tok.ctx])} if spec[0] == "embed" else None
@@ -612,6 +643,10 @@ def prove(run):
     if l0:
         with open(_p(run, "proofs", "layer0.pkl"), "wb") as f:
             pickle.dump(checks, f)
+    b, binding = P.binding()
+    binding, zs["tokens"] = zk.prove_token(run, P.cfg, b, binding)
+    with open(_p(run, "proofs", "tokens.pkl"), "wb") as f:
+        pickle.dump(binding, f)
     return {"proofs": n, "layer0_proofs": len(l0), "fa2_rows_recomputed": rec, "prove_seconds": time.time() - t0, "zk": zs}
 
 
@@ -664,6 +699,23 @@ def challenge2(run):
     request = sampling.request_record(cfg["seq_len"], cfg["n_tokens"], len(cfg["force_tokens"]), cfg["evasion"])
     return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request, "layer0_tokens": l0,
                                           "randomness": randomness})
+
+
+def _verify_binding(run, cfg, base, name, pkl, roots, t):
+    """(ok, reason) of the proof that R1's token ids are T's (poc/tokens.py); base: a token or column of the sequence,
+    roots: W's and the sequence's R1, t: round one's record of its T."""
+    if t is None:
+        return False, "round one publishes no commitment of the token ids"
+    want = {**{k: roots[k] for k in ("W", "Wkey", "R1", "R1key")}, "T": t["root"], "Tkey": t["key_commitment"]}
+    try:
+        with open(os.path.join(run, "proofs", pkl), "rb") as f:
+            proofs = pickle.load(f)
+    except FileNotFoundError:
+        return False, "no proof"
+    if [st["roots"] for st, _ in proofs] != [want]:
+        return False, "the statement names other roots"
+    checked = zk.verify_token(run, cfg, TK.Binding(base, name), [TK.Binding.SPEC], want, proofs)
+    return checked.get(TK.Binding.SPEC, (False, "not checked"))
 
 
 def verify(run):
@@ -729,7 +781,13 @@ def verify(run):
             l0[1] += int(not ok)
             if not ok:
                 failures.append({"token": j, "element": ["layer0", j], "reason": reason})
+    bound = _verify_binding(run, cfg, S.Token(_dims(cfg), cfg["seq_len"], cfg.get("context_len", 0), rope["cos"][0],
+                                              rope["sin"][0], cfg.get("r1_kv", True), cfg.get("context_len", 0)),
+                            "zk_tokens", "tokens.pkl", roots, r1pub.get("tokens"))
+    if not bound[0]:
+        failures.append({"reason": "the token ids are not bound to the client's commitment: " + bound[1]})
     return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind, "by_system": by_system,
+                                       "tokens_bound": bound[0],
                                        "weights_root_recorded_at_round_one": w_at_r1 is not None,
                                        "challenges_fresh": challenges_fresh(run),
                                        "layer0_checks": l0, "layer0_tokens": l0_tokens,

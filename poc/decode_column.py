@@ -238,9 +238,11 @@ class Column(S.Token):
     """Public description of one challenged column's forward pass (see the module docstring).  Shared by prover and
     verifier: everything here follows from the batch's shape, the column and the public tables."""
 
-    def __init__(self, dims, shape, b, i, cos_bits, sin_bits, splitk=None):
+    def __init__(self, dims, shape, b, i, cos_bits, sin_bits, splitk=None, layer0=False):
+        """layer0: the column of a layer-0 spot check (poc/layer0.py), whose "R2" is the check's own commitment
+        (slices.l0_groups), computed with the kernels of the forward that computed position i."""
         M = shape.positions(b)
-        super().__init__(dims, M, i, cos_bits, sin_bits)
+        super().__init__(dims, M, i, cos_bits, sin_bits, layer0=layer0)
         self.shape, self.b, self.i = shape, b, i
         self.step = shape.step(b, i)
         self.head = i >= shape.lens[b] - 1                     # the LM head and the next token
@@ -253,8 +255,9 @@ class Column(S.Token):
         assert fs["lm_head_split_k"] == 1
         self.groups["R1"] = S.r1_groups(dims, M, True, M + 1)
         self.layouts["R1"] = R1.Layout(dims, M, True, M + 1)
-        self.groups["R2"] = r2_groups(dims, i, self.sp, self.head)
-        self.layouts["R2"] = BC.Hier(self.groups["R2"])
+        if not layer0:
+            self.groups["R2"] = r2_groups(dims, i, self.sp, self.head)
+            self.layouts["R2"] = BC.Hier(self.groups["R2"])
 
     def describe(self):
         return {"sequence": self.b, "position": self.i, "forward": self.step, "rows": self.rows, "fa2_splits": self.ns,
@@ -263,7 +266,7 @@ class Column(S.Token):
     @property
     def proof_name(self):
         """The directory of the column's zero-knowledge proofs under proofs/ (poc/zk.py)."""
-        return f"zk_{self.b}_{self.i}"
+        return f"zk_layer0_{self.b}_{self.i}" if self.layer0 else f"zk_{self.b}_{self.i}"
 
     def zk_column(self):
         """The column as poc-zk's job file has it (zk/src/job.rs, "column"; poc::Column): the forward's rows, R1's

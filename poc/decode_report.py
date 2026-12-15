@@ -4,7 +4,7 @@ import os
 
 from . import decode_protocol as DP
 from .protocol import PINNED, current_benchmark
-from .report import _fmt_bytes, proving, request_line  # noqa: F401  (proving: the prove job's log, the same for both protocols)
+from .report import _fmt_bytes, client, proving, request_line  # noqa: F401  (proving, client: the same for both protocols)
 
 
 def _where(c):
@@ -47,6 +47,9 @@ def challenge1(run):
     c = DP.load(run, "challenge1.json")
     print(f"{len(c['columns'])} of {c['population']:,} columns (positions of all sequences) challenged: "
           + ", ".join(f"sequence {b} position {i}" for b, i in c["columns"]))
+    if c.get("layer0_columns"):
+        print(f"layer-0 spot checks on {len(c['layer0_columns'])} positions of every sequence: "
+              + ", ".join(f"{b}/{i}" for b, i in c["layer0_columns"]))
     r = c.get("randomness", {})
     print("drawn from fresh verifier randomness" if r.get("fresh") else f"NOTE: {PINNED}")
     return c
@@ -91,6 +94,12 @@ def verdict(run):
         print(f"   {kind:<12} {n:>8} {bad:>7}")
     print(f"   RoPE tables equal the verifier's own: {v['rope_tables_ok']} ({v['rope_ambiguous_entries']} entries where "
           f"both neighbours are accepted); the request's shape inside the modelled domain: {v['shape_supported']}")
+    if "tokens_bound" in v:
+        print(f"   every sequence's token ids are its client's (bound to the client's commitment, zero-knowledge proofs): "
+              f"{v['tokens_bound']}")
+    if v.get("layer0_columns"):
+        n, bad = v["layer0_checks"]
+        print(f"   layer-0 spot checks: {n} checked, {bad} failed (positions {', '.join(f'{b}/{i}' for b, i in v['layer0_columns'])})")
     if not v.get("challenges_fresh"):
         print(f"   NOTE: {PINNED}")
     for f in v["failures"][:10]:

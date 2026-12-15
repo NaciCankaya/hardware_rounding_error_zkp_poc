@@ -17,6 +17,7 @@ pub mod air;
 pub mod align;
 pub mod argmax;
 pub mod b3tree;
+pub mod bind;
 pub mod bf16_add;
 pub mod blake3_open;
 pub mod blake3_rows;

@@ -38,13 +38,16 @@ from . import b3commit as BC
 from . import blake3 as B3
 from . import config
 from . import decode as DC
+from . import layer0 as L0
 from . import decode_column as DCOL
 from . import placeholder, sampling, zk
 from . import r1 as R1
 from . import rope as RP
 from . import slices as S
-from .protocol import (FA2Rows, _dump, _key, _p, _weights_pub, benchmark_matches, challenge_randomness, challenges_fresh,
-                       commit, element_witness, load, r2_getter, require_weights)
+from .protocol import (FA2Rows, _bind_tokens, _dump, _key, _p, _verify_binding, _weights_pub, benchmark_matches,
+                       challenge_randomness, challenges_fresh, client_check, commit, element_witness, load, r2_getter,
+                       require_weights)
+from . import tokens as TK
 
 DEFAULTS = {
     "model": "Qwen/Qwen3-4B",
@@ -63,6 +66,7 @@ DEFAULTS = {
     "evasion": 0.2,
     "min_per_kind": 0,
     "verifier_seed": None,      # demo aid: draw the challenges from this seed (predictable), not fresh randomness
+    "layer0_checks": 0,         # verifier: layer-0 spot checks on positions drawn from every sequence (poc/layer0.py)
     "force_columns": [],        # test aid: [[b, i], ...] always challenged
     "force_elements": [],       # test aid: element specs sampled in every challenged column
     "benchmark_rounds": 9,      # benchmark (its own phase, not on the request): rounds of each timed variant
@@ -124,13 +128,27 @@ def _r2key(run, b, i):
     return BC.key(_key(run), f"R2/{b}/{i}")
 
 
-def _column(run, cfg, b, i, rope=None):
+def _column(run, cfg, b, i, rope=None, layer0=False):
     rope = rope if rope is not None else np.load(os.path.join(run, "public", "rope.npz"))
-    return DCOL.Column(S.Dims(), shape(cfg), b, i, rope["cos"][i], rope["sin"][i])
+    return DCOL.Column(S.Dims(), shape(cfg), b, i, rope["cos"][i], rope["sin"][i], layer0=layer0)
+
+
+def _l0key(run, b, i):
+    return BC.key(_key(run), f"L0/{b}/{i}")
 
 
 def _columns(run):
     return [tuple(c) for c in load(run, "challenge1.json")["columns"]]
+
+
+def _layer0_columns(run):
+    return [tuple(c) for c in load(run, "challenge1.json").get("layer0_columns", [])]
+
+
+def _r1_sequences(run):
+    """The sequences whose round-one data the prover rebuilds: every one, for the binding of its token ids to the
+    client's T (poc/tokens.py), which the challenged columns and the layer-0 checks then also read."""
+    return list(range(shape(load(run, "config.json")).B))
 
 
 # ============================================================
@@ -149,10 +167,12 @@ def serve(run, loaded=None):
     rec = G.serve(model, ids, mask, sh.new, keys, tok.pad_token_id, cfg.get("cheat"))
     if any(s["kernel_error_flag"] for s in rec["sequences"]):
         raise RuntimeError("decode round-one hash kernel reported an error")
-    with open(_p(run, "private", "served.json"), "w") as f:           # what the client gets
-        json.dump({"tokens": [s.pop("tokens") for s in rec["sequences"]]}, f)
-    for b, s in enumerate(rec["sequences"]):
+    served = [s.pop("tokens") for s in rec["sequences"]]
+    with open(_p(run, "private", "served.json"), "w") as f:           # what the clients get
+        json.dump({"tokens": served}, f)
+    for b, (s, t) in enumerate(zip(rec["sequences"], _bind_tokens(run, served))):
         s["key_commitment"] = BC.key_commitment(keys[b])
+        s["tokens"] = t                                                # T: the client's commitment of the ids
     import torch
     rec.update(shape={"lens": list(sh.lens), "new": sh.new}, gpu=torch.cuda.get_device_name(0), weights=weights,
                hash_gpu_bytes_per_second=rec["data_bytes"] / max(rec["hash_seconds"], 1e-9))
@@ -182,7 +202,8 @@ def replay(run, loaded=None):
     ids, mask = _batch(cfg, tok)
     cols = _columns(run)
     t0 = time.time()
-    rows, r1, rope, seqs, kern = G.replay(model, ids, mask, cfg["new_tokens"], cols, tok.pad_token_id, cfg.get("cheat"))
+    rows, r1, rope, seqs, kern = G.replay(model, ids, mask, cfg["new_tokens"], cols, tok.pad_token_id, cfg.get("cheat"),
+                                          sequences=_r1_sequences(run))
     served = json.load(open(os.path.join(run, "private", "served.json")))["tokens"]
     sh = shape(cfg)
     same = all(list(seqs[b, sh.P - sh.lens[b]:]) == served[b] for b in range(sh.B))
@@ -224,7 +245,7 @@ def commit2(run):
     rows_all = pickle.load(open(os.path.join(run, "private", "rows.pkl"), "rb"))
     rope = np.load(os.path.join(run, "public", "rope.npz"))
     E, d, out, seqs = Emulator(cfg["gpu_profile"]), S.Dims(), {}, {}
-    for b in sorted({b for b, _ in cols}):
+    for b in _r1_sequences(run):
         r1 = dict(np.load(os.path.join(run, "private", f"r1_{b}.npz")))
         M = shape(cfg).positions(b)
         t0 = time.time()
@@ -269,7 +290,7 @@ class Prover:
         self.r1pub, self.r2pub = load(run, "round1.json"), load(run, "round2.json")["columns"]
         self.seq = None
 
-    def column(self, b, i):
+    def sequence(self, b):
         if self.seq != b:
             self.r1 = dict(np.load(os.path.join(self.run, "private", f"r1_{b}.npz")))
             M = shape(self.cfg).positions(b)
@@ -277,6 +298,40 @@ class Prover:
             self.r1read = lambda lo, hi: msg[lo:hi]
             self.r1tree = pickle.load(open(os.path.join(self.run, "private", f"r1_tree_{b}.pkl"), "rb"))
             self.seq = b
+
+    def layer0(self, b, j):
+        """The elements of the layer-0 spot check of position j of sequence b (poc/layer0.py), with the check's
+        commitment of what they compute in between in R2's place: [(statement, proof)] as `prove` makes them."""
+        self.sequence(b)
+        self.col = col = _column(self.run, self.cfg, b, j, self.rope, layer0=True)
+        tid = int(self.r1["tokens"][j])
+        gemv = lambda E, x, w: DC.gemm(E, x, w, col.splits["k"])
+        values = L0.interior(self.E, self.d, col.rows, lambda g: self.ck.group(g)[tid] if g == "embed.w" else self.ck.group(g), gemv)
+        self.r2read, self.keys = values.__getitem__, {"W": self.wkey, "R1": _r1key(self.run, b), "R2": _l0key(self.run, b, j)}
+        self.r2tree, _ = commit(self.keys["R2"], col.layouts["R2"], self.r2read)
+        r1s = self.r1pub["sequences"][b]
+        self.roots = {"W": self.wpub["root"], "Wkey": self.wpub["key_commitment"], "R1": r1s["root"],
+                      "R1key": r1s["key_commitment"], "R2": self.r2tree.root, "R2key": BC.key_commitment(self.keys["R2"])}
+        assert self.r1tree.root == self.roots["R1"]
+        return [self.prove(s) for s in L0.specs(self.d)]
+
+    def binding(self, b):
+        """The binding of sequence b's token ids to its client's T (poc/tokens.py): (statement object, [(statement,
+        proof)])."""
+        self.sequence(b)
+        self.col = _column(self.run, self.cfg, b, 0, self.rope)
+        self.keys = {"W": self.wkey, "R1": _r1key(self.run, b)}
+        bind = TK.Binding(self.col, f"zk_tokens_{b}")
+        client = json.load(open(os.path.join(self.run, "private", "client.json")))["sequences"][b]
+        r1s = self.r1pub["sequences"][b]
+        statement = {"check": "tokens", "sequence": b, "element": list(TK.Binding.SPEC),
+                     "roots": {"W": self.wpub["root"], "Wkey": self.wpub["key_commitment"], "R1": r1s["root"],
+                               "R1key": r1s["key_commitment"], "T": r1s["tokens"]["root"], "Tkey": r1s["tokens"]["key_commitment"]}}
+        witness = bind.witness(self.open, self.r1["tokens"].tolist(), bytes.fromhex(client["token_key"]))
+        return bind, [(statement, placeholder.prove(statement, witness))]
+
+    def column(self, b, i):
+        self.sequence(b)
         self.col = _column(self.run, self.cfg, b, i, self.rope)
         rows = self.rows[(b, i)]
         self.fa2 = fa2_rows(self.E, self.col, rows, self.r1)
@@ -320,7 +375,21 @@ def prove(run):
         n += len(proofs)
         with open(_p(run, "proofs", f"column_{b}_{i}.pkl"), "wb") as f:
             pickle.dump(proofs, f)
-    return {"proofs": n, "prove_seconds": time.time() - t0, "zk": zs}
+    l0 = _layer0_columns(run)
+    checks = []
+    for b, j in l0:
+        elements = P.layer0(b, j)                        # sets P.col: the check's column
+        proofs, zs[f"layer0_{b}/{j}"] = zk.prove_token(run, P.cfg, P.col, elements)
+        checks.append(({"check": "layer0", "column": [int(b), int(j)], "roots": proofs[0][0]["roots"]}, proofs))
+    if l0:
+        with open(_p(run, "proofs", "layer0.pkl"), "wb") as f:
+            pickle.dump(checks, f)
+    for b in range(shape(P.cfg).B):                    # every sequence's token ids, bound to its client's T
+        bind, proofs = P.binding(b)
+        proofs, zs[f"tokens_{b}"] = zk.prove_token(run, P.cfg, bind, proofs)
+        with open(_p(run, "proofs", f"tokens_{b}.pkl"), "wb") as f:
+            pickle.dump(proofs, f)
+    return {"proofs": n, "layer0_proofs": len(l0), "prove_seconds": time.time() - t0, "zk": zs}
 
 
 # ============================================================
@@ -335,8 +404,16 @@ def challenge1(run):
     pool = [(b, i) for b in range(sh.B) for i in range(sh.positions(b)) if (b, i) not in forced]
     pick = rng.choice(len(pool), size=max(0, cfg["n_columns"] - len(forced)), replace=False)
     cols = sorted(forced + [pool[k] for k in pick])
+    # layer-0 spot checks: positions of every sequence, not only the challenged columns; drawn here so that the replay
+    # keeps their sequences' round-one data (R1 is fixed at round one, the check's own commitment comes after this)
+    l0 = []
+    if cfg.get("layer0_checks"):
+        everywhere = [(b, j) for b in range(sh.B) for j in range(sh.positions(b))]
+        rng0 = np.random.default_rng([entropy, 3])
+        l0 = [list(everywhere[k]) for k in sorted(rng0.choice(len(everywhere), size=min(cfg["layer0_checks"], len(everywhere)),
+                                                               replace=False))]
     return _dump(run, "challenge1.json", {"columns": [list(c) for c in cols], "population": len(pool) + len(forced),
-                                          "randomness": randomness})
+                                          "layer0_columns": l0, "randomness": randomness})
 
 
 def challenge2(run):
@@ -431,7 +508,41 @@ def verify(run):
             c[1] += int(not ok)
             if not ok:
                 failures.append({"column": [b, i], "element": statement["element"], "reason": reason})
+    l0_columns, l0 = [list(c) for c in _layer0_columns(run)], [0, 0]
+    if l0_columns:
+        with open(os.path.join(run, "proofs", "layer0.pkl"), "rb") as f:
+            l0_proofs = pickle.load(f)
+        if [st["column"] for st, _ in l0_proofs] != l0_columns:
+            failures.append({"reason": "layer-0 proofs do not cover the challenged positions"})
+        specs = L0.specs(S.Dims())
+        for statement, proofs in l0_proofs:
+            (b, j), got = statement["column"], statement["roots"]      # R2: the check's commitment, the prover's
+            r1s = r1pub["sequences"][b]
+            want = {"W": wpub["root"], "Wkey": wpub["key_commitment"], "R1": r1s["root"], "R1key": r1s["key_commitment"]}
+            if set(got) != {*want, "R2", "R2key"} or any(got[k] != want[k] for k in want):
+                ok, reason = False, "statement names different commitment roots"
+            else:
+                checked = zk.verify_token(run, cfg, _column(run, cfg, b, j, rope, layer0=True), specs, got, proofs)
+                bad = [(s, why) for s, (good, why) in checked.items() if not good]
+                if set(checked) != set(map(tuple, specs)):          # every element of the check, and no other
+                    ok, reason = False, "the zero-knowledge proofs do not check the check's elements"
+                else:
+                    ok = not bad
+                    reason = f"{len(bad)} of {len(specs)} elements not proven, the first {list(bad[0][0])}: {bad[0][1]}" if bad else ""
+            l0[0] += 1
+            l0[1] += int(not ok)
+            if not ok:
+                failures.append({"column": [b, j], "element": ["layer0", b, j], "reason": reason})
+    bound = []
+    for b, r1s in enumerate(r1pub["sequences"]):
+        roots = {"W": wpub["root"], "Wkey": wpub["key_commitment"], "R1": r1s["root"], "R1key": r1s["key_commitment"]}
+        ok, reason = _verify_binding(run, cfg, _column(run, cfg, b, 0, rope), f"zk_tokens_{b}", f"tokens_{b}.pkl", roots, r1s.get("tokens"))
+        bound.append(ok)
+        if not ok:
+            failures.append({"sequence": b, "reason": "the token ids are not bound to the client's commitment: " + reason})
     return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind, "by_system": by_system,
+                                       "tokens_bound": bound,
+                                       "layer0_checks": l0, "layer0_columns": l0_columns,
                                        "placeholder_by_kind": placeholder_kinds, "challenges_fresh": challenges_fresh(run),
                                        "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
                                        "shape_supported": not why,
@@ -440,7 +551,7 @@ def verify(run):
 
 
 PHASES = {"serve": serve, "benchmark": benchmark, "challenge1": challenge1, "replay": replay, "commit2": commit2,
-          "challenge2": challenge2, "prove": prove, "verify": verify}
+          "challenge2": challenge2, "prove": prove, "verify": verify, "client": client_check}
 
 if __name__ == "__main__":
     import sys

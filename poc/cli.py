@@ -2,7 +2,8 @@
 
 Phases: init, commit-weights, serve, challenge1, replay, commit2, challenge2, prove, verify, and
 `all` (everything in one process; needs a GPU; prefill runs only).  `benchmark` (GPU, optional) times the request with
-and without round one, apart from serving.
+and without round one, apart from serving.  `client`: each client's own check of round one's commitment of its token
+ids (poc/tokens.py), from what it received (private/client.json); exit status REJECTED if one fails.
 
 A run is a prefill request's (poc/protocol.py) or a generated batch's (poc/decode_protocol.py): `init --decode`
 makes a batch's run, and every later phase takes the protocol from the run's config.
@@ -81,6 +82,10 @@ def main():
         v = P.verify(run)
         _show("verdict", v)
         sys.exit(0 if v["accepted"] else REJECTED)
+    if a.phase == "client":
+        ok = P.client_check(run)
+        _show("client", {"tokens_match_round_one": ok})
+        sys.exit(0 if all(ok) else REJECTED)
     fn = {"serve": P.serve, "benchmark": P.benchmark, "challenge1": P.challenge1, "replay": P.replay,
           "commit2": P.commit2, "challenge2": P.challenge2, "prove": P.prove, "verify": P.verify}[a.phase]
     out = fn(run)
@@ -95,6 +100,9 @@ def _decode(phase, run):
     if phase not in DP.PHASES:
         sys.exit(f"{phase}: not a phase of a generated batch's run ({', '.join(DP.PHASES)})")
     out = DP.PHASES[phase](run)
+    if phase == "client":
+        _show("client", {"tokens_match_round_one": out})
+        sys.exit(0 if all(out) else REJECTED)
     _show(phase, {k: v for k, v in out.items() if k not in ("elements", "forwards", "sequences")} if isinstance(out, dict) else out)
     if phase == "verify" and not out["accepted"]:
         sys.exit(REJECTED)

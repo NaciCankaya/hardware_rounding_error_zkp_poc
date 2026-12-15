@@ -58,6 +58,15 @@
 //!                          `argmax.rs`; the token id of the next position in R1; the last layer's
 //! ```
 //!
+//! and for every sequence, prefill's or a generated batch's, the binding of its token ids to the
+//! client's commitment T of them (`bind.rs`): R1's token section opened from R1, the same words
+//! from T, a third flat commitment whose root and key commitment round one publishes
+//! (`Statement::t_root`); no R2, no W:
+//!
+//! ```text
+//! Tokens       T[j] = R1.tokens[j], every word of R1's token section       ("tokens",)
+//! ```
+//!
 //! Statement: for public roots and key commitments of W and R2 (the challenged token's),
 //! a layer, an operation and its elements, there are keys, tensors and paths such that the
 //! relation holds on the committed values. The tensors of R2 hang under the token's root
@@ -112,6 +121,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use serde::Deserialize;
 
 use crate::argmax::{self, ArgmaxAir};
+use crate::bind::{self, BindAir};
 use crate::b3tree::{Compression, Cv, Message, cv_of};
 use crate::bf16_add::{self, Bf16AddCols};
 use crate::b3tree::{BLOCK_BYTES, CHUNK_BYTES};
@@ -584,6 +594,8 @@ pub enum Op {
     /// ("argmax",): the next position's token id in R1, the first index of the maximum of the
     /// column's logits (`argmax::ArgmaxAir`); a column's where the LM head runs.
     Argmax,
+    /// ("tokens",): R1's token ids are those of the client's commitment T (`bind::BindAir`).
+    Tokens,
 }
 
 impl Op {
@@ -622,6 +634,7 @@ impl Op {
             "final_norm" if elements.is_empty() => Self::FinalNorm,
             "lm_head" => Self::LmHead(elements),
             "argmax" if elements.is_empty() => Self::Argmax,
+            "tokens" if elements.is_empty() => Self::Tokens,
             _ => return Err(Error::Statement(format!("no operation {name} on elements {elements:?}"))),
         })
     }
@@ -658,12 +671,13 @@ impl Op {
             Self::Weights(_) => "weights",
             Self::Combine(_) => "combine",
             Self::Argmax => "argmax",
+            Self::Tokens => "tokens",
         }
     }
 
     pub fn elements(&self) -> &[usize] {
         match self {
-            Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax => &[],
+            Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax | Self::Tokens => &[],
             Self::Gemm(_, e) | Self::Silu(e) | Self::Mul(e) | Self::Res(e) | Self::Res1(e) | Self::QkNorm(_, e) | Self::GemmV(e) | Self::Score(_, e) | Self::Rope(_, e) | Self::State(_, e) | Self::Soft(_, e) | Self::Norm(e) | Self::Value(_, e) | Self::LmHead(e) => e,
             Self::End(_, e) | Self::Weights(e) | Self::Combine(e) => e,
         }
@@ -694,12 +708,13 @@ impl Op {
             Self::Weights(_) => Self::Weights(elements),
             Self::Combine(_) => Self::Combine(elements),
             Self::Argmax => Self::Argmax,
+            Self::Tokens => Self::Tokens,
         }
     }
 
     /// The operation has no elements: one whole row.
     pub fn whole(&self) -> bool {
-        matches!(self, Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax)
+        matches!(self, Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax | Self::Tokens)
     }
 }
 
@@ -785,6 +800,10 @@ pub struct Statement {
     pub r1_key: Cv,
     pub r0_root: Cv,
     pub r0_key: Cv,
+    /// The root and key commitment of T, the client's commitment of the sequence's token ids
+    /// (`bind.rs`); unused but by Tokens.
+    pub t_root: Cv,
+    pub t_key: Cv,
     /// The public RoPE tables of the token's position, one BF16 pattern per value of a head row;
     /// empty but for Rope.
     pub cos: Vec<u16>,
@@ -868,9 +887,11 @@ pub struct Opened {
     pub r2_top: Message,
     /// The rows `Statement::weights`.
     pub w: Option<Weights>,
-    /// R1 and R0, if the statement reads them (`Statement::flats`).
+    /// R1 and R0, if the statement reads them (`Statement::flats`); T, if it reads it
+    /// (`Statement::token_flat`).
     pub r1: Option<Flat>,
     pub r0: Option<Flat>,
+    pub t: Option<Flat>,
 }
 
 /// What an operation opens: tensors of R2 with their chunks, rows of a tensor of W, and chunks
@@ -884,6 +905,7 @@ struct Plan {
     indexed: Option<W>,
     r1: Vec<Chunk>,
     r0: Vec<Chunk>,
+    t: Vec<Chunk>,
 }
 
 impl Plan {
@@ -895,7 +917,7 @@ impl Plan {
     /// of several (`bundle.rs`).
     fn shift(&mut self, base: usize) {
         let rows = self.w.iter_mut().flat_map(|(_, rows)| rows.iter_mut().map(|(_, chunks)| chunks));
-        for chunks in self.r2.iter_mut().map(|(_, chunks)| chunks).chain(rows).chain([&mut self.r1, &mut self.r0]) {
+        for chunks in self.r2.iter_mut().map(|(_, chunks)| chunks).chain(rows).chain([&mut self.r1, &mut self.r0, &mut self.t]) {
             for c in chunks.iter_mut() {
                 let streams = c.values.iter_mut().map(|v| &mut v.1).chain(c.ranges.iter_mut().map(|r| &mut r.stream)).chain([&mut c.stream]);
                 for stream in streams {
@@ -1053,7 +1075,7 @@ impl Statement {
             Op::Soft(_, e) => (e, self.token + 1),
             Op::Norm(e) => (e, d.heads),
             Op::Value(_, e) => (e, (self.token + 1).div_ceil(norm::BLOCK)),
-            Op::Embed | Op::FinalNorm | Op::Argmax => (&[], 0),
+            Op::Embed | Op::FinalNorm | Op::Argmax | Op::Tokens => (&[], 0),
             Op::LmHead(e) => (e, d.vocab),
             Op::End(_, e) => (e, self.schedule().map_or(0, |s| splitkv::filled(&s))),
             Op::Weights(e) | Op::Combine(e) => (e, d.heads),
@@ -1107,7 +1129,7 @@ impl Statement {
     /// The operation reads or writes R1 at the token's position, or the key and value rows of
     /// positions up to it.
     fn reads_r1(&self) -> bool {
-        self.reads_kv() || self.last_res() || matches!(self.op, Op::Embed | Op::FinalNorm | Op::Argmax)
+        self.reads_kv() || self.last_res() || matches!(self.op, Op::Embed | Op::FinalNorm | Op::Argmax | Op::Tokens)
     }
 
     /// The layer an operation of none takes: layer 0's for the embedding, the last one's for
@@ -1115,7 +1137,7 @@ impl Statement {
     fn layer_ok(&self) -> bool {
         self.layer < self.dims.layers
             && match self.op {
-                Op::Embed => self.layer == 0,
+                Op::Embed | Op::Tokens => self.layer == 0,
                 Op::FinalNorm | Op::LmHead(_) | Op::Argmax => self.layer + 1 == self.dims.layers,
                 _ => true,
             }
@@ -1164,10 +1186,11 @@ impl Statement {
     pub fn check(&self) -> Result<(), Error> {
         let d = &self.dims;
         // a column of a generated batch: its R1 holds its key and value rows and its token ids,
-        // one at least per position; no cached context, no layer-0 spot check
+        // one at least per position; no cached context. A layer-0 spot check of one of its
+        // positions is a column too: the kernels of the forward that computed it
         if let Some(c) = self.column {
-            if self.ctx > 0 || self.layer0 || d.kv_rows || c.ids < self.tokens || c.rows == 0 {
-                return Err(Error::Statement(format!("a column of {} rows with {} token ids for {} positions, {} cached, layer-0 check {}, key and value rows in R2 {}", c.rows, c.ids, self.tokens, self.ctx, self.layer0, d.kv_rows)));
+            if self.ctx > 0 || d.kv_rows || c.ids < self.tokens || c.rows == 0 {
+                return Err(Error::Statement(format!("a column of {} rows with {} token ids for {} positions, {} cached, key and value rows in R2 {}", c.rows, c.ids, self.tokens, self.ctx, d.kv_rows)));
             }
             if c.kv_split.is_some() && self.schedule().is_none() {
                 return Err(Error::Statement(format!("a split-KV schedule {:?} for a row of {} keys", c.kv_split.unwrap(), self.token + 1)));
@@ -1275,6 +1298,7 @@ impl Statement {
     pub fn r2_groups(&self) -> usize {
         let d = &self.dims;
         match self.column {
+            _ if self.op == Op::Tokens => 0,
             _ if self.layer0 => L0_GROUPS.len(),
             // a column's: the split-KV tensors of every head row after the others
             Some(c) => c.r2_base(d) + if c.kv_split.is_some() { 3 * d.layers * d.heads } else { 0 },
@@ -1344,6 +1368,11 @@ impl Statement {
     fn plan(&self) -> Plan {
         let d = &self.dims;
         match &self.op {
+            Op::Tokens => {
+                // every word of R1's token section, and of T: word j as word j of each's stream
+                let words = d.flat_hidden(self.ids()) / 4;
+                Plan { r1: self::words(2 * words, bind::R1_STREAM, 1), t: self::words(2 * words, bind::T_STREAM, 1), ..Plan::default() }
+            }
             Op::Embed => {
                 // the token id's halves in R1; R2's embed received as the words the AIR hashes
                 // as the row of embed.w at the private index
@@ -1655,6 +1684,12 @@ impl Statement {
         (bytes(&plan.r1, self.ids(), self.tokens, !self.dims.kv_rows), bytes(&plan.r0, self.ctx, self.ctx, true))
     }
 
+    /// The bytes of T, the client's commitment of the token ids, if the statement opens it: R1's
+    /// token section.
+    pub fn token_flat(&self) -> Option<usize> {
+        (!self.plan().t.is_empty()).then(|| self.dims.flat_hidden(self.ids()))
+    }
+
     pub fn dummy(&self) -> Opened {
         let d = &self.dims;
         let (r1, r0) = self.flats();
@@ -1662,7 +1697,7 @@ impl Statement {
         Opened {
             r2_key: [0; 8],
             r2: self.tensors().into_iter().map(|g| Message::dummy(self.bytes(g))).collect(),
-            r2_top: Message::dummy(32 * self.r2_groups()),
+            r2_top: Message::dummy(32 * self.r2_groups().max(1)),          // Tokens: no R2, none read
             w: self.weights().map(|(w, rows)| {
                 let (n, k) = d.w_shape(w);
                 Weights {
@@ -1674,6 +1709,7 @@ impl Statement {
             }),
             r1: flat(r1),
             r0: flat(r0),
+            t: flat(self.token_flat()),
         }
     }
 
@@ -1694,17 +1730,19 @@ impl Statement {
         let at = |what: String| move |e: String| Error::Opening(format!("{part}{what}: {e}"));
         let hashes = |name: &str| format!("{part}the openings do not hash to the {name} root");
 
-        // R2: the tensors, then the token's list
+        // R2: the tensors, then the token's list (none for Tokens, which reads R1 and T only)
         if o.r2.len() != plan.r2.len() {
             return Err(Error::Opening(format!("{part}{} tensors of R2 opened, the statement reads {}", o.r2.len(), plan.r2.len())));
         }
-        let key = public.key(b, o.r2_key, self.r2_key, "R2")?;
-        let mut tensors = Vec::with_capacity(plan.r2.len());
-        for ((g, chunks), m) in plan.r2.into_iter().zip(&o.r2) {
-            tensors.push((self.r2_index(g), b.open(key, m, chunks).map_err(at(g.name(l)))?.0));
+        if self.op != Op::Tokens {
+            let key = public.key(b, o.r2_key, self.r2_key, "R2")?;
+            let mut tensors = Vec::with_capacity(plan.r2.len());
+            for ((g, chunks), m) in plan.r2.into_iter().zip(&o.r2) {
+                tensors.push((self.r2_index(g), b.open(key, m, chunks).map_err(at(g.name(l)))?.0));
+            }
+            let (root, _) = b.open(key, &o.r2_top, listed(&tensors)).map_err(at("R2's tensor digests".into()))?;
+            public.root(b, root, self.r2_root, hashes("R2"));
         }
-        let (root, _) = b.open(key, &o.r2_top, listed(&tensors)).map_err(at("R2's tensor digests".into()))?;
-        public.root(b, root, self.r2_root, hashes("R2"));
 
         // W: the rows, their tensor's list (a vector is its own digest), the model's list
         if let Some((w, rows)) = plan.w {
@@ -1735,8 +1773,8 @@ impl Statement {
             indexed = Some(key);
         }
 
-        // R1 and R0: chunks of the one message, up to its root
-        for (name, chunks, flat, root, commitment) in [("R1", plan.r1, &o.r1, self.r1_root, self.r1_key), ("R0", plan.r0, &o.r0, self.r0_root, self.r0_key)] {
+        // R1, R0 and T: chunks of the one message, up to its root
+        for (name, chunks, flat, root, commitment) in [("R1", plan.r1, &o.r1, self.r1_root, self.r1_key), ("R0", plan.r0, &o.r0, self.r0_root, self.r0_key), ("T", plan.t, &o.t, self.t_root, self.t_key)] {
             if chunks.is_empty() {
                 continue;
             }
@@ -1760,6 +1798,7 @@ impl Statement {
             Op::Rms | Op::Rms1 | Op::FinalNorm => PocAir::Rms(HiddenRmsNormAir { h: d.hidden }),
             Op::QkNorm(..) => PocAir::Rms(HiddenRmsNormAir { h: d.head_dim }),
             Op::Argmax => PocAir::Argmax(ArgmaxAir { vocab: d.vocab }),
+            Op::Tokens => PocAir::Bind(BindAir { words: d.flat_hidden(self.ids()) / 4 }),
             Op::Gemm(proj, e) if self.splits != 1 => PocAir::SplitK(SplitKAir::new(d.r2_values(proj.io().0), e.len(), self.splits).expect("a checked statement")),
             Op::Gemm(proj, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.r2_values(proj.io().0), m: 1, n: e.len() }, fp32: false }),
             Op::LmHead(e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.hidden, m: 1, n: e.len() }, fp32: false }),
@@ -1806,6 +1845,21 @@ impl Statement {
     /// The trace of the operation's AIR on the opened inputs, and whether the committed
     /// outputs are what it computes. Fails if the inputs are out of the AIR's scope.
     pub(crate) fn op_trace(&self, o: &Opened) -> Result<(RowMajorMatrix<Val>, Result<(), Error>), Error> {
+        if let PocAir::Bind(air) = self.op_air(None) {
+            // R1's words of the token section, and T's, as (first half, second half)
+            let words = |f: &Option<Flat>, name: &str| -> Result<Vec<(u16, u16)>, Error> {
+                let f = f.as_ref().ok_or_else(|| Error::Opening(format!("{name} is not opened")))?;
+                let v = span(&f.msg, 0, 2 * air.words).map_err(|e| Error::Opening(format!("{name}: {e}")))?;
+                Ok(v.chunks(2).map(|h| (h[0], h[1])).collect())
+            };
+            let (r1, t) = (words(&o.r1, "R1")?, words(&o.t, "T")?);
+            let id = |(lo, hi): (u16, u16)| u32::from(lo) | u32::from(hi) << 16;
+            let relation = match r1.iter().zip(&t).position(|(a, b)| a != b) {
+                Some(j) => Err(Error::Relation(format!("word {j} of the token ids is {} in R1, {} in T", id(r1[j]), id(t[j])))),
+                None => Ok(()),
+            };
+            return Ok((air.trace::<Val>(&r1), relation));
+        }
         let (d, l, tensors) = (&self.dims, self.layer, self.tensors());
         if o.r2.len() != tensors.len() {
             return Err(Error::Opening(format!("{} tensors of R2 opened, the statement reads {}", o.r2.len(), tensors.len())));
@@ -2298,6 +2352,8 @@ pub enum PocAir {
     /// (`argmax.rs`): a column's.
     RmsTree(RmsNormTreeAir),
     Argmax(ArgmaxAir),
+    /// The binding of the token ids to the client's commitment (`bind.rs`).
+    Bind(BindAir),
     Open(OpenAir),
 }
 
@@ -2322,6 +2378,7 @@ macro_rules! each_air {
             PocAir::CombineOut($a) => $e,
             PocAir::RmsTree($a) => $e,
             PocAir::Argmax($a) => $e,
+            PocAir::Bind($a) => $e,
             PocAir::Open($a) => $e,
         }
     };
@@ -2424,7 +2481,7 @@ pub fn shared_compressions(parts: &[Statement]) -> Result<usize, Error> {
             read("W top".into(), 32 * d.w_groups(), &mut [slot(d.w_index(l, w))].into_iter());
         }
         let (r1, r0) = st.flats();
-        for (name, bytes, chunks) in [("R1", r1, &plan.r1), ("R0", r0, &plan.r0)] {
+        for (name, bytes, chunks) in [("R1", r1, &plan.r1), ("R0", r0, &plan.r0), ("T", st.token_flat(), &plan.t)] {
             if let Some(bytes) = bytes {
                 read(name.into(), bytes, &mut chunks.iter().map(|c| c.index));
             }
