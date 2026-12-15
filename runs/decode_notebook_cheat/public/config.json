@@ -20,6 +20,7 @@
  "evasion": 0.2,
  "min_per_kind": 0,
  "verifier_seed": 7,
+ "layer0_checks": 0,
  "force_columns": [
   [
    3,

@@ -6,7 +6,11 @@
    "positions": 543,
    "token_ids": 544,
    "data_bytes": 82851840,
-   "key_commitment": "0db649647f18d9671f960f8f469066413d91d6d7770019b163c18924823af809"
+   "key_commitment": "0db649647f18d9671f960f8f469066413d91d6d7770019b163c18924823af809",
+   "tokens": {
+    "root": "1b7894eb93af702946fbf3281558a9a7babc5ac34f0336c8805b864ccec54813",
+    "key_commitment": "22e6343393ed0d69db1eee88559daf6cad108977f82cbf45f6b8b17939a45201"
+   }
   },
   {
    "root": "be722de62b82d2486644ceea30311bc42a6a7773f403945e2e202e22f1539ae9",
@@ -14,7 +18,11 @@
    "positions": 985,
    "token_ids": 986,
    "data_bytes": 150291456,
-   "key_commitment": "8e682b9d0470914b6aadf98014b150922beaa006c8c6b6c689b4e50aa523b457"
+   "key_commitment": "8e682b9d0470914b6aadf98014b150922beaa006c8c6b6c689b4e50aa523b457",
+   "tokens": {
+    "root": "3f723006c2308a58356c6945c66c04be475635e08a4722479962efac842467c9",
+    "key_commitment": "509f128fbdf1f5f436c987e149c2df3b002bdbc574862d6d0ca076da547c8d5e"
+   }
   },
   {
    "root": "ed399b8e2f6b6fc131d377c674bb0c7a5efda3ea59e1510931196993fc4ed611",
@@ -22,7 +30,11 @@
    "positions": 1402,
    "token_ids": 1403,
    "data_bytes": 213917696,
-   "key_commitment": "82cd9174ef3b240f05244ecfe5f6093eec338df88d7bbe7f01f01aec789a7446"
+   "key_commitment": "82cd9174ef3b240f05244ecfe5f6093eec338df88d7bbe7f01f01aec789a7446",
+   "tokens": {
+    "root": "bb2083d5f0e70160164e31525df1fea44f3e9a174d379d5941438931b8b8e3b8",
+    "key_commitment": "8e16ba732c0a52694e30caedea11f52d7231af817c7db7203ee681ee72a081e3"
+   }
   },
   {
    "root": "fbdc8925502c415b0ac1e0066b15aa01a67fc6286b7e935488fcb21900fa6734",
@@ -30,11 +42,15 @@
    "positions": 1874,
    "token_ids": 1875,
    "data_bytes": 285935616,
-   "key_commitment": "9d6153dec730eb6aed77e80d6956b4b2a015468d48398fa66d285af89901b334"
+   "key_commitment": "9d6153dec730eb6aed77e80d6956b4b2a015468d48398fa66d285af89901b334",
+   "tokens": {
+    "root": "7ae3fb673de072f6c54c4eaa654f5f1de881abd1954d6ff48667f089616b6830",
+    "key_commitment": "1596d65c95fb336371af069907b9a6c34bcec5ac72c3c7feef3a4db6fe74a8f6"
+   }
   }
  ],
- "generate_seconds": 1.801259248983115,
- "hash_seconds": 0.0020667839981615543,
+ "generate_seconds": 1.8288397309952416,
+ "hash_seconds": 0.0022667840048670768,
  "data_bytes": 732996608,
  "every_token_is_its_logits_argmax": false,
  "shape": {
@@ -51,5 +67,5 @@
   "root": "e939d49603b9e17d4fcbc9503c664781ad5e57e7f8015bf93b51695782a554ca",
   "key_commitment": "4b3b28d8ffb45fc52144337172a960effac5b7e026ee34e3307a2749a5faadaf"
  },
- "hash_gpu_bytes_per_second": 354655643091.8834
+ "hash_gpu_bytes_per_second": 323364116927.8423
 }

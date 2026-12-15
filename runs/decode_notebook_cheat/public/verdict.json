@@ -39,7 +39,19 @@
   "zk": 1167,
   "placeholder": 0
  },
+ "tokens_bound": [
+  true,
+  true,
+  true,
+  true
+ ],
+ "layer0_checks": [
+  0,
+  0
+ ],
+ "layer0_columns": [],
  "placeholder_by_kind": {},
+ "challenges_fresh": false,
  "rope_tables_ok": true,
  "rope_ambiguous_entries": 48,
  "shape_supported": true,
@@ -56,5 +68,5 @@
   }
  ],
  "n_failures": 1,
- "verify_seconds": 24.888396978378296
+ "verify_seconds": 26.336179733276367
 }

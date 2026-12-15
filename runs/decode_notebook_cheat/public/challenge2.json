@@ -6822,5 +6822,10 @@
   "forced": 1,
   "evasion": 0.2,
   "positions_for_detection": null
+ },
+ "randomness": {
+  "fresh": false,
+  "pinned_seed": 7,
+  "note": "challenges from a pinned verifier_seed: predictable to the prover, for a reproducible demonstration only"
  }
 }
