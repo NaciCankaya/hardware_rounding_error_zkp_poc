@@ -10,12 +10,17 @@
 mod common;
 
 use common::*;
+use p3_field::PrimeCharacteristicRing;
+use p3_lookup::Kind;
+use p3_matrix::dense::RowMajorMatrix;
 use poc_zk::argmax;
 use poc_zk::bundle::{self, Bundle};
 use poc_zk::poc::{self, Column, Dims, Error, KvSplit, Op, Opened, PocAir, Proj, QWEN3_4B, Qk, R2, Statement};
 use poc_zk::rmsnorm_tree::{self, block_width};
 use poc_zk::splitkv::{self, SPLIT_TILE};
-use poc_zk::stark::{self, HIDDEN_FRI, Val};
+use poc_zk::mask::{self, MASK, MASK_KEYS};
+use poc_zk::stark::{self, Challenge, HIDDEN_FRI, HiddenProof, Val};
+use poc_zk::table::WithTables;
 use poc_zk::rmsnorm;
 use serde::Deserialize;
 
@@ -839,4 +844,68 @@ fn small_trees_bind_the_rows() {
     }
     println!("{rejected_rows} statements of another tree rejected, {wide} of 16 rows or more");
     assert!(rejected_rows >= 8 && wide == 8);
+}
+
+
+/// The masks of the lookup terminals (`mask.rs`; `tests/mask.rs` checks them on a SiLU) on the
+/// statements only a decode column has: a split's end, the combine's weights and outputs (with
+/// MUFU.LG2's table), a split's 128-key tile of probabilities, cuBLAS's split-K, the argmax and
+/// RMSNorm under 16 rows. For each, a proof without masks publishes every AIR's own terminal,
+/// which anyone can recompute from a guess of its trace; the prover's proof and one with fresh
+/// masks publish none of them, every AIR but the mask's table looking up the mask's keys out of
+/// the height check, and the two publish other terminals.
+#[test]
+fn decode_terminals_are_masked() {
+    let last = QWEN3_4B.layers - 1;
+    let config = stark::hiding_config(HIDDEN_FRI);
+    let published = |p: &HiddenProof| -> Vec<Challenge> { p.lookup_terminals.iter().map(|t| t.expect("every AIR has lookups").0).collect() };
+    for blank in [
+        decode(Op::End(HEAD, vec![7, 6, 0])),
+        decode(Op::Weights(vec![HEAD, 0, 31])),
+        decode(Op::Combine(vec![HEAD, 0, 31])),
+        decode(Op::Soft(HEAD, vec![1860, 1792, 5])),
+        Statement { splits: 3, ..decode(Op::Gemm(Proj::Down, vec![5, 6])) },
+        at(last, Op::Argmax, POS, SPLIT),
+        with_rows(decode(Op::Rms), 8),
+    ] {
+        let op = blank.op.clone();
+        let (st, _, o) = setup_st(&blank);
+        let (airs, heights) = st.airs().unwrap();
+        let (airs, heights) = (airs.to_vec(), heights.to_vec());
+        let publics = vec![vec![]; airs.len()];
+        let (traces, _) = poc::witness(&st, &o).unwrap();
+        let bare = stark::batch_traces(&airs, traces.to_vec(), &publics, || mask::ZERO);
+        let prove = |all: Vec<RowMajorMatrix<Val>>| stark::prove_batch_traces(HIDDEN_FRI, &config, &airs, all, publics.clone());
+        let verify = |p: &HiddenProof| stark::verify_hidden_batch(HIDDEN_FRI, &config, &airs, &heights, publics.clone(), p);
+        let terminals = |p: &HiddenProof| stark::terminals(HIDDEN_FRI, &config, &airs, &heights, publics.clone(), p).unwrap();
+
+        let unmasked = prove(bare.clone());
+        verify(&unmasked).unwrap();
+        let t = terminals(&unmasked);
+        for (i, (p, trace)) in published(&unmasked).into_iter().zip(&bare).enumerate() {
+            assert_eq!(Some(p), t.of(i, trace), "{op:?}: AIR {i} without masks");
+        }
+
+        let mut seen = vec![];
+        for proof in [poc::prove(HIDDEN_FRI, &config, &st, &o).unwrap(), prove(stark::batch_traces(&airs, traces.to_vec(), &publics, mask::fresh))] {
+            verify(&proof).unwrap();
+            let t = terminals(&proof);
+            let n = t.airs.len();
+            assert!(matches!(t.airs[n - 1], WithTables::Mask(_)), "{op:?}");
+            for (i, lookups) in t.lookups.iter().enumerate() {
+                let on_mask: Vec<_> = lookups.iter().filter(|l| l.kind == Kind::Global(MASK.name().into())).collect();
+                assert_eq!(on_mask.iter().map(|l| l.elements.len()).sum::<usize>(), if i + 1 < n { MASK_KEYS } else { 1 }, "{op:?}: AIR {i}");
+                assert!(on_mask.iter().all(|l| l.count_weight == 0), "{op:?}: AIR {i}: the masks are out of the height check");
+            }
+            let ts = published(&proof);
+            for (i, (p, trace)) in ts.iter().zip(&bare).enumerate().take(n - 1) {
+                assert_ne!(Some(*p), t.of(i, trace), "{op:?}: AIR {i} with masks");
+            }
+            assert_eq!(ts.iter().copied().sum::<Challenge>(), Challenge::ZERO, "{op:?}");
+            seen.push(ts);
+        }
+        for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
+            assert_ne!(a, b, "{op:?}: AIR {i}: the same terminal in two proofs");
+        }
+    }
 }

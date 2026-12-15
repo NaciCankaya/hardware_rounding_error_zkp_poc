@@ -85,6 +85,13 @@
 //! Scope, rejected as out of scope: a lane total of 0, NaN anywhere, an FFMA, FADD or FMUL
 //! through `fma.rs` with a subnormal or infinite operand or result, an LSE that is not finite.
 //! None occurs for a real row.
+//!
+//! Zero knowledge: the heights and preprocessed schedules depend on T (the row's keys), T_max (the
+//! step's longest row) and NS, all public: the verifier derives the schedule from the batch's
+//! shape, so a sequence's proofs show the length of the batch's longest sequence, as the shape
+//! does. The traces are proven with the hiding PCS, at least `MIN_HEIGHT` rows, with no public
+//! values, and every AIR's LogUp terminal is masked (`decode_terminals_are_masked` in
+//! `tests/decode.rs`).
 
 use core::ops::Range;
 

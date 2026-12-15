@@ -57,6 +57,13 @@
 //! (`splitkv.rs`: acc is never -0). Bus: stream 0 = the outputs (the layer's H × D BF16 values,
 //! head h's row at D·h); per head row k, stream 1 + 2k = its o tensor (split s's o[d] at
 //! 2(D·s + d)), stream 2 + 2k = its weights.
+//!
+//! Zero knowledge: the heights and preprocessed schedules depend on NS and the number of splits
+//! with keys, which T, T_max and NS give, all public: the verifier derives the schedule from the
+//! batch's shape, so a sequence's proofs show the length of the batch's longest sequence, as the
+//! shape does. The traces are proven with the hiding PCS, at least `MIN_HEIGHT` rows, with no
+//! public values, and every AIR's LogUp terminal is masked (`decode_terminals_are_masked` in
+//! `tests/decode.rs`).
 
 use std::collections::HashMap;
 
