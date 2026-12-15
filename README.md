@@ -673,7 +673,7 @@ Three kinds of tests, each for another question:
   there is a witness that a cheating prover could give: one false value, every other column
   fitted to it. The test checks that it breaks this constraint and nothing else, so without the
   constraint it would pass (`zk/src/faults.rs`; the `tests` module of `state.rs`, `soft.rs`,
-  `value.rs`, `norm.rs`, `rope.rs` and `fma.rs`, and of the gadgets they share with the MLP,
+  `value.rs`, `norm.rs`, `rope.rs`, `rmsnorm.rs` and `fma.rs`, and of the gadgets they share with the MLP,
   `fp32.rs`, `bf16_add.rs`, `epilogue.rs` and `decode.rs`; `zk/tests/mufu.rs` for EX2 and RCP;
   `every_constraint_is_needed` in `zk/tests/embed.rs` for the embedding lookup, whose witnesses
   are of the whole statement, the openings with W committing what the forged trace hashes to, so
@@ -691,6 +691,7 @@ Three kinds of tests, each for another question:
   | `norm.rs` | 9 | 9 | |
   | `value.rs` | 5 | 5 | |
   | `rope.rs` | 8 | 8 | |
+  | `rmsnorm.rs` (a row) | 17 | 16 | 1: the square's NaN flag of x_j (both operands are x_j, and the multiply refuses two NaNs) |
   | `ex2.rs` | 37 | 35 | 2: the middle case is a bit; the 7 bits of n |
   | `rcp.rs` | 9 | 8 | 1: the 8 bits of the exponent |
   | `fma.rs` | 50 | 45 | 5: the three modes are bits; a cap only in its mode (two) |
@@ -711,7 +712,9 @@ Three kinds of tests, each for another question:
   constraint does not change. Their new tests name each constraint's place in `eval`, so they
   also notice the removal of an implied one. The embedding lookup's forged witnesses (the other
   tests of `zk/tests/embed.rs`) noticed 20 of its 24 removals: not j one-hot, nor the three on
-  columns nothing else reads.
+  columns nothing else reads. RMSNorm's own tests (`zk/tests/rmsnorm.rs`) noticed 1 of its 17:
+  they build every trace with the honest generator, while the witnesses in `rmsnorm.rs` forge it
+  with one lie each, every later gadget refilled.
 
   A constraint in the last column follows from the others, so no witness breaks it alone; each
   has its argument in the circuit's test, and for the multiply-add's alignment a solver checks
