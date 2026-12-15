@@ -1,4 +1,7 @@
-"""Writes poc.ipynb (kept as a script so the notebook's source is reviewable as plain text)."""
+"""Writes poc.ipynb (kept as a script so the notebook's source is reviewable as plain text).
+
+    python scripts/make_notebook.py      # then execute it (jupyter nbconvert --execute) to fill the outputs
+"""
 import json
 
 cells = []
@@ -10,11 +13,11 @@ md("""
 
 Prefill inference of Qwen3-4B on one H100 (stock HuggingFace transformers, cuBLAS, FlashAttention-2), with:
 
-1. **Round-one commitment** — for every token: last-layer hidden state, and its FlashAttention key and value rows in every layer, hashed in place on the GPU into one keyed BLAKE3 hash.
+1. **Round-one commitment** — for every token: last-layer hidden state, and its FlashAttention key and value rows in every layer, hashed on the GPU as the prefill produces them, into one keyed BLAKE3 hash. And T, the token ids under a key that only the client gets: the client checks T against its tokens, and a proof binds round one's ids to T.
 2. **First challenge** — the verifier picks tokens.
 3. **Round-two commitment** — for each challenged token, every interior value of its forward pass, cut into small *elements*.
 4. **Second challenge** — the verifier samples elements in proportion to their work.
-5. **Zero-knowledge proofs** of the sampled elements (Plonky3 STARKs, `zk/`): each shows that the element's committed output is its relation applied to its committed inputs, bit for bit as the H100 computes it, and reveals no input, output or opening. Every element kind has one, including the embedding lookup, the final norm, the LM head and the layer-0 spot checks.
+5. **Zero-knowledge proofs** of the sampled elements (Plonky3 STARKs, `zk/`): each shows that the element's committed output is its relation applied to its committed inputs, bit for bit as the H100 computes it, and reveals no input, output or opening. Every element kind has one, including the embedding lookup, the final norm, the LM head and the layer-0 spot checks; and a proof that round one's token ids are T's.
 6. **Verification** from public data only: the commitment roots and the challenges.
 
 Prover phases run as separate jobs (`poc/jobs.py`: Slurm, or local processes): the prefill and its replay on an H100, everything else, proving included, on CPUs. Verifier phases run in this kernel.
@@ -47,34 +50,50 @@ cfg = P.init(RUN,
              weighting="work",     # sample elements in proportion to: work | bits | uniform
              evasion=0.2,          # cheater's allowed chance of going undetected, for the reported bound
              min_per_kind=2,       # demo aid: also sample 2 elements of every kind
-             verifier_seed=7)
+             verifier_seed=7)      # demo aid: pinned so the run reproduces (predictable to the prover: demo only)
 cfg
 """)
 md("""
 ## 0. Weights commitment (once per model)
-Once per model, before any request: every weight row gets its own keyed BLAKE3 digest, each tensor a digest of its row digests (norm vectors: of the vector), and the model a root over the tensor digests. Every hash in this protocol is keyed BLAKE3. The root and the key commitment (the unkeyed BLAKE3 hash of the key) are public; round one records which W root was in force.
+Once per model, before any request: every weight row gets its own keyed BLAKE3 digest, each tensor a digest of its row digests (norm vectors: of the vector), and the model a root over the tensor digests. Every hash in this protocol is keyed BLAKE3. The root and the key commitment (the unkeyed BLAKE3 hash of the key) are public; round one records which W root was in force. A clone of the repository has the public root but not the prover's tree and key, which stay on the machine that made them; on another machine the prover makes its own commitment (a new key, so a new root).
 """)
 code("""
-wroot = os.path.join(config.path(cfg["weights_dir"]), "root.json")
-if not os.path.exists(wroot):
+wdir = config.path(cfg["weights_dir"])
+if not os.path.exists(os.path.join(wdir, "tree.pkl")):      # the prover's own tree and key: commit (new key, new root)
     print(jobs.submit("commit-weights", RUN, cpus=8, mem="48G", minutes=40)[-300:])
-json.load(open(wroot))
+json.load(open(os.path.join(wdir, "root.json")))
 """)
 md("""
 ## 1. Prover: prefill and round-one commitment (GPU)
-The prefill a client would get. The only addition: the job keeps references to the last-layer hidden states and to each layer's FlashAttention key/value inputs (no copies) and hashes them where they are, on the GPU, into one standard keyed BLAKE3 hash (`poc/b3gpu.py`, a bulk kernel whose BLAKE3 rounds follow Pearl Research Labs' CUDA implementation). The key is the prover's secret; its unkeyed BLAKE3 hash is published with the root. The job times the prefill with and without the commitment, and records which CUDA kernels ran, to confirm the run is inside the emulator's domain.
+The prefill a client would get. The only addition: the job hashes each layer's FlashAttention key/value inputs and the last-layer hidden states on the GPU as the prefill produces them, where they are, into one standard keyed BLAKE3 hash (`poc/b3gpu.py`, whose BLAKE3 rounds follow Pearl Research Labs' CUDA implementation). Nothing is kept for it beyond the prefill's own tensors. The key is the prover's secret; its unkeyed BLAKE3 hash is published with the root. Nothing else runs on the request: no profiler and no timing.
 """)
 code("""
 jobs.submit("serve", RUN, gpu=True, mem="96G")
 r1 = report.round1(RUN)
 """)
-md("## 2. Verifier: challenge tokens")
+md("""
+**The client's check.** Round one also publishes T: the request's token ids under a fresh key that the prover gives only the client, with the response. The client recomputes T from the tokens it sent (here from `private/client.json`, which stands for what the client got). The verifier never sees the tokens or the key; a proof in section 5 shows that round one's ids are T's, so every other proof is about the client's tokens.
+""")
+code("""
+_ = report.client(RUN)
+""")
+md("""
+**Round one's cost**, measured apart from serving (`benchmark`): the prefill with and without round one, in alternating rounds, and the hash kernels' own GPU time.
+""")
+code("""
+jobs.submit("benchmark", RUN, gpu=True, mem="96G")
+_ = report.benchmark(RUN)
+""")
+md("""
+## 2. Verifier: challenge tokens
+A real verifier draws each challenge from fresh randomness once the commitment it answers exists. This run pins `verifier_seed` so that it reproduces, which makes its challenges predictable to the prover; the challenge files and the verdict say so.
+""")
 code("""
 P.challenge1(RUN)
 """)
 md("""
 ## 3. Prover: replay and round-two commitment
-The prover reruns the same prefill (GPU) and keeps the challenged tokens' rows of every tensor. It rebuilds the round-one BLAKE3 tree on the CPU from the rerun (for openings), which must reproduce the GPU's root. FlashAttention's interior values never leave the GPU's registers, so they are recomputed with the emulator, one query row per head; every replayed head must reproduce the hardware's output bit for bit. Every interior value of a challenged token is committed in R2 (own key per token): one keyed BLAKE3 digest per tensor, and a root over the tensor digests.
+The prover reruns the same prefill (GPU) and keeps the challenged tokens' rows of every tensor. It profiles the rerun and checks that every kernel is inside the emulator's domain: kernel dispatch follows from the shapes, the libraries and the GPU model, so the rerun runs the served request's kernels, and the prover stops if they are outside. It rebuilds the round-one BLAKE3 tree on the CPU from the rerun (for openings), which must reproduce the GPU's root. FlashAttention's interior values never leave the GPU's registers, so they are recomputed with the emulator, one query row per head; every replayed head must reproduce the hardware's output bit for bit. Every interior value of a challenged token is committed in R2 (own key per token): one keyed BLAKE3 digest per tensor, and a root over the tensor digests.
 """)
 code("""
 jobs.submit("replay", RUN, gpu=True, mem="96G")
@@ -83,7 +102,7 @@ r2 = report.round2(RUN)
 """)
 md("""
 ## 4. Verifier: challenge elements
-Each element is sampled with probability proportional to its work, so a cheater gains the same per unit of risk wherever they cheat.
+Each element is sampled with probability proportional to its work, so a cheater gains the same per unit of risk wherever they cheat. This bounds the work a cheater can fake in a challenged token. It does not bound the request's total: a lie in tokens that are not challenged is never looked at, so the summary also gives how many positions a lie must reach to be caught (README, Sampling).
 """)
 code("""
 P.challenge2(RUN)
@@ -106,7 +125,7 @@ From public data only: the verifier forms the batches and bundles from its own c
 code("""
 P.verify(RUN)
 v = report.verdict(RUN)
-assert v["accepted"]
+assert v["accepted"] and v["tokens_bound"]
 """)
 md("""
 ## 7. A dishonest prover
@@ -155,7 +174,9 @@ run_all(PFX0)
 report.proving(PFX0)
 v0 = report.verdict(PFX0)
 hit = [j for j in v0["layer0_tokens"] if j < n_prefix]
-print(f"spot checks inside the replaced prefix: {hit}; chance that 30 checks hit it: {1 - ((cfg['seq_len'] - n_prefix) / cfg['seq_len']) ** 30:.1%}")
+import math                                # 30 distinct tokens: drawn without replacement
+print(f"spot checks inside the replaced prefix: {hit}; chance that 30 checks hit it: "
+      f"{1 - math.comb(cfg['seq_len'] - n_prefix, 30) / math.comb(cfg['seq_len'], 30):.1%}")
 assert v0["accepted"] == (not hit)
 """)
 md("""
@@ -198,11 +219,13 @@ if os.path.exists("runs/b3_smoke8000/public/verdict.json"):
 """)
 md("""
 ## Where the proofs are
-The circuits are in `zk/` (Rust, Plonky3 0.8.0): one AIR per operation, the BLAKE3 openings of its inputs and outputs inside the circuit, and bundles (`zk/src/bundle.rs`); `poc/zk.py` forms the statements, batches and bundles and runs `poc-zk`. Each circuit's scope (which special values it takes) is in its description; an element outside a circuit's scope gets no proof and fails verification, it never passes unchecked. Element kinds, their inputs, outputs and relations are defined in `poc/slices.py`, with `poc/placeholder.py` as the plaintext reference of the relations; the commitment formats (keyed BLAKE3 everywhere: W row → tensor → model, R2 tensor → token, R1 and R0 flat) are in `poc/b3commit.py` and `poc/blake3.py`, with R1's message layout in `poc/r1.py`.
+The circuits are in `zk/` (Rust, Plonky3 0.8.0): one AIR per operation, the BLAKE3 openings of its inputs and outputs inside the circuit, and bundles (`zk/src/bundle.rs`); `poc/zk.py` forms the statements, batches and bundles and runs `poc-zk`. Each circuit's scope (which special values it takes) is in its description; an element outside a circuit's scope gets no proof and fails verification, it never passes unchecked. Element kinds, their inputs, outputs and relations are defined in `poc/slices.py`, with `poc/placeholder.py` as the plaintext reference of the relations; the commitment formats (keyed BLAKE3 everywhere: W row → tensor → model, R2 tensor → token, R1, R0 and T flat) are in `poc/b3commit.py` and `poc/blake3.py`, with R1's message layout in `poc/r1.py`.
 """)
 
 nb = {"cells": cells, "nbformat": 4, "nbformat_minor": 5,
       "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3 (ipykernel)", "language": "python"},
                    "language_info": {"name": "python"}}}
-json.dump(nb, open("poc.ipynb", "w"), indent=1)
+for i, c in enumerate(cells):
+    c["id"] = f"cell-{i:02d}"
+json.dump(nb, open("poc.ipynb", "w"), indent=1, ensure_ascii=False)
 print("wrote poc.ipynb with", len(cells), "cells")

@@ -11988,5 +11988,10 @@
   "evasion": 0.2,
   "positions_for_detection": 277
  },
- "layer0_tokens": []
+ "layer0_tokens": [],
+ "randomness": {
+  "fresh": false,
+  "pinned_seed": 7,
+  "note": "challenges from a pinned verifier_seed: predictable to the prover, for a reproducible demonstration only"
+ }
 }

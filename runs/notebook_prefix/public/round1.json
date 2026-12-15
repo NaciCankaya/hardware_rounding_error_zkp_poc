@@ -2,9 +2,9 @@
  "root": "2b515bd5571256de2e71c57e5eed9049bf3fdd6b6e6d8cae6a5cb3085d4aa84b",
  "kernel_error_flag": 0,
  "data_bytes": 76290048,
- "serve_seconds_once": 0.5494469389959704,
- "hash_gpu_seconds": 0.0008740479983389378,
- "hash_gpu_bytes_per_second": 87283590998.41597,
+ "serve_seconds_once": 0.5794328060001135,
+ "hash_gpu_seconds": 0.0009659520164132118,
+ "hash_gpu_bytes_per_second": 78979128055.7407,
  "key_commitment": "76d1e1eedfa40933d86ef539fd63112c00f39a307099644223f897d19473febb",
  "chunks": 74502,
  "gpu": "NVIDIA H100 NVL",
@@ -13,5 +13,9 @@
  "weights": {
   "root": "2d9c9c532a994a593e220faa3649006459347421ce289a70e27ee137e29146aa",
   "key_commitment": "c1e4f15eefcf172739bf6a7f53935f327f37d3893ec61f37b0f2c43085be03b8"
+ },
+ "tokens": {
+  "root": "45fc3cfb128dabe3ceee617816b8ef0e86c60ffd8bac4fcde6f1dfd31b081d3c",
+  "key_commitment": "dc5f32d64c960dd6e338c34c2f65b61036c742e36903b6be3b8471dcd9a86d40"
  }
 }

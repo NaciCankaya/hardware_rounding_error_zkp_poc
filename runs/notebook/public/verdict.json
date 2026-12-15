@@ -67,7 +67,9 @@
   "zk": 2061,
   "placeholder": 0
  },
+ "tokens_bound": true,
  "weights_root_recorded_at_round_one": true,
+ "challenges_fresh": false,
  "layer0_checks": [
   0,
   0
@@ -77,5 +79,5 @@
  "rope_ambiguous_entries": 6,
  "failures": [],
  "n_failures": 0,
- "verify_seconds": 45.43207025527954
+ "verify_seconds": 42.370253562927246
 }
