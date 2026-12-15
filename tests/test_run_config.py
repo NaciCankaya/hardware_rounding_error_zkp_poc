@@ -37,6 +37,29 @@ def test_zk_settings_accepted(tmp_path, monkeypatch, decode):
     cfg = P.load(tmp_path, "config.json")
     assert cfg["zk_caps"] == {"gate": 16} and cfg["zk_bundle"] == {"rows": 0, "parts": 1}
 
+@pytest.mark.parametrize("decode", [False, True])
+def test_challenges_fresh_unless_pinned(tmp_path, monkeypatch, decode):
+    """Round one's challenge comes after round one, from fresh verifier randomness that the challenge file records; a
+    pinned verifier_seed gives the same challenge every time, flagged as predictable."""
+    proto, run = (DP if decode else P), str(tmp_path)
+    argv = ["poc", "init", run] + (["--decode", "--set", "prompt_tokens=[300, 200]", "--set", "new_tokens=50"]
+                                   if decode else ["--set", "seq_len=500"])
+    monkeypatch.setattr(sys, "argv", argv)
+    cli.main()
+    with pytest.raises(RuntimeError, match="round1.json"):
+        proto.challenge1(run)
+    P._dump(run, "round1.json", {})
+    drawn = [proto.challenge1(run) for _ in range(2)]
+    assert all(c["randomness"]["fresh"] for c in drawn)
+    assert drawn[0]["randomness"]["entropy"] != drawn[1]["randomness"]["entropy"]
+    picked = "columns" if decode else "tokens"
+    assert drawn[0][picked] != drawn[1][picked]
+    cfg = P.load(run, "config.json")
+    P._dump(run, "config.json", {**cfg, "verifier_seed": 7})
+    pinned = [proto.challenge1(run) for _ in range(2)]
+    assert pinned[0] == pinned[1] and pinned[0]["randomness"] == {"fresh": False, "pinned_seed": 7, "note": P.PINNED}
+
+
 @pytest.mark.parametrize("protocol,served,timing", [
     (P, {"root": "r1", "r0_root": "r0"}, {"root": "r1", "prior_request": {"root": "r0"}}),
     (DP, {"sequences": [{"root": "a"}, {"root": "b"}]}, {"roots": ["a", "b"]}),

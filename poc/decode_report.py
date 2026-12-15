@@ -3,7 +3,7 @@ import json
 import os
 
 from . import decode_protocol as DP
-from .protocol import current_benchmark
+from .protocol import PINNED, current_benchmark
 from .report import _fmt_bytes, proving, request_line  # noqa: F401  (proving: the prove job's log, the same for both protocols)
 
 
@@ -47,6 +47,8 @@ def challenge1(run):
     c = DP.load(run, "challenge1.json")
     print(f"{len(c['columns'])} of {c['population']:,} columns (positions of all sequences) challenged: "
           + ", ".join(f"sequence {b} position {i}" for b, i in c["columns"]))
+    r = c.get("randomness", {})
+    print("drawn from fresh verifier randomness" if r.get("fresh") else f"NOTE: {PINNED}")
     return c
 
 
@@ -89,6 +91,8 @@ def verdict(run):
         print(f"   {kind:<12} {n:>8} {bad:>7}")
     print(f"   RoPE tables equal the verifier's own: {v['rope_tables_ok']} ({v['rope_ambiguous_entries']} entries where "
           f"both neighbours are accepted); the request's shape inside the modelled domain: {v['shape_supported']}")
+    if not v.get("challenges_fresh"):
+        print(f"   NOTE: {PINNED}")
     for f in v["failures"][:10]:
         print(f"   FAILED column {f.get('column')} element {f.get('element')}: {f['reason']}")
     return v

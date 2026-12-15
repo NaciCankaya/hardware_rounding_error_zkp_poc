@@ -18,6 +18,7 @@ import json
 import math
 import os
 import pickle
+import secrets
 import time
 
 import numpy as np
@@ -49,7 +50,7 @@ DEFAULTS = {
                                 # same text, committed by that request's round one, "R0") it reads
     "evasion": 0.2,             # cheater's allowed chance of going undetected, for the reported bound
     "min_per_kind": 0,          # test aid: also sample this many elements of every kind
-    "verifier_seed": 1,
+    "verifier_seed": None,      # demo aid: draw the challenges from this seed (predictable), not fresh randomness
     "force_tokens": [],         # test aid: always challenge these tokens
     "force_elements": [],       # test aid: always sample these element specs (in every challenged token)
     "cheat": None,              # dishonest prover: {"layer", "module", "token", "index", "bit"}
@@ -87,6 +88,29 @@ def _dump(run, name, obj):
 def load(run, name):
     with open(os.path.join(run, "public", name)) as f:
         return json.load(f)
+
+
+PINNED = "challenges from a pinned verifier_seed: predictable to the prover, for a reproducible demonstration only"
+
+
+def challenge_randomness(run, cfg, answers):
+    """The verifier's randomness for one challenge, drawn when the challenge is: after `answers` (the prover's
+    commitment it answers, a public file) exists.  By default 128 fresh bits from the OS.  A run that sets
+    `verifier_seed` draws every challenge from that seed instead: reproducible, and predictable to a prover who reads
+    the config before committing, so a pinned seed is for demonstrations only (PINNED, in every challenge file and the
+    verdict).  Returns the entropy and the record of it the challenge file keeps."""
+    if not os.path.exists(_p(run, "public", answers)):
+        raise RuntimeError(f"a challenge answers {answers}, which does not exist yet")
+    seed = cfg.get("verifier_seed")
+    if seed is None:
+        e = secrets.randbits(128)
+        return e, {"fresh": True, "entropy": f"{e:032x}"}
+    return int(seed), {"fresh": False, "pinned_seed": int(seed), "note": PINNED}
+
+
+def challenges_fresh(run):
+    """Whether both challenges of a run came from fresh verifier randomness (runs before it was recorded: no)."""
+    return all(load(run, c).get("randomness", {}).get("fresh", False) for c in ("challenge1.json", "challenge2.json"))
 
 
 def init(run, **overrides):
@@ -596,12 +620,13 @@ def prove(run):
 # ============================================================
 def challenge1(run):
     cfg = load(run, "config.json")
-    rng = np.random.default_rng([cfg["verifier_seed"], 1])
+    entropy, randomness = challenge_randomness(run, cfg, "round1.json")
+    rng = np.random.default_rng([entropy, 1])
     forced = [int(t) for t in cfg["force_tokens"]]
     C = cfg.get("context_len", 0)
     pool = [t for t in range(C, C + cfg["seq_len"]) if t not in forced]
     extra = rng.choice(pool, size=max(0, cfg["n_tokens"] - len(forced)), replace=False).tolist()
-    return _dump(run, "challenge1.json", {"tokens": sorted(forced + [int(t) for t in extra])})
+    return _dump(run, "challenge1.json", {"tokens": sorted(forced + [int(t) for t in extra]), "randomness": randomness})
 
 
 def _token(run, cfg, t):
@@ -612,7 +637,8 @@ def _token(run, cfg, t):
 
 def challenge2(run):
     cfg = load(run, "config.json")
-    rng = np.random.default_rng([cfg["verifier_seed"], 2])
+    entropy, randomness = challenge_randomness(run, cfg, "round2.json")
+    rng = np.random.default_rng([entropy, 2])
     elements, plans = {}, {}
     for t in load(run, "challenge1.json")["tokens"]:
         tok = _token(run, cfg, t)
@@ -631,12 +657,13 @@ def challenge2(run):
             plans[str(t)]["skippable_work_if_token_challenged"] = sampling.skipped_work_bound(pl, cfg["evasion"])
     l0 = []
     if cfg.get("layer0_checks"):
-        rng0 = np.random.default_rng([cfg["verifier_seed"], 3])
+        rng0 = np.random.default_rng([entropy, 3])
         l0 = sorted(int(j) for j in rng0.choice(cfg["seq_len"], size=min(cfg["layer0_checks"], cfg["seq_len"]), replace=False))
     # across the request: a lie in fewer positions than this evades more often than `evasion`, however large it is in
     # each (sampling.request_record)
     request = sampling.request_record(cfg["seq_len"], cfg["n_tokens"], len(cfg["force_tokens"]), cfg["evasion"])
-    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request, "layer0_tokens": l0})
+    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request, "layer0_tokens": l0,
+                                          "randomness": randomness})
 
 
 def verify(run):
@@ -704,6 +731,7 @@ def verify(run):
                 failures.append({"token": j, "element": ["layer0", j], "reason": reason})
     return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind, "by_system": by_system,
                                        "weights_root_recorded_at_round_one": w_at_r1 is not None,
+                                       "challenges_fresh": challenges_fresh(run),
                                        "layer0_checks": l0, "layer0_tokens": l0_tokens,
                                        "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
                                        "failures": failures[:50], "n_failures": len(failures),

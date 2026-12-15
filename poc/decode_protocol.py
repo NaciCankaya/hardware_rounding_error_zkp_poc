@@ -43,8 +43,8 @@ from . import placeholder, sampling, zk
 from . import r1 as R1
 from . import rope as RP
 from . import slices as S
-from .protocol import (FA2Rows, _dump, _key, _p, _weights_pub, benchmark_matches, commit, element_witness,
-                       load, r2_getter, require_weights)
+from .protocol import (FA2Rows, _dump, _key, _p, _weights_pub, benchmark_matches, challenge_randomness, challenges_fresh,
+                       commit, element_witness, load, r2_getter, require_weights)
 
 DEFAULTS = {
     "model": "Qwen/Qwen3-4B",
@@ -62,7 +62,7 @@ DEFAULTS = {
     "phi_bits": 0.033,
     "evasion": 0.2,
     "min_per_kind": 0,
-    "verifier_seed": 1,
+    "verifier_seed": None,      # demo aid: draw the challenges from this seed (predictable), not fresh randomness
     "force_columns": [],        # test aid: [[b, i], ...] always challenged
     "force_elements": [],       # test aid: element specs sampled in every challenged column
     "benchmark_rounds": 9,      # benchmark (its own phase, not on the request): rounds of each timed variant
@@ -329,17 +329,20 @@ def prove(run):
 def challenge1(run):
     cfg = load(run, "config.json")
     sh = shape(cfg)
-    rng = np.random.default_rng([cfg["verifier_seed"], 1])
+    entropy, randomness = challenge_randomness(run, cfg, "round1.json")
+    rng = np.random.default_rng([entropy, 1])
     forced = [tuple(int(x) for x in c) for c in cfg["force_columns"]]
     pool = [(b, i) for b in range(sh.B) for i in range(sh.positions(b)) if (b, i) not in forced]
     pick = rng.choice(len(pool), size=max(0, cfg["n_columns"] - len(forced)), replace=False)
     cols = sorted(forced + [pool[k] for k in pick])
-    return _dump(run, "challenge1.json", {"columns": [list(c) for c in cols], "population": len(pool) + len(forced)})
+    return _dump(run, "challenge1.json", {"columns": [list(c) for c in cols], "population": len(pool) + len(forced),
+                                          "randomness": randomness})
 
 
 def challenge2(run):
     cfg = load(run, "config.json")
-    rng = np.random.default_rng([cfg["verifier_seed"], 2])
+    entropy, randomness = challenge_randomness(run, cfg, "round2.json")
+    rng = np.random.default_rng([entropy, 2])
     elements, plans = {}, {}
     for b, i in _columns(run):
         col = _column(run, cfg, b, i)
@@ -354,7 +357,7 @@ def challenge2(run):
             plans[f"{b}/{i}"]["skippable_work_if_column_challenged"] = sampling.skipped_work_bound(pl, cfg["evasion"])
     c1 = load(run, "challenge1.json")                    # across the batch (sampling.request_record)
     request = sampling.request_record(c1["population"], cfg["n_columns"], len(cfg["force_columns"]), cfg["evasion"])
-    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request})
+    return _dump(run, "challenge2.json", {"elements": elements, "plans": plans, "request": request, "randomness": randomness})
 
 
 def kernels_differ(cfg, forwards):
@@ -429,7 +432,7 @@ def verify(run):
             if not ok:
                 failures.append({"column": [b, i], "element": statement["element"], "reason": reason})
     return _dump(run, "verdict.json", {"accepted": not failures, "proofs_checked": n, "by_kind": by_kind, "by_system": by_system,
-                                       "placeholder_by_kind": placeholder_kinds,
+                                       "placeholder_by_kind": placeholder_kinds, "challenges_fresh": challenges_fresh(run),
                                        "rope_tables_ok": rope_ok, "rope_ambiguous_entries": rope_amb,
                                        "shape_supported": not why,
                                        "failures": failures[:50], "n_failures": len(failures),
