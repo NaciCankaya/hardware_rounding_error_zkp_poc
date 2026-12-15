@@ -75,8 +75,11 @@ fn split_cases() -> Vec<Statement> {
         decode(Op::Weights(vec![HEAD, 0, 31])),
         decode(Op::Combine(vec![HEAD, 0, 31])),
         decode(Op::Score(HEAD, vec![0, 1791, 1860])),
-        // the short row: its last split with keys (one tile of 19 keys), empty splits after it
-        short(Op::State(HEAD, vec![4, 3, 2])),
+        // the short row: its last split with keys (one tile of 19 keys), empty splits after it; and
+        // the first tile, whose maximum before it no exported row writes (the uniqueness check takes
+        // a message for a read if it reads such an entry on some row: without it, 2's read of 3's
+        // maximum would count as a write)
+        short(Op::State(HEAD, vec![4, 3, 2, 0])),
         short(Op::Soft(HEAD, vec![530, 512, 384, 256])),
         short(Op::Value(HEAD, vec![33, 32, 24, 16])),
         short(Op::End(HEAD, vec![2, 1, 0])),
