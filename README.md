@@ -26,12 +26,18 @@ for a batch of generated tokens.
 | | Who | Where | What |
 |---|---|---|---|
 | 0 | prover | CPU, once per model, before any request | Commit the weights (**W**: one commitment per weight row, per tensor, and for the model). The root is public from then on; round one records which W root was in force. |
-| 1 | prover | GPU | Prefill. Commit, for every token, the last-layer hidden state and its FlashAttention key and value rows in every layer (**R1**: one keyed BLAKE3 hash, computed on the GPU as the prefill produces these tensors). |
+| 1 | prover | GPU | Prefill. Commit, for every token, the last-layer hidden state and its FlashAttention key and value rows in every layer (**R1**: one keyed BLAKE3 hash, computed on the GPU as the prefill produces these tensors). Commit the token ids once more under a fresh key that only the client gets (**T**). |
 | 2 | verifier | | Challenge tokens (uniformly). |
 | 3 | prover | GPU, then CPU | Rerun the prefill, keep the challenged tokens' rows, and rebuild R1's BLAKE3 tree on the CPU (it must reproduce the root). Recompute FlashAttention's interior with the emulator. Commit every interior value of each challenged token (tree **R2**, one per token). |
 | 4 | verifier | | Challenge elements, each with probability proportional to its work; and, optionally, layer-0 spot checks on tokens drawn from the whole sequence. |
-| 5 | prover | CPU | Zero-knowledge proofs of the sampled elements, and of the elements of each layer-0 spot check (`zk/`). |
-| 6 | verifier | CPU | Check every proof against the roots of W, R1 and R2 (W: the root recorded at round one), and the RoPE tables against its own. |
+| 5 | prover | CPU | Zero-knowledge proofs of the sampled elements, of the elements of each layer-0 spot check, and that R1's token ids are T's (`zk/`). |
+| 6 | verifier | CPU | Check every proof against the roots of W, R1, R2 and T (W: the root recorded at round one), and the RoPE tables against its own. |
+
+Each challenge comes from 128 bits of fresh randomness that the verifier draws once the commitment it answers
+exists, and the challenge file records them (`protocol.challenge_randomness`). A run can pin `verifier_seed` to make
+its challenges reproducible, as the notebooks do; the prover can then compute them before committing, so the
+challenge files and the verdict mark such a run as a demonstration. The client checks T against the tokens it sent
+and received, with the key it got (`poc client`; [T](#t-the-clients-commitment-of-the-token-ids)).
 
 Why R1 holds keys and values: a token's forward pass reads the keys and values of every earlier
 token in every layer. If they were committed only after the challenge, the prover could choose them
@@ -75,11 +81,15 @@ storage a layer keeps alive, an earlier request's context included).
 |---|---|---|---|---|
 | Extra peak GPU memory, keeping the rows and hashing at the end | 73 MiB | 596 MiB | 2,328 MiB | 1,268 MiB |
 | Extra peak GPU memory, hashed as produced | 0.03 MiB | 0.2 MiB | 0.8 MiB | 0.2 MiB |
-| Time added to the prefill, keeping and hashing at the end | +4.2% | +1.1% | +0.4% | |
-| Time added to the prefill, hashed as produced | +3.8% | +0.6% | +0.6% | |
+| Time added to the prefill, keeping and hashing at the end | +3.7% | +1.6% | +0.7% | |
+| Time added to the prefill, hashed as produced | +3.7% | +0.8% | +0.3% | |
 
-Times are medians of 15 rounds (7 at 16,000 tokens) in rotating order; at 16,000 tokens they vary by
-about 0.4% between rounds.
+Times are medians of 15 rounds (7 at 16,000 tokens) in rotating order on random prompts
+(`research/round1_prefill_timing.py`). Hashing as produced takes about the same time as keeping
+the rows and hashing at the end; what it saves is the memory. At 500 tokens the figure moves by more
+than a percentage point between runs: round one adds 1.0 to 1.5 ms to a prefill of 26 to 27 ms, of
+which the hash kernels' own GPU time is 0.23 ms. The notebook's `benchmark` phase measured +5.3% on
+its own 500-token request, and +4.4% in an earlier run.
 
 Decode (`b3gpu.DecodeStream`, `poc/decode_hash.cu`) hashes each forward's last-layer output as it
 returns, every sequence with its own key, keeping 12 KiB per sequence plus 32 bytes for every 128 KiB
@@ -123,6 +133,21 @@ Every BLAKE3 tree over data the prover stores keeps only the levels from 8 chunk
 checks that truncated trees give the same roots and paths as full ones). FlashAttention's
 interior values are not stored: the prover recomputes a (layer, head) row with the emulator when an
 opened element needs it (`FA2Rows`). Roots, openings and the challenge granularity are unchanged by either.
+
+### T: the client's commitment of the token ids
+
+R1 is keyed with the prover's key, so from R1's root a client cannot tell whether the token ids every proof is
+about are the ones it sent and received. Round one therefore also publishes T for each sequence (`poc/tokens.py`):
+the bytes of R1's token section (the ids as uint32, zero-padded to whole chunks) under a fresh key that the prover
+gives only that sequence's client, with the response. The client recomputes T's root from its tokens and the key
+(`poc client`). The verifier sees neither. It checks a zero-knowledge proof that R1's token section is T's, word for
+word (`zk/src/bind.rs`): one column of words, each sent on the bus as word j of R1 and of T, whose openings receive
+every word once. It is proven for every sequence, not sampled: one proof of about 300 BLAKE3 compressions for
+2,000 ids, about a second. In a batch, each client gets only its own key.
+
+Without T, the hidden-prefix prover ([Results](#results-h100-measured)) could also commit honestly, with the ids it
+computed: every check would pass, and the client could not tell. With T, round one's ids must be the client's, and
+the layer-0 spot checks then catch the rows computed from other ids.
 
 ## Elements
 
@@ -652,7 +677,8 @@ Three kinds of tests, each for another question:
   `fp32.rs`, `bf16_add.rs`, `epilogue.rs` and `decode.rs`; `zk/tests/mufu.rs` for EX2 and RCP;
   `every_constraint_is_needed` in `zk/tests/embed.rs` for the embedding lookup, whose witnesses
   are of the whole statement, the openings with W committing what the forged trace hashes to, so
-  that every bus balances too but where named). Some of
+  that every bus balances too but where named; for decode, the `tests` module of `splitkv.rs`,
+  `combine.rs`, `lg2.rs`, `splitk.rs` and `argmax.rs`). Some of
   these are real attacks: a sign "bit" of 1/2 hides a score from the running maximum, a flag of
   1/2 makes any sum cancel to zero, an exponent of -5 with the sign bit passes 2^124 off as tiny;
   a pick of the lookup's digest at another entry of its chunk than the token id's opens another
@@ -674,6 +700,11 @@ Three kinds of tests, each for another question:
   | `epilogue.rs` | 7 | 7 | |
   | `decode.rs` | 13 | 13 | 1: the accumulator's inf flag is a bit |
   | `embed.rs` (the embedding lookup) | 24 | 24 | none; but j one-hot also follows from the bus of the row's digest (received once) with the bits of j and h, and 3 fix columns nothing else reads (bits of c and e past the tree's levels, of V − 1 − i past its width) |
+  | Decode: `splitkv.rs`, a split's end | 21 | 21 | |
+  | Decode: `combine.rs`, the weights; the outputs | 27; 4 | 26; 4 | 1: the start's sign bit (a sign of 0 would start the maximum at the NaN 0x7FFFFFFF, which the FMAs refuse) |
+  | Decode: `lg2.rs` | 15 | 15 | |
+  | Decode: `splitk.rs` | 8 | 8 | |
+  | Decode: `argmax.rs` | 13 | 13 | |
 
   For the four shared gadgets the tests the MLP came with noticed 9 of 61, 4 of 37, 0 of 7 and 0
   of 4 (of the first 4 tried) removals: they compare results with the reference, which a missing
@@ -686,10 +717,18 @@ Three kinds of tests, each for another question:
   has its argument in the circuit's test, and for the multiply-add's alignment a solver checks
   it (`research/fma_alignment_check.py`: over every exponent distance the constraints fix the
   mode, the caps and the shift, and 11 of the 17 are needed for that).
+
+  The bind statement (`bind.rs`, the token ids against T) has no constraint, only its bus messages.
+  `rmsnorm_tree.rs` has none of its own: its AIR is `rmsnorm.rs`'s with another preprocessed
+  schedule. RMSNorm has no witness per constraint yet: of `rmsnorm.rs`'s 17 row constraints,
+  removed one at a time, only one removal makes a test fail (`rmsnorm.rs`'s tests and the tree's
+  together), since those tests compare outputs and reject wrong ones. For RMSNorm, the uniqueness
+  check below is what shows the constraints complete.
 - **Do the pieces fit?** Tampered openings, statements the proof is not for, masks of the
   terminals that do not balance, and the package's cheat and tamper sets through the real
   prover and verifier (`zk/tests/poc.rs`, `zk/tests/bundle.rs`, `zk/tests/mask.rs`,
-  `tests/test_zk_mlp.py`).
+  `tests/test_zk_mlp.py`); for decode's statements and the binding of the token ids,
+  `zk/tests/decode.rs` and `zk/tests/bind.rs`, with the masks of their terminals.
 
 ### Are the constraints complete? One output per input
 
@@ -726,7 +765,7 @@ test of the forged witness.
 | `bf16_add.rs` | 642 | all (before the fix: all but 4) |
 | `epilogue.rs` | 298 | all |
 | `decode.rs`: FP32 operand, accumulator | 300, 259 | all |
-| `fma.rs` | 423 | all |
+| `fma.rs` | 424 | all |
 | `ex2.rs`, `rcp.rs` | 419, 406 | all |
 | SiLU, product, the two residual adds (`PointAir`) | 4 each | all |
 | RoPE of q and of k (`rope.rs`) | 4, 4 | all |
@@ -735,7 +774,10 @@ test of the forged witness.
 | state, soft, norm, value (`state.rs`, `soft.rs`, `norm.rs`, `value.rs`) | 9, 7, 7, 7 | all |
 | Decode: MUFU.LG2 (`lg2.rs`) | 414 | all |
 | Decode: split-K GEMM, `o_proj` in 2 chains and `down_proj` in 3 (`splitk.rs`) | 16, 22 | all |
-| Decode: split-KV state, soft, value at 128-key tiles; a split's end; the combine's weights and output (`splitkv.rs`, `combine.rs`) | 7, 6, 6, 8, 13, 8 | all but one soft row (below) |
+| Decode: split-KV state, soft, value at 128-key tiles; a split's end; the combine's weights and output (`splitkv.rs`, `combine.rs`) | 7, 6, 6, 8, 13, 8 | all (one soft row with longer solver queries, below) |
+| Decode: a column's split-KV statements as `zk/tests/decode.rs` builds them (state, soft, value, a split's end, the combine's weights and output, the scores), of a long and a short row | 9, 8, 8, 7, 11, 7, 7; 9, 6, 6, 7, 10, 6 | all |
+| Decode: RMSNorm under 16 rows, by its reduction tree (`rmsnorm_tree.rs`): a layer's norms at 64, 128, 256 and 512 threads, the final norm, k's norm; the tree's own tests at 512 and 64 | 15, 15, 14, 13, 15, 5; 13, 15 | all |
+| Decode: the next token (`argmax.rs`): a column of 4 and of 7,404 rows; the maximum last, a NaN, ties, all zeros | 6, 6; 6, 6, 6, 6 | all |
 
 A gadget's rows are all the rows of its `export` test. An operation's rows are one of every
 *kind* of row of its test statement (`--kinds 1`): a kind is a setting of the selectors of the
@@ -743,11 +785,25 @@ preprocessed schedule, the row's own and those of the row before (a chain's firs
 inside, its last, RMSNorm's tail row with MUFU.RSQ, padding). That is 3,735 rows of gadgets and
 158 rows of operations. No row returned another output, and none was left without a verdict.
 
-The decode circuits add 414 rows of a gadget and 86 rows of operations. No row returned another output. One row got
-no verdict in 2¼ hours: the soft circuit's row for a tile with a single key. That key's score is its own maximum,
-so the exponent's fused multiply-add, score × c − RN(score × c), cancels down to the rounding error. The solver
-could not even confirm the honest outputs there. The fused multiply-add's own check includes this cancellation
-(an addend equal to minus the rounded product), and all its rows are fixed.
+The decode circuits add 414 rows of a gadget and 328 rows of operations. No row returned another output. One row
+needs more time per solver query than the default 120 s: the soft circuit's row for a tile with a single key. That
+key's score is its own maximum, so the exponent's fused multiply-add, score × c − RN(score × c), cancels down to the
+product's rounding error (here −1.03 · 10⁻⁸). With queries of up to an hour (`--timeout 3600`) the row is unique,
+in 29 minutes. Split along that multiply-add it is fixed in about a minute, a second proof of the same:
+
+1. the row's inputs fix the multiply-add's operands (`--ask` of their columns: fixed, 49 s);
+2. on these operands the multiply-add's output is unique (the gadget's own export, which has this row's triple: 9 s);
+3. that output is EX2's input, whose sign, exponent and mantissa columns it fixes (they are a bit, 8 bits and 23
+   bits, range-checked, so the number they make is below 2^32 and decomposes one way);
+4. with those columns given (`--pin`), the row's outputs are fixed (1 s).
+
+The multiply-add's constraints in the soft row are the gadget's own (the same `fma::eval`), so the four steps prove
+the row's outputs fixed by its inputs.
+
+One fix to an export: in the short row's state statement every read of the tile before's maximum read a tile the
+export also writes, so the check, which tells a read by an entry that no exported row writes, took that read for a
+write, and asked of the row that it fix a value it only reads. The statement now also has the row's first tile,
+which reads a maximum no exported row writes; with that, all its rows are fixed.
 
 Most rows need no search: the values follow one from another (a constraint with one unknown, a
 lookup with a known key, a number's digits). Where they do not, the check pins intermediate
@@ -784,7 +840,7 @@ The runs in this section and in [Scaling up](#scaling-up-measured) were made in 
 (SXM), before every element had a zero-knowledge proof and before round one was hashed as the prefill produces it.
 Their verdicts and the emulator's matches stand; their proving and verifying times are the plaintext reference's,
 and their round-one costs are the earlier path's. Current figures: `poc.ipynb` on an H100 NVL (all 2,061 sampled
-elements of the honest run proven in zero knowledge; round one +4.4% of the 500-token prefill) and, for round one,
+elements of the honest run proven in zero knowledge; round one +5.3% of the 500-token prefill) and, for round one,
 [Commitments](#commitments).
 
 Runs `runs/b3_smoke500`, `runs/b3_smoke500_cheat` and `runs/b3_smoke8000`. Serving-path times are
@@ -938,7 +994,10 @@ The checks behind each are in [`research/decode/`](research/decode/README.md). T
 
 `poc/decode_protocol.py` runs the two rounds for a batch of B prompts. They are left-padded to one length and run
 through HF's greedy `generate` for N new tokens each, with end-of-sequence stopping off, so every token is the argmax
-of its logits. The batch's shape (the prompt lengths and N) is public.
+of its logits. The batch's shape (the prompt lengths and N) is public by design: the kernels follow from it
+(FlashAttention's splits, cuBLAS's split-K), and so do the statements the verifier builds. A sequence's proofs
+therefore show what the shape shows, among it the length of the batch's longest sequence, which sets FlashAttention's
+split ranges.
 
 - **Elements.** An element belongs to a *column*: one position of one sequence. That is a prompt position in the
   batch's prefill forward, or a generated token's position in its decode step (`poc/decode_column.py`).
@@ -955,12 +1014,15 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
   and every layer's keys and values. Each forward hashes the last layer's output on the GPU. Once all token ids
   are known, the GPU finishes the separate trees together, reading keys and values in place from HF's cache.
   CUDA events time the hash kernels. The `benchmark` phase separately compares plain and committed generation.
+  Each sequence also gets its T ([above](#t-the-clients-commitment-of-the-token-ids)), whose key only its client
+  receives.
 - **The replay** reruns the same generate under the profiler. The kernels it ran must be those the shape implies;
   otherwise the request is outside the emulator's model and the prover stops. Kernel dispatch is a function of the
   shapes, the libraries and the GPU model, so the replay runs the served request's kernels.
-- **Challenges.** Round one's challenge picks columns uniformly among all positions of all sequences. Round two's
-  picks elements per column, with the prefill demo's per-token budget and work weighting. The LM head's outputs and
-  the argmax are elements like any other.
+- **Challenges.** Round one's challenge picks columns uniformly among all positions of all sequences, and the
+  positions of the layer-0 spot checks (`layer0_checks`, off by default) among the same. Round two's picks elements
+  per column, with the prefill demo's per-token budget and work weighting. The LM head's outputs and the argmax are
+  elements like any other. Both come from fresh verifier randomness ([Protocol](#protocol)).
 - **Proofs.** Every element has a zero-knowledge proof, as a prefill token's does. A column's statements carry what
   its forward computes: the row count, the token ids, whether the LM head ran, FlashAttention's split schedule, and
   each GEMM's split-K from the table. Decode adds circuits for:
@@ -969,9 +1031,13 @@ of its logits. The batch's shape (the prompt lengths and N) is public.
     with MUFU.LG2 in `lg2.rs`);
   - the next token's argmax (`argmax.rs`);
   - RMSNorm's reduction tree below 16 rows (`rmsnorm_tree.rs`).
+
+  A layer-0 spot check of a position is its column's elements of layer 0 that compute its key and value rows from
+  its token id, as prefill's, with the kernels of the forward that computed it, and with the check's own commitment
+  in R2's place. Every sequence's token ids are proven to be its T's (`bind.rs`).
 - **The verifier** checks that the request's shape is inside what the emulator and the circuits model (Qwen3-4B on
   the H100 NVL, 1 to 256 sequences). It builds every statement from the roots and the batch's shape, and checks every
-  proof and the RoPE tables. It reads no kernel report: that would only be the prover's own claim, and the circuits
+  proof (the binding of every sequence's ids included) and the RoPE tables. It reads no kernel report: that would only be the prover's own claim, and the circuits
   bind the arithmetic. The split-K table covers 1 to 256 rows; between 257 and 512 rows no projection splits K
   (`research/decode/splitk_rows.py`, which also reproduces the table), and prefill's runs from 385 rows show none.
 
@@ -1016,14 +1082,23 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
 
 The runs above used the plaintext reference proofs. `decode.ipynb` runs the same batch with zero-knowledge proofs
 (`runs/decode_notebook`). Its four challenged columns are three prompt positions and the decode step with eight
-splits and split-K.
+splits and split-K. Two test aids make the demo cover every circuit: `force_columns: [[3, 1860]]` always challenges
+that decode step, and `min_per_kind: 2` adds draws until every kind of element has two (plain sampling at this
+budget would leave rare kinds out). The wrong-token run forces its argmax element into the sample
+(`force_elements`). A real verifier sets none of these.
 - **Honest prover: accepted.** All 4,081 sampled elements were proven in zero knowledge, every kind included, none by
-  the plaintext reference. That took 276 proofs (one per bundle) of 922,512 BLAKE3 compressions, 4.1 GB in all, and
-  3 minutes end to end on 64 cores. Verifying took 90 s. Round one added 0.35% to generate (the `benchmark`
-  phase, apart from serving).
+  the plaintext reference. So were three layer-0 spot checks (positions 1,057 of sequence 2, 565 and 1,753 of
+  sequence 3, all in the batch's prefill forward) and the binding of every sequence's token ids to its client's T;
+  every client's own check of T held. That took 475 proofs (one per bundle) of 1,474,446 BLAKE3 compressions, 6.4 GB
+  in all, and 6 minutes end to end on 64 cores. Verifying took 146 s. Round one added 0.35% to generate (the
+  `benchmark` phase, apart from serving).
 - **The wrong-token prover: rejected.** Its argmax element could not be proven; its other 1,166 elements were.
-  Without forcing, a single wrong token is caught with probability 3.2 × 10⁻⁵ per run: 0.083% that its column is
-  challenged, times 3.9% that the argmax is then sampled.
+  Without forcing, this wrong token is caught with probability 3.2 × 10⁻⁵ per run: 0.083% that its column is
+  challenged (4 of 4,804 columns), times 3.9% that the argmax is then sampled. A prover that also raises the wrong
+  token's logit above the maximum makes the argmax true; its one false element is then an LM-head output (2,560
+  multiply-accumulates), sampled with 0.065%, so it is caught with 5.5 × 10⁻⁷ per run. The protocol samples the
+  LM head like any other part of the column for now (`research/decode/protocol_proposal.md`, decided 2026-12-12,
+  with the costs of checking it harder).
 
 Not built yet: end-of-sequence stopping and sampled (non-greedy) tokens.
 
@@ -1101,8 +1176,17 @@ their licences, are listed in `THIRD_PARTY_NOTICES.md`.
   split-K). The replay checks the kernels it ran.
 - RoPE's cos/sin tables are produced on the GPU and checked against the verifier's own (above); at
   about 1e-4 of the entries either BF16 neighbour is accepted.
-- Layer-0 spot checks are off by default (`layer0_checks: 0`); each one is 3,082 elements in 65
-  proofs (above), and needs the key and value rows in round one.
+- Layer-0 spot checks are off by default (`layer0_checks: 0`), in both protocols; each one is 3,082
+  elements in 65 proofs (above; about 3.5 minutes on 96 cores), and needs the key and value rows in
+  round one.
+- Challenges come from fresh verifier randomness unless a run pins `verifier_seed`. The notebooks pin
+  it so that they reproduce; their challenges are predictable, and their verdicts say so.
+- Decode's round one, as built here: a sequence's root exists only once `generate` has returned, so a
+  server that streams tokens would send them before committing to anything; it would have to finish
+  each sequence's tree as the sequence ends, or commit as it streams. The keys and values are read
+  from HF's final cache, not at the step that used them. The cache keeps each row as written: the
+  replay's emulated attention, from those rows, gives the GPU's output of the step at every challenged
+  head row.
 - FlashAttention's interior values are emulator values, validated through the output match.
 - R1 is hashed on the GPU. W and R2 are hashed on the CPU with BLAKE3 compiled by numba (about
   0.5 GB/s on 10 cores; `blake3.FAST = False` switches to the numpy / pure-Python reference, which
