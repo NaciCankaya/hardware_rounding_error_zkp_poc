@@ -965,7 +965,7 @@ mod tests {
         // a sign of 2 for the maximum before an s-row, which takes a candidate of 1 unit (prev,
         // v and cur are read on e-rows only: harmless by itself)
         let mut t = honest.clone();
-        claim(row(&mut t, L + 1), [two, zero, zero], [zero, one, zero], one);
+        let _ = claim(row(&mut t, L + 1), [two, zero, zero], [zero, one, zero], one);
         hit.insert(breaks(&air, &t).one_constraint(L + 1));
         // the halves of a weight: another value
         let s = L + 2;
