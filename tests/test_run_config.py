@@ -27,6 +27,16 @@ def test_unused_overrides_are_errors(tmp_path, monkeypatch, phase, setting):
     assert not (tmp_path / "public" / "config.json").exists()
 
 
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_zk_settings_accepted(tmp_path, monkeypatch, decode):
+    """zk_caps and zk_bundle have no default but are settings of both protocols (poc/zk.py)."""
+    argv = ["poc", "init", str(tmp_path), "--set", 'zk_caps={"gate": 16}', "--set", 'zk_bundle={"rows": 0, "parts": 1}']
+    monkeypatch.setattr(sys, "argv", argv + (["--decode"] if decode else []))
+    cli.main()
+    cfg = P.load(tmp_path, "config.json")
+    assert cfg["zk_caps"] == {"gate": 16} and cfg["zk_bundle"] == {"rows": 0, "parts": 1}
+
 @pytest.mark.parametrize("protocol,served,timing", [
     (P, {"root": "r1", "r0_root": "r0"}, {"root": "r1", "prior_request": {"root": "r0"}}),
     (DP, {"sequences": [{"root": "a"}, {"root": "b"}]}, {"roots": ["a", "b"]}),

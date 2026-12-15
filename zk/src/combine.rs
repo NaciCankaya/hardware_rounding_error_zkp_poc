@@ -789,10 +789,11 @@ mod tests {
         /// The LSEs (the e-rows' candidates and the FMAs' operands).
         lse: Option<[f32; 4]>,
         /// The comparison: the e-rows' (candidate fields, take), from the start or from a row
-        /// with its own maximum before it; another low half of the maximum after a row.
+        /// with its own maximum before it; another value of one field (sign, low half, high
+        /// half) of the maximum after a row, which the rows after it take as theirs.
         takes: Option<Vec<([Val; 3], Val)>>,
         restart: Option<(usize, [Val; 3])>,
-        cur_lo: Option<(usize, Val)>,
+        cur_set: Option<(usize, usize, Val)>,
         /// The max column on every row, or from a row on; logsum on every row, or before a row.
         max: Option<u32>,
         max_from: Option<(usize, u32)>,
@@ -817,9 +818,9 @@ mod tests {
         for (i, &(v, take)) in rows.iter().enumerate() {
             let prev = c.restart.filter(|x| x.0 == i).map_or(cur, |x| x.1);
             cur = claim(row(t, i), prev, v, take);
-            if let Some((_, lo)) = c.cur_lo.filter(|x| x.0 == i) {
-                row(t, i).cur.lo[0] = lo;
-                cur[1] = lo;
+            if let Some((_, field, x)) = c.cur_set.filter(|x| x.0 == i) {
+                cur[field] = x;
+                set(&mut row(t, i).cur, cur);
             }
         }
         let max = c.max.unwrap_or(bits_of(cur));
@@ -906,15 +907,25 @@ mod tests {
         for start in [0xFFFF_1234u32, 0xFFFE_FFFF] {
             cheat(0, Claim { restart: Some((0, fields(start))), ..Claim::default() });
         }
-        // the second row from another maximum than the first row's: one unit more
+        // the second row from another maximum than the first row's: one unit more; its sign
+        // flipped (-1.0); one less in its high half (0x3F7F0000). Each still below 3.0, which the
+        // second row takes
         cheat(0, Claim { restart: Some((1, fields(b(1.0) + 1))), ..Claim::default() });
+        cheat(0, Claim { restart: Some((1, fields(b(-1.0)))), ..Claim::default() });
+        cheat(0, Claim { restart: Some((1, fields(0x3F7F_0000))), ..Claim::default() });
         // take = 2 on 1.5 after 1.0: the maximum after it is 2·1.5 - 1.0 in every field, 2.0
         let lse = [1.0, 1.5, -2.0, 2.5];
         cheat(1, Claim { lse: Some(lse), takes: Some(vec![(fields_of(1.0), one), (fields_of(1.5), two), (fields_of(-2.0), zero), (fields_of(2.5), one)]), ..Claim::default() });
         // a candidate that is not taken, 6 units below the maximum, becomes the maximum after
         // its row all the same (its low half; the other fields are equal)
         let near = [f32::from_bits(0x4040_0009), f32::from_bits(0x4040_0003), -2.0, 2.5];
-        cheat(1, Claim { lse: Some(near), cur_lo: Some((1, f(3))), ..Claim::default() });
+        cheat(1, Claim { lse: Some(near), cur_set: Some((1, 1, f(3))), ..Claim::default() });
+        // 3.0, taken, becomes -3.0 after its row: -2.0 and 2.5 are then taken, and the maximum
+        // is 2.5 (the weights fitted to it)
+        let all = vec![(fields_of(1.0), one), (fields_of(3.0), one), (fields_of(-2.0), one), (fields_of(2.5), one)];
+        cheat(1, Claim { takes: Some(all), cur_set: Some((1, 0, one)), ..Claim::default() });
+        // or 3.0 with one less in its high half: the maximum is then 0x403F0000, below 3.0
+        cheat(1, Claim { cur_set: Some((1, 2, f(0x403F))), ..Claim::default() });
         // the max column another value than the maximum after the last e-row
         cheat(3, Claim { max: Some(b(2.75)), ..Claim::default() });
         // max from the s-rows on, logsum on the e-rows: another value (unused there)
@@ -944,6 +955,11 @@ mod tests {
         cheat(3, Claim { add: Some((3, (0, b(1.0)))), ..Claim::default() });
         // LG2 of another value than 1.0 off the l-row (its result goes nowhere)
         cheat(2, Claim { lg2: Some((2, b(2.0))), ..Claim::default() });
+        // a sign of 2 for the maximum before an s-row, which takes a candidate of 1 unit (prev,
+        // v and cur are read on e-rows only: harmless by itself)
+        let mut t = honest.clone();
+        claim(row(&mut t, L + 1), [two, zero, zero], [zero, one, zero], one);
+        hit.insert(breaks(&air, &t).one_constraint(L + 1));
         // the halves of a weight: another value
         let s = L + 2;
         let mut t = honest.clone();
@@ -974,10 +990,11 @@ mod tests {
         breaks(&air, &tried(&Claim { takes: Some(rows), ..Claim::default() })).one_range_check(2, 1);
         let _ = PAD;
 
-        // 21 constraints, each broken alone by a witness above, and 5 range checks. Implied:
-        // the start's sign bit (from the sign 0 the maximum would start at the NaN 0x7FFFFFFF,
-        // above every candidate, and stay there: the FMAs that read it take no NaN).
-        assert_eq!(hit.len(), 21, "{hit:?}");
+        // 26 of the 28 constraints, each broken alone by a witness above, and 5 range checks.
+        // Implied: the start's sign bit (from the sign 0 the maximum would start at the NaN
+        // 0x7FFFFFFF, above every candidate, and stay there: the FMAs that read it take no NaN);
+        // cur's sign bit is a bit (it is prev's or v's, both bits, as take is a bit).
+        assert_eq!(hit.len(), 26, "{hit:?}");
     }
 
     // ------------------------------------------------------------ the outputs

@@ -36,7 +36,7 @@ def main():
     a = ap.parse_args()
     if a.set and a.phase not in ("init", "all"):
         ap.error("--set requires init or all. Other phases use the saved configuration")
-    allowed = DP.DEFAULTS.keys() if a.decode else P.DEFAULTS.keys() | {"dims"}
+    allowed = (DP.DEFAULTS.keys() if a.decode else P.DEFAULTS.keys() | {"dims"}) | P.OPTIONAL
     over = {}
     for kv in a.set:
         try:

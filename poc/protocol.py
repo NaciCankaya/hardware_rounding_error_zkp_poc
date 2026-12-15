@@ -59,6 +59,8 @@ DEFAULTS = {
                                 # history, the declared text's run for prefix positions, the hidden run otherwise
     "layer0_checks": 0,         # verifier: layer-0 spot checks on tokens drawn from the whole sequence (poc/layer0.py)
 }
+# Settings with no default, for either protocol: poc/zk.py reads them when a run sets them.
+OPTIONAL = {"zk_caps", "zk_bundle"}
 MIN_SEQ = 385                   # below this FA2 uses split-KV kernels on H100 (32 heads), outside the emulator
 
 

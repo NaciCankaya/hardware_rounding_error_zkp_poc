@@ -569,8 +569,11 @@ mod tests {
         // the last add on other operands than the two sums before it (l0 + l2 = 1.5, l1 + l3 = 0)
         cheat(0, Claim { total: Some((b(2.0), 0)), ..Claim::default() });
         cheat(0, Claim { total: Some((b(1.5), b(2.0))), ..Claim::default() });
-        // a sum for a lane without keys
+        // a sum for a lane without keys, in each of lanes 1, 2 and 3 (load-bearing: a split of one
+        // tile of at most 4 keys has keys in lane 0 only)
         cheat(0, Claim { lanes: Some([b(1.5), b(4.0), 0, 0]), ..Claim::default() });
+        cheat(0, Claim { lanes: Some([b(1.5), 0, b(4.0), 0]), ..Claim::default() });
+        cheat(0, Claim { lanes: Some([b(1.5), 0, 0, b(4.0)]), ..Claim::default() });
         // the reciprocal of another value than the total; another inv than the reciprocal;
         // another inv from the third row on; another factor than inv on one row
         cheat(0, Claim { rcp: Some(b(3.0)), ..Claim::default() });
@@ -586,6 +589,12 @@ mod tests {
         let lx = (f32::from_bits(lg) * f32::from_bits(LN2)).to_bits();
         cheat(0, Claim { ffma: Some((b(MAX[0]), b(0.25), lx)), ..Claim::default() });
         cheat(0, Claim { ffma: Some((b(MAX[0]), SCALE, b(0.5))), ..Claim::default() });
+        // a sum in lane 0 off the first row (on a first row it always has keys), its total refitted
+        let mut t = honest();
+        let r = row(&mut t, A + 1);
+        let s02 = fp32::fill_add(&mut r.sum02, b(1.0), 0).unwrap();
+        fp32::fill_add(&mut r.total, s02, 0).unwrap();
+        hit.insert(breaks(&air, &t).one_constraint(A + 1));
         // a max off the first row (its FFMA idles on another value: harmless by itself)
         let mut t = honest();
         fma::fill(&mut row(&mut t, A + 1).lse, b(1.0), 0, 0).unwrap();
@@ -627,7 +636,7 @@ mod tests {
             hit.insert(breaks(&air, &t).one_constraint(r));
         }
 
-        // 17 constraints, each broken alone by a witness above, and 4 range checks
-        assert_eq!(hit.len(), 17, "{hit:?}");
+        // 20 constraints, each broken alone by a witness above, and 4 range checks
+        assert_eq!(hit.len(), 20, "{hit:?}");
     }
 }
