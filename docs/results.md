@@ -20,12 +20,30 @@ prompts, decode on passages of `data/moby_dick.txt` of 520 to 3,600 tokens per p
 | 20,000 tokens, keeping its cache for a later request | 998.3 ms | 1,001.1 ms (+2.8 ms, +0.3%) | 3.05 GB | 4.04 ms |
 | 2,000 new tokens on that 20,000-token cache | 166.2 ms | 166.9 ms (+0.7 ms, +0.4%) | 305 MB | 1.24 ms |
 | 32,000 tokens in one forward | 1,985 ms | 1,990 ms (+4.5 ms, +0.23%) | 4.88 GB | 5.62 ms |
-| 32,000 tokens in 4 chunks of 8,000 | 2,095 ms | 2,102 ms (+7.3 ms, +0.35%) | 4.88 GB | 7.71 ms |
+| 32,000 tokens in 4 chunks of 8,000 | 2,095 ms | 2,102 ms (+7.2 ms, +0.35%) | 4.88 GB | 7.71 ms |
 | 32,000 tokens in 8 chunks of 4,000 | 2,192 ms | 2,204 ms (+11.2 ms, +0.51%) | 4.88 GB | 10.43 ms |
-| Decode: 4 prompts (7,900 tokens), 24 new tokens each | 1.34 s | 1.35 s (+0.48%) | 1.2 GB | 2.4 ms |
-| Decode: 4 prompts, 256 new tokens each | 11.01 s | 11.07 s (+0.48%) | 1.4 GB | 15.9 ms |
-| Decode: 64 prompts (126,500 tokens), 24 new tokens each | 9.30 s | 9.31 s (+0.13%) | 19.5 GB | 15.6 ms |
-| Decode: 64 prompts, 256 new tokens each | 37.56 s | 37.65 s (+0.24%) | 21.8 GB | 22.2 ms |
+| Generate: 4 prompts (7,900 tokens), 24 new tokens each | 1.34 s | 1.35 s (+0.48%) | 1.2 GB | 2.4 ms |
+| Generate: 4 prompts, 256 new tokens each | 11.01 s | 11.07 s (+0.48%) | 1.4 GB | 15.9 ms |
+| Generate: 64 prompts (126,500 tokens), 24 new tokens each | 9.30 s | 9.31 s (+0.13%) | 19.5 GB | 15.6 ms |
+| Generate: 64 prompts, 256 new tokens each |
+
+The generate rows include the prompts' prefill. **Decode steps alone**
+(`research/decode/decode_only_timing.py`): each batch generated with all its new tokens and with 2,
+plain and with round one, in rotating order; in each round the difference between the two lengths
+is the decode steps alone, plain and with round one. Medians of 21 rounds (11 for the last row), the
+served roots checked against the reference path at both lengths. The data are the generated
+positions' rows.
+
+| Decode steps | Plain | With round one | Round-one data | Per step: plain, added |
+|---|---|---|---|---|
+| 22 steps of 4 sequences after 7,900 prompt tokens | 907.4 ms | 911.3 ms (+3.8 ms, +0.42%) | 13.4 MB | 41.2 ms, 0.17 ms |
+| 254 steps of 4 sequences | 10.51 s | 10.54 s (+31 ms, +0.29%) | 155 MB | 41.4 ms, 0.12 ms |
+| 22 steps of 64 sequences after 126,500 prompt tokens | 2.570 s | 2.590 s (+20 ms, +0.78%) | 215 MB | 116.8 ms, 0.92 ms |
+| 254 steps of 64 sequences | 30.76 s | 30.85 s (+84 ms, +0.27%) | 2.48 GB | 121.1 ms, 0.33 ms |
+
+The 4-sequence rows ran on a second H100 NVL of the same node. The 22 steps of 64 sequences gave
++20, +21 and +28 ms in three runs on two GPUs; the table has the run on the GPU of the other
+64-sequence row. Their added time per step is higher than over 254 steps; why was not examined. 37.56 s | 37.65 s (+0.24%) | 21.8 GB | 22.2 ms |
 
 Beyond its kernels, round one costs CPU time per request and per launch, about 1 ms at 500 tokens,
 which is why short requests show the largest share. Serving engines prefill a long request in chunks
@@ -43,9 +61,14 @@ batched forward for decode only. `research/vllm_overhead/` estimates round one i
 prefills in chunks of up to 16,384 tokens per forward alongside up to 256 concurrent requests: from
 vLLM's measured times and the hash kernels' measured speed, round one would take 0.4–0.5% of a whole
 batch's time for Qwen3-4B, 0.1% for Qwen3-32B on one GPU and 0.12–0.15% on two. The estimate counts
-GPU time only, about 30 µs per launch, and no integration is built. On HF, round one also costs about
-0.9 ms of CPU time per 500-token prefill beyond its kernels; vLLM prefills 512 tokens of Qwen3-4B in
-13 ms, so an integration that paid that time on the critical path would add about 7% there.
+GPU time only, about 30 µs per launch. On HF, round one also costs about 0.9 ms of CPU time per 500-token
+prefill beyond its kernels; vLLM prefills 512 tokens of Qwen3-4B in 13 ms, so an integration that paid
+that time on the critical path would add about 7% there. A separate vLLM worker that commits every
+token's keys, values and hidden output at each step measured it in serving: Qwen3-32B FP8 on one
+H100 NVL, chunked prefill at 8,192 tokens per step, 64 and 48 concurrent requests. Committing the tokens
+it computed took 0.21% of prefill's serving time and 0.42–0.46% of decode's, its CPU work included
+(0.25 ms per prefill step, 0.07 ms per decode step); [`research/vllm_overhead/`](../research/vllm_overhead/README.md#measured-inside-a-vllm-worker)
+has the figures.
 
 Until these measurements the `benchmark` phase and decode's timing ran the serving path with CUDA
 events around every hash launch inside the timed rounds. The events cost 0.2 ms at 500 tokens and
