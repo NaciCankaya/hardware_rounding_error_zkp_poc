@@ -1,4 +1,4 @@
-"""Round one's time on the prefill, the README's table (Commitments): a plain prefill against the prefill with round
+"""Round one's time on the prefill, the table in docs/commitments.md (R1): a plain prefill against the prefill with round
 one hashed two ways, every key and value row kept and hashed after the forward (the earlier path), and hashed as the
 prefill produces them (gpu.commit_round1, the serving path).  Random prompts of 500, 4,096 and 16,000 tokens of
 Qwen3-4B; medians of rounds in rotating order (gpu.interleaved), after one warm-up call each.  The protocol's own

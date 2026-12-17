@@ -5,8 +5,8 @@ of section 7 are built (based on the MLP's proofs, PR #2); section 9 says what s
 what is left. The circuits are still to be reviewed. Since then the elements around the layers
 (the last layer's `res 2`, `final_norm`, `lm_head`, `embed` at a private row) and the layer-0 spot
 checks are proven too, and the four elements that read the key and value rows also where R2 holds
-them (`r1_kv: false`): no element is left on the placeholder (README, "Around the layers" and
-"Layer-0 spot checks in zero knowledge").
+them (`r1_kv: false`): no element is left on the placeholder (`docs/zero-knowledge-proofs.md`, "Around the layers"
+and "Layer-0 spot checks in zero knowledge").
 
 ## 1. Goal and statement
 

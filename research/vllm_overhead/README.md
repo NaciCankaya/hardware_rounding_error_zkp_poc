@@ -16,7 +16,7 @@ engine's time. This folder estimates that share for vLLM, for Qwen3-4B and Qwen3
 - **Measured: the hash kernels' speed** (`hash_speed.py`, Qwen3-4B's decode hashing in `poc/decode_hash.cu`):
   - the final pass over token ids, keys and values ran at 1.29 to 1.42 TB/s;
   - the small kernel per generated token took 16.4 to 18.6 µs;
-  - a launch costs about 30 µs (main README, round one).
+  - a launch costs about 30 µs ([`docs/commitments.md`](../../docs/commitments.md), R1).
 - **Estimated: the hash time for each batch** (`estimate.py`), from the slowest of those numbers. Round one keeps
   its current layout and is hashed as Qwen3-4B's decode does it: the prompt's hidden rows when its forward ends,
   one small kernel per generated token, and a final pass over the token ids and every layer's keys and values.
@@ -71,7 +71,8 @@ most of it. This was not tried.
 ## What the estimate assumes
 
 - **The hash kernels run in line on the serving GPU and add no CPU work**, as they would inside vLLM's CUDA graphs.
-  In the PoC's HuggingFace measurements, most of round one's added time was CPU work on each step (main README).
+  In the PoC's HuggingFace measurements, most of round one's added time was CPU work on each step
+  ([`docs/results.md`](../../docs/results.md#round-ones-cost-per-request)).
 - **Qwen3-32B hashes at Qwen3-4B's rate per byte**, and its per-token kernel takes the same time. BLAKE3's work is
   per byte, and that kernel is bound by latency. The decode kernel itself is written for Qwen3-4B only.
 - **Not built:** reading vLLM's paged key/value cache, hash state per request as requests join and leave the batch,

@@ -52,7 +52,7 @@ the argmax are elements like any other. The analysis that led to it:
 The argmax proof is dense, but it only binds the token to the committed logits. A prover that wants to emit another
 token corrupts one LM-head output: it either raises the wanted logit or lowers the true maximum. That is "one wrong
 output in the column". With work-weighted sampling, each LM-head element is drawn with probability
-≈ 2,302 · 2,560 / (MACs per token) ≈ 0.15% for Qwen3-4B at short context. The README's table already has this case
+≈ 2,302 · 2,560 / (MACs per token) ≈ 0.15% for Qwen3-4B at short context. The table in `docs/elements-and-sampling.md` already has this case
 ("one wrong BF16 output in every token").
 
 | Option | Catches a changed token, per challenged column | Extra proving per challenged column |
@@ -80,6 +80,6 @@ is built.
    
    The ZK side needs the split-K and argmax gadgets. The RMSNorm gadget handles ≥ 16 rows as it is.
 2. Batch ≤ 16: split-KV and combine, with LG2. The main loop is verified (0 of 35,840); the split end and the combine
-   wait on the LG2 table. The ZK RMSNorm gadget needs the tree PyTorch uses below 16 rows (README "Rejected" 3);
+   wait on the LG2 table. The ZK RMSNorm gadget needs the tree PyTorch uses below 16 rows (`docs/zero-knowledge-proofs.md`, "Rejected" 3);
    the emulator already has it (`compute_block_shape`).
 3. Unequal lengths (padding, the varlen path), after the decode-checks agent's survey.

@@ -12,7 +12,7 @@ them; one of them also hashes the hidden rows: that one's time is counted.
 
 Constants: the slowest of each measured on an H100 NVL with research/vllm_overhead/hash_speed.py (13 Dec 2026;
 batches of 4 x 1,851, 64 x 2,000 and 256 x 500 prompt tokens): the final pass ran at 1.29, 1.42 and 1.40 TB/s and the
-per-token kernel took 16.4, 16.8 and 18.6 us.  FIXED: a launch's own cost (README, round one: about 30 us).
+per-token kernel took 16.4, 16.8 and 18.6 us.  FIXED: a launch's own cost (docs/commitments.md, R1: about 30 us).
 Assumed, not measured: Qwen3-32B's layout hashes at the same rate per byte (BLAKE3's work is per byte; the decode
 kernel is written for Qwen3-4B only), and its per-token kernel (10 KiB per sequence instead of 5) takes the same
 time (it is bound by latency, not size).  The kernels run in line on the serving GPU and add no CPU work (as inside

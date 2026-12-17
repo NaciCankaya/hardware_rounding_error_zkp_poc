@@ -102,7 +102,7 @@ r2 = report.round2(RUN)
 """)
 md("""
 ## 4. Verifier: challenge elements
-Each element is sampled with probability proportional to its work, so a cheater gains the same per unit of risk wherever they cheat. This bounds the work a cheater can fake in a challenged token. It does not bound the request's total: a lie in tokens that are not challenged is never looked at, so the summary also gives how many positions a lie must reach to be caught (README, Sampling).
+Each element is sampled with probability proportional to its work, so a cheater gains the same per unit of risk wherever they cheat. This bounds the work a cheater can fake in a challenged token. It does not bound the request's total: a lie in tokens that are not challenged is never looked at, so the summary also gives how many positions a lie must reach to be caught (docs/elements-and-sampling.md, Sampling).
 """)
 code("""
 P.challenge2(RUN)

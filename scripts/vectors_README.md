@@ -6,7 +6,7 @@ the proof's private witness, the decoded input and output values, and the verdic
 must reach. The package is standalone: the reference code, every lookup table the emulator needs,
 and the public outputs of the source runs are included (some of this duplicates earlier bundles).
 
-The protocol, the commitments and the element kinds are described in `code/README.md`; this file
+The protocol, the commitments and the element kinds are described in `code/README.md` and `code/docs/`; this file
 describes the package. Code: `code/` (`code/SNAPSHOT.txt` names the repository commit).
 
 ## Contents
@@ -89,7 +89,7 @@ eight little-endian words), or `null` where the node has no sibling and is carri
 ## Elements
 
 Inputs, output and relation of every kind are in `code/poc/slices.py` (`Token.inputs`,
-`Token.output`, `Token.compute`); `code/README.md` has a table. The emulator primitives they use are
+`Token.output`, `Token.compute`); `code/docs/elements-and-sampling.md` has a table. The emulator primitives they use are
 in `code/poc/emu.py` and `code/emulator/`: the tensor-core dot product (`E.dot`, H100 MMA K-walk),
 PyTorch's reduction tree (`E.tree_sum`), MUFU.RSQ / EX2 / RCP, and the SiLU table.
 
