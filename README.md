@@ -54,9 +54,10 @@ then.
   test). A hidden prompt prefix of 46 of 500 tokens is rejected by 30 layer-0 spot checks, nothing forced (caught
   with probability 95%), and accepted without them. Without the key and value rows in round one, a prover that
   shows each challenged token its own history is accepted: that is why R1 commits them.
-- **Round one is cheap.** On one H100 NVL with HF transformers: +4.2% at 500 tokens, +0.5% at 16,000, and +0.13% to
-  +0.48% of a batched `generate`. Estimated for vLLM, GPU time only and with no integration built: 0.1% to 0.5% of
-  a batch's time.
+- **Round one is cheap.** On one H100 NVL with HF transformers: +4.2% at 500 tokens, +0.5% at 16,000, +0.13% to
+  +0.48% of a batched `generate`, and +0.27% to +0.78% of its decode steps alone. Estimated for vLLM, GPU time only
+  and with no integration built: 0.1% to 0.5% of a batch's time. A separate vLLM worker that commits every token
+  measured 0.21% of prefill's and 0.42–0.46% of decode's serving time (Qwen3-32B FP8, 48–64 concurrent requests).
 - **Proving cost.** Qwen3-32B: 2.0–2.6 core-hours per challenged token for a bound of 0.1% of its work at 90%
   confidence. Proofs have 128 bits proven security.
 
