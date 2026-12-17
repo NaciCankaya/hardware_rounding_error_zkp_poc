@@ -73,8 +73,9 @@ def chunk_cvs(kw, msg, base_flags, first_chunk=0, total_chunks=None, batch=1 << 
         buf = np.zeros(nch * CHUNK, np.uint8)
         buf[:L] = msg
         clen = np.minimum(CHUNK, L - np.arange(nch, dtype=np.int64) * CHUNK)
-        return _chunk_cvs_nb(np.asarray(kw, np.uint32), buf.view("<u4").reshape(nch, 256), clen, first_chunk, total,
-                             base_flags)
+        with _threads(nch):
+            return _chunk_cvs_nb(np.asarray(kw, np.uint32), buf.view("<u4").reshape(nch, 256), clen, first_chunk, total,
+                                 base_flags)
     out = []
     for c0 in range(0, nch, batch):
         c1 = min(nch, c0 + batch)
@@ -106,8 +107,9 @@ def parent(kw, left, right, base_flags, root):
     """Parent chaining values: left, right [8, n] -> [8, n]."""
     n = left.shape[1]
     if _nb is not None and FAST:
-        return _parents_nb(np.asarray(kw, np.uint32), np.ascontiguousarray(left, np.uint32),
-                           np.ascontiguousarray(right, np.uint32), base_flags | PARENT | (ROOT if root else 0))
+        with _threads(n):
+            return _parents_nb(np.asarray(kw, np.uint32), np.ascontiguousarray(left, np.uint32),
+                               np.ascontiguousarray(right, np.uint32), base_flags | PARENT | (ROOT if root else 0))
     return compress(np.repeat(kw[:, None], n, axis=1), np.concatenate([left, right], axis=0), 0, 64,
                     base_flags | PARENT | (ROOT if root else 0))
 
@@ -291,6 +293,29 @@ else:
     import os as _os
     _nb.set_num_threads(max(1, min(_nb.config.NUMBA_NUM_THREADS, len(_os.sched_getaffinity(0)))))
 
+
+# Work below this many chunks (or parents, or the rows' chunks of hash_many) runs on the calling thread: a parallel
+# call wakes every thread of the pool, which costs up to milliseconds with many cores (6 ms for the 32-byte key
+# commitment, 12 ms for a 2-chunk tree, and 6 ms for 79 chunks on 160 cores), more than one thread takes for a few
+# hundred chunks (about 15 us a chunk).
+SERIAL_BELOW = 256
+
+
+class _threads:
+    """numba's threads for `units` of work: one below SERIAL_BELOW, else the pool (set_num_threads is per thread)."""
+
+    def __init__(self, units):
+        self.serial = units < SERIAL_BELOW
+
+    def __enter__(self):
+        if self.serial:
+            self.n = _nb.get_num_threads()
+            _nb.set_num_threads(1)
+
+    def __exit__(self, *exc):
+        if self.serial:
+            _nb.set_num_threads(self.n)
+
 if _nb is not None:
     _SCHED = np.zeros((7, 16), np.int64)
     _s = list(range(16))
@@ -450,7 +475,8 @@ def hash_many(rows, key=None):
         nch = max(1, -(-L // CHUNK))
         buf = np.zeros((n, nch * CHUNK), np.uint8)
         buf[:, :L] = rows
-        w = _hash_many_nb(key_words(key).astype(np.uint32), buf.view("<u4"), L, _base_flags(key))
+        with _threads(n * nch):
+            w = _hash_many_nb(key_words(key).astype(np.uint32), buf.view("<u4"), L, _base_flags(key))
         return np.ascontiguousarray(w.astype("<u4")).view(np.uint8).reshape(n, 32)
     return np.stack([np.frombuffer(bytes.fromhex(blake3(r, key)), np.uint8) for r in rows]) if n else np.zeros((0, 32), np.uint8)
 
