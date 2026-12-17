@@ -723,10 +723,7 @@ Three kinds of tests, each for another question:
 
   The bind statement (`bind.rs`, the token ids against T) has no constraint, only its bus messages.
   `rmsnorm_tree.rs` has none of its own: its AIR is `rmsnorm.rs`'s with another preprocessed
-  schedule. RMSNorm has no witness per constraint yet: of `rmsnorm.rs`'s 17 row constraints,
-  removed one at a time, only one removal makes a test fail (`rmsnorm.rs`'s tests and the tree's
-  together), since those tests compare outputs and reject wrong ones. For RMSNorm, the uniqueness
-  check below is what shows the constraints complete.
+  schedule, so the witnesses of `rmsnorm.rs`'s row (the table above) are those of its constraints.
 - **Do the pieces fit?** Tampered openings, statements the proof is not for, masks of the
   terminals that do not balance, and the package's cheat and tamper sets through the real
   prover and verifier (`zk/tests/poc.rs`, `zk/tests/bundle.rs`, `zk/tests/mask.rs`,
