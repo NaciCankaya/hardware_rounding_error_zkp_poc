@@ -88,8 +88,8 @@ Times are medians of 15 rounds (7 at 16,000 tokens) in rotating order on random 
 (`research/round1_prefill_timing.py`). Hashing as produced takes about the same time as keeping
 the rows and hashing at the end; what it saves is the memory. At 500 tokens the figure moves by more
 than a percentage point between runs: round one adds 1.0 to 1.5 ms to a prefill of 26 to 27 ms, of
-which the hash kernels' own GPU time is 0.23 ms. The notebook's `benchmark` phase measured +5.3% on
-its own 500-token request, and +4.4% in an earlier run.
+which the hash kernels' own GPU time is 0.23 ms. Per request on the serving path, decode included:
+the table below.
 
 Decode (`b3gpu.DecodeStream`, `poc/decode_hash.cu`) hashes each forward's last-layer output as it
 returns, every sequence with its own key, keeping 12 KiB per sequence plus 32 bytes for every 128 KiB
@@ -105,6 +105,53 @@ request's context, with the hidden-prefix prover's patch, with device-checked ke
 `research/round1_stream_check.py`. Both streams' kernels pass compute-sanitizer's memory, race,
 barrier and initialisation checks: `scripts/bringup_b3gpu.sh` runs the self-tests under all four
 tools, and `tests/test_b3gpu.py` runs them at full speed.
+
+**Round one's cost per request.** The serving path as served against the plain prefill or generate,
+on one H100 NVL (17 December 2026), Qwen3-4B with HF transformers and FlashAttention, one request or
+batch at a time. Medians of 15 rounds (prefill) and 9 (decode) in rotating order; prefill on random
+prompts, decode on passages of `data/moby_dick.txt` of 520 to 3,600 tokens per prompt
+(`research/round1_table.py`, with `--chunked` for the 32,000-token request;
+`research/decode/round1_timing.py`; results in `research/round1_results/`).
+
+| Request | Plain | With round one | Round-one data | Hash kernels alone |
+|---|---|---|---|---|
+| 500 tokens | 26.60 ms | 27.71 ms (+1.1 ms, +4.2%) | 76 MB | 0.22 ms |
+| 8,000 tokens | 295.3 ms | 297.7 ms (+2.4 ms, +0.8%) | 1.22 GB | 1.73 ms |
+| 16,000 tokens | 718.8 ms | 722.2 ms (+3.4 ms, +0.5%) | 2.44 GB | 3.42 ms |
+| 20,000 tokens, keeping its cache for a later request | 998.3 ms | 1,001.1 ms (+2.8 ms, +0.3%) | 3.05 GB | 4.04 ms |
+| 2,000 new tokens on that 20,000-token cache | 166.2 ms | 166.9 ms (+0.7 ms, +0.4%) | 305 MB | 1.24 ms |
+| 32,000 tokens in one forward | 1,985 ms | 1,990 ms (+4.5 ms, +0.23%) | 4.88 GB | 5.62 ms |
+| 32,000 tokens in 4 chunks of 8,000 | 2,095 ms | 2,102 ms (+7.3 ms, +0.35%) | 4.88 GB | 7.71 ms |
+| 32,000 tokens in 8 chunks of 4,000 | 2,192 ms | 2,204 ms (+11.2 ms, +0.51%) | 4.88 GB | 10.43 ms |
+| Decode: 4 prompts (7,900 tokens), 24 new tokens each | 1.34 s | 1.35 s (+0.48%) | 1.2 GB | 2.4 ms |
+| Decode: 4 prompts, 256 new tokens each | 11.01 s | 11.07 s (+0.48%) | 1.4 GB | 15.9 ms |
+| Decode: 64 prompts (126,500 tokens), 24 new tokens each | 9.30 s | 9.31 s (+0.13%) | 19.5 GB | 15.6 ms |
+| Decode: 64 prompts, 256 new tokens each | 37.56 s | 37.65 s (+0.24%) | 21.8 GB | 22.2 ms |
+
+Beyond its kernels, round one costs CPU time per request and per launch, about 1 ms at 500 tokens,
+which is why short requests show the largest share. Serving engines prefill a long request in chunks
+of a few thousand tokens; each chunk here reads the cache of those before it and commits its own
+positions as its forward produces them, one root per chunk, as the 2,000 new tokens on a cache do. A
+chunk adds about 1.4 ms, so 4,000-token chunks cost +0.5% where the request in one forward costs
++0.23%. At 8,000 tokens the added time moved between 1.3
+and 2.4 ms (+0.45% to +0.8%) across runs that day. Serving also computes T on the CPU, 0.07 ms at 500
+tokens to 1.1 ms at 20,000, outside these times. The November figures in
+[Results](#results-h100-measured) come from an H100 SXM, whose prefill is about a quarter faster at
+8,000 and 16,000 tokens, and from the earlier path.
+
+Concurrent requests' prefill chunks in one forward are not measured: the PoC captures round one in a
+batched forward for decode only. `research/vllm_overhead/` estimates round one in vLLM 0.28.1, which
+prefills in chunks of up to 16,384 tokens per forward alongside up to 256 concurrent requests: from
+vLLM's measured times and the hash kernels' measured speed, round one would take 0.4–0.5% of a whole
+batch's time for Qwen3-4B, 0.1% for Qwen3-32B on one GPU and 0.12–0.15% on two. The estimate counts
+GPU time only, about 30 µs per launch, and no integration is built. On HF, round one also costs about
+0.9 ms of CPU time per 500-token prefill beyond its kernels; vLLM prefills 512 tokens of Qwen3-4B in
+13 ms, so an integration that paid that time on the critical path would add about 7% there.
+
+Until these measurements the `benchmark` phase and decode's timing ran the serving path with CUDA
+events around every hash launch inside the timed rounds. The events cost 0.2 ms at 500 tokens and
+0.8 ms at 8,000, and 0.2 percentage points of decode's generate; the notebook's +5.3% includes them.
+Both now time the path as served and take the kernels' time from separate runs.
 
 **W: three levels, built once per model before any request** (`poc/weights.py`, `b3commit.HierTree`):
 
@@ -840,7 +887,7 @@ The runs in this section and in [Scaling up](#scaling-up-measured) were made in 
 (SXM), before every element had a zero-knowledge proof and before round one was hashed as the prefill produces it.
 Their verdicts and the emulator's matches stand; their proving and verifying times are the plaintext reference's,
 and their round-one costs are the earlier path's. Current figures: `poc.ipynb` on an H100 NVL (all 2,061 sampled
-elements of the honest run proven in zero knowledge; round one +5.3% of the 500-token prefill) and, for round one,
+elements of the honest run proven in zero knowledge; round one +4.2% of a 500-token prefill, [Commitments](#commitments)) and, for round one,
 [Commitments](#commitments).
 
 Runs `runs/b3_smoke500`, `runs/b3_smoke500_cheat` and `runs/b3_smoke8000`. Serving-path times are
@@ -1064,19 +1111,21 @@ Measured at batch 4, with prompts of 520, 962, 1,379 and 1,851 tokens and 24 new
   position. When that column was challenged, its argmax element failed. The element was forced into the sample for
   this test (`force_elements`).
 - **Round one's cost while serving** (`research/decode/round1_timing.py`; medians of 9 rounds in rotating order on
-  an otherwise idle node; the hash kernels timed with CUDA events, those that run during generate included):
+  an otherwise idle node, 17 December; the hash kernels timed with CUDA events in separate runs, those that run
+  during generate included):
 
-  | Batch | Prompt tokens in all | New tokens | generate | Round one adds | Before (rows gathered after generate) | Round-one data | Hash kernels |
+  | Batch | Prompt tokens in all | New tokens | generate | Round one adds | Before (rows gathered after generate; 13 December) | Round-one data | Hash kernels |
   |---|---|---|---|---|---|---|---|
-  | 4 | 7,900 | 24 | 1.33 s | 0.69% | 0.75% | 1.2 GB | 2.2 ms |
-  | 4 | 7,900 | 256 | 10.9 s | 0.54% | 0.72% | 1.4 GB | 14 ms |
-  | 64 | 126,500 | 24 | 9.30 s | 0.26% | 1.35% | 19.5 GB | 15 ms |
-  | 64 | 126,500 | 256 | 37.3 s | 0.29% | 0.74% | 21.8 GB | 22 ms |
+  | 4 | 7,900 | 24 | 1.34 s | 0.48% | 0.75% | 1.2 GB | 2.4 ms |
+  | 4 | 7,900 | 256 | 11.0 s | 0.48% | 0.72% | 1.4 GB | 15.9 ms |
+  | 64 | 126,500 | 24 | 9.30 s | 0.13% | 1.35% | 19.5 GB | 15.6 ms |
+  | 64 | 126,500 | 256 | 37.6 s | 0.24% | 0.74% | 21.8 GB | 22.2 ms |
 
-  The hash kernels take 0.06–0.17% of generate. The rest is CPU work on each step: the hooks, including the argmax
-  check that serving runs on every token (not in the earlier figures). It is sensitive to load: with a proving job
-  on the same CPU socket, the second row measured +1.7%. Every sequence's root was the same in every round.
-  (Prefill's round one: [Commitments](#commitments).)
+  The hash kernels take 0.06–0.18% of generate. The rest is CPU work on each step: the hooks, including the argmax
+  check that serving runs on every token. It is sensitive to load: with a proving job on the same CPU socket, the
+  second row measured +1.7% (13 December). The earlier column was timed with CUDA events inside the timed rounds,
+  which add about 0.2 percentage points. Every sequence's root was the same in every round. (Prefill's round one:
+  [Commitments](#commitments).)
 - **Commit2 time:** each challenged column's round two takes 2–34 s on 96 cores (the split-KV column is the slow
   one).
 

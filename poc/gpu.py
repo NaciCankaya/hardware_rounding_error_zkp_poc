@@ -93,10 +93,11 @@ def tokenize(tok, text_file, offset, seq_len):
     return ids.to("cuda")
 
 
-def forward(model, ids, past=None, keep_cache=False):
+def forward(model, ids, past=None, keep_cache=False, grow=False):
     """One prefill.  past: a KV cache of earlier tokens (DynamicCache); the new tokens attend to it, and
-    the cache is cropped back afterwards so it can be reused.  keep_cache (no past): return this prefill's
-    cache, for a later request that reads it."""
+    the cache is cropped back afterwards so it can be reused, or keeps the new rows (grow: the next chunk
+    of a request prefilled in chunks).  keep_cache (no past): return this prefill's cache, for a later
+    request or chunk that reads it."""
     kept = None
     with torch.no_grad():
         if past is None:
@@ -105,7 +106,8 @@ def forward(model, ids, past=None, keep_cache=False):
         else:
             C = past.get_seq_length()
             model(ids, past_key_values=past, use_cache=True)
-            past.crop(C)
+            if not grow:
+                past.crop(C)
     torch.cuda.synchronize()
     return kept
 
@@ -246,13 +248,14 @@ def r1_dims(model):
 
 
 def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden_patch=None, past=None, kv_from=0,
-                  stats=None, keep_cache=None):
+                  stats=None, keep_cache=None, grow=False):
     """The serving path: one prefill hashing the round-one message as it is produced (R1Stream).  kv=False: the
     variant without key/value rows in round one.  hidden_patch: a dishonest prover's edit of the committed hidden
     states (a function of the GPU tensor).  past: KV cache of a context committed by an earlier request; kv_from: first
     position whose key/value rows this request commits.  stats: a dict that gets the hash kernels' GPU time, summed
     over their launches (CUDA events around each).  keep_cache: a dict that gets this prefill's KV cache ("past"), as
-    a server keeps it for a later request.  Returns (root hex, kernel error flag, message bytes)."""
+    a server keeps it for a later request.  grow: past keeps this prefill's rows (`forward`), for the next chunk of a
+    request prefilled in chunks.  Returns (root hex, kernel error flag, message bytes)."""
     from . import r1 as R1
     cids = ids if commit_ids is None else commit_ids
     M = ids.shape[-1]
@@ -269,7 +272,7 @@ def commit_round1(model, ids, key, check=False, commit_ids=None, kv=True, hidden
     h = model.model.layers[-1].register_forward_hook(last_out)
     capture_token = _CAP.set(cap)
     try:
-        kept = forward(model, ids, past, keep_cache=keep_cache is not None)
+        kept = forward(model, ids, past, keep_cache=keep_cache is not None, grow=grow)
     finally:
         h.remove()
         _CAP.reset(capture_token)
@@ -311,8 +314,9 @@ def last_hidden(model, ids, past=None):
 def time_round1(model, ids, key, n=15, hash_repeats=5, commit_ids=None, kv=True, hidden_patch=None, past=None,
                 kv_from=0, keep_cache=False):
     """Serving-path timings, interleaved in rotating order (n rounds; medians reported): plain prefill and prefill +
-    round one end to end.  The hash kernels' own GPU time (CUDA events around each launch, summed) from hash_repeats
-    more committed prefills.  Also checks the device-checked kernels give the same root."""
+    round one end to end, as served (commit_round1 without CUDA events, which would time themselves too).  The hash
+    kernels' own GPU time (CUDA events around each launch, summed) from hash_repeats more committed prefills.  Also
+    checks the device-checked kernels give the same root."""
     kw = dict(commit_ids=commit_ids, kv=kv, hidden_patch=hidden_patch, past=past, kv_from=kv_from)
     root_chk, err, nbytes = commit_round1(model, ids, key, check=True, keep_cache={} if keep_cache else None, **kw)
     roots = []
@@ -324,8 +328,14 @@ def time_round1(model, ids, key, n=15, hash_repeats=5, commit_ids=None, kv=True,
         roots.append(rec["root"])
         return rec["hash_gpu_seconds"]
 
+    def served():
+        nonlocal err
+        root, e, _ = commit_round1(model, ids, key, keep_cache={} if keep_cache else None, **kw)
+        err |= e
+        roots.append(root)
+
     ts = sorted(request() for _ in range(hash_repeats))
-    fns = {"plain": lambda: forward(model, ids, past, keep_cache=keep_cache), "serve": request}
+    fns = {"plain": lambda: forward(model, ids, past, keep_cache=keep_cache), "serve": served}
     times = interleaved(fns, n)
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
     root = roots[0]

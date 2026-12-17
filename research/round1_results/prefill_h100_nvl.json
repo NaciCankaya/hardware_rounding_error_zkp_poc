@@ -1,0 +1,80 @@
+{
+ "gpu": "NVIDIA H100 NVL",
+ "rows": [
+  {
+   "root": "22e9f8f8d7e062439f39b6e55cd7582f7d61a9aaa3e305750d6ae7e945d5128b",
+   "kernel_error_flag": 0,
+   "bounds_checked_kernel_same_root": true,
+   "repeat_roots_identical": true,
+   "data_bytes": 76290048,
+   "forward_seconds": 0.026598660042509437,
+   "serve_seconds": 0.027705101994797587,
+   "timing_rounds": 15,
+   "hash_gpu_seconds_median": 0.0002208000011742115,
+   "hash_gpu_seconds_min": 0.00021785599924623966,
+   "hash_gpu_bytes_per_second": 345516519901.6781,
+   "request": "500 tokens",
+   "T_seconds": 6.601097993552685e-05
+  },
+  {
+   "root": "1a609586152b90b4ea7bbdc9e05c7b2a2de6b196cc7a9910415836cfe0b9683a",
+   "kernel_error_flag": 0,
+   "bounds_checked_kernel_same_root": true,
+   "repeat_roots_identical": true,
+   "data_bytes": 1220640768,
+   "forward_seconds": 0.2952494400087744,
+   "serve_seconds": 0.29765935498289764,
+   "timing_rounds": 15,
+   "hash_gpu_seconds_median": 0.0017263039834797382,
+   "hash_gpu_seconds_min": 0.0017152640111744405,
+   "hash_gpu_bytes_per_second": 707083329286.8473,
+   "request": "8,000 tokens",
+   "T_seconds": 0.0004946149419993162
+  },
+  {
+   "root": "1c7ab68f4bd61ac75cda2e68a718e9dd821282b392398e4720d91dd6107c0a7f",
+   "kernel_error_flag": 0,
+   "bounds_checked_kernel_same_root": true,
+   "repeat_roots_identical": true,
+   "data_bytes": 2441280512,
+   "forward_seconds": 0.7188013039994985,
+   "serve_seconds": 0.7221712690079585,
+   "timing_rounds": 15,
+   "hash_gpu_seconds_median": 0.0034162880033254623,
+   "hash_gpu_seconds_min": 0.003393056012690067,
+   "hash_gpu_bytes_per_second": 714600323398.8539,
+   "request": "16,000 tokens",
+   "T_seconds": 0.0009238889906555414
+  },
+  {
+   "root": "bc1d12b77f0345e415e42b916705eedc9854c5976d9c0bfc5c821697d38615c2",
+   "kernel_error_flag": 0,
+   "bounds_checked_kernel_same_root": true,
+   "repeat_roots_identical": true,
+   "data_bytes": 3051600896,
+   "forward_seconds": 0.9983229769859463,
+   "serve_seconds": 1.001118725980632,
+   "timing_rounds": 15,
+   "hash_gpu_seconds_median": 0.0040386560112237934,
+   "hash_gpu_seconds_min": 0.0040109119936823845,
+   "hash_gpu_bytes_per_second": 755598121632.3754,
+   "request": "the earlier 20,000-token request",
+   "T_seconds": 0.005996659980155528
+  },
+  {
+   "root": "137585ba87beb30e49ef8f7a74d93669070546495ca2da10ac544b060f566d5d",
+   "kernel_error_flag": 0,
+   "bounds_checked_kernel_same_root": true,
+   "repeat_roots_identical": true,
+   "data_bytes": 305160192,
+   "forward_seconds": 0.16618415003176779,
+   "serve_seconds": 0.16691497806459665,
+   "timing_rounds": 15,
+   "hash_gpu_seconds_median": 0.001243200009688735,
+   "hash_gpu_seconds_min": 0.0012401599939912559,
+   "hash_gpu_bytes_per_second": 245463472990.48383,
+   "request": "2,000 new tokens on a 20,000-token cache",
+   "T_seconds": 0.0001589219318702817
+  }
+ ]
+}
