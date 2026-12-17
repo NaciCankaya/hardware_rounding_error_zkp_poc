@@ -157,15 +157,16 @@ def _r1_hash(model, g, hidden, b, pad, key, check=False, timing=False):
     return root, err, size, st
 
 
-def serve(model, ids, mask, new, keys, pad_id, cheat=None):
+def serve(model, ids, mask, new, keys, pad_id, cheat=None, timing=True):
     """Commit each sequence during one greedy generate. Hash last-layer outputs before the next
     forward, then finish the trees together from token IDs and the KV cache. The GPU hash time
-    includes the hidden kernels that run within generate_seconds."""
+    includes the hidden kernels that run within generate_seconds; timing=False: no CUDA events
+    around the launches (hash_seconds None), as time_round1 times the serving path."""
     from . import b3gpu
     from .gpu import r1_dims
     P = ids.shape[1]
     lens = mask.sum(1).tolist()
-    stream = b3gpu.DecodeStream(lens, new, keys, ids.device, timing=True)
+    stream = b3gpu.DecodeStream(lens, new, keys, ids.device, timing=timing)
     argmax = []
 
     def last_out(m, a, o):
@@ -191,7 +192,7 @@ def serve(model, ids, mask, new, keys, pad_id, cheat=None):
         nbytes += size
         out.append({"root": roots[b], "kernel_error_flag": errors[b], "positions": M, "token_ids": M + 1,
                     "data_bytes": size, "tokens": seqs[b, P - length:].tolist()})
-    return {"sequences": out, "generate_seconds": t_gen, "hash_seconds": stream.gpu_seconds(), "data_bytes": nbytes,
+    return {"sequences": out, "generate_seconds": t_gen, "hash_seconds": stream.gpu_seconds() if timing else None, "data_bytes": nbytes,
             "every_token_is_its_logits_argmax": greedy}
 
 
@@ -288,16 +289,17 @@ def _round1(model, ids, mask, new, keys, pad_id, hash_=True):
     return roots
 
 
-def time_round1(model, ids, mask, new, keys, pad_id, n=9, *, cheat=None):
-    """Median wall times of plain generation and the actual serving path, in rotating order.
-    CUDA events measure all hash launches for the batch, including those during generation."""
+def time_round1(model, ids, mask, new, keys, pad_id, n=9, *, cheat=None, hash_repeats=3):
+    """Median wall times of plain generation and the actual serving path, in rotating order, the
+    serving path without CUDA events (they would time themselves too).  The hash launches' GPU time,
+    those during generation included, from hash_repeats more served batches with CUDA events."""
     from .gpu import interleaved
     roots, hashes = [], []
     nbytes = 0
 
-    def committed():
+    def committed(timing=False):
         nonlocal nbytes
-        rec = serve(model, ids, mask, new, keys, pad_id, cheat)
+        rec = serve(model, ids, mask, new, keys, pad_id, cheat, timing=timing)
         if any(s["kernel_error_flag"] for s in rec["sequences"]):
             raise RuntimeError("decode round-one hash kernel reported an error")
         roots.append([s["root"] for s in rec["sequences"]])
@@ -305,7 +307,10 @@ def time_round1(model, ids, mask, new, keys, pad_id, n=9, *, cheat=None):
         nbytes = rec["data_bytes"]
 
     times = interleaved({"plain": lambda: _generate(model, ids, mask, new, pad_id, cheat), "serve": committed}, n)
-    t_hash = sorted(hashes[1:])[n // 2]                    # exclude the warm-up
+    hashes.clear()
+    for _ in range(hash_repeats):
+        committed(timing=True)
+    t_hash = sorted(hashes)[hash_repeats // 2]
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
     return {"generate_seconds": med["plain"], "serve_with_round1_seconds": med["serve"],
             "overhead_fraction": med["serve"] / med["plain"] - 1, "hash_gpu_seconds": t_hash,

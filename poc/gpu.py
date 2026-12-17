@@ -311,8 +311,9 @@ def last_hidden(model, ids, past=None):
 def time_round1(model, ids, key, n=15, hash_repeats=5, commit_ids=None, kv=True, hidden_patch=None, past=None,
                 kv_from=0, keep_cache=False):
     """Serving-path timings, interleaved in rotating order (n rounds; medians reported): plain prefill and prefill +
-    round one end to end.  The hash kernels' own GPU time (CUDA events around each launch, summed) from hash_repeats
-    more committed prefills.  Also checks the device-checked kernels give the same root."""
+    round one end to end, as served (commit_round1 without CUDA events, which would time themselves too).  The hash
+    kernels' own GPU time (CUDA events around each launch, summed) from hash_repeats more committed prefills.  Also
+    checks the device-checked kernels give the same root."""
     kw = dict(commit_ids=commit_ids, kv=kv, hidden_patch=hidden_patch, past=past, kv_from=kv_from)
     root_chk, err, nbytes = commit_round1(model, ids, key, check=True, keep_cache={} if keep_cache else None, **kw)
     roots = []
@@ -324,8 +325,14 @@ def time_round1(model, ids, key, n=15, hash_repeats=5, commit_ids=None, kv=True,
         roots.append(rec["root"])
         return rec["hash_gpu_seconds"]
 
+    def served():
+        nonlocal err
+        root, e, _ = commit_round1(model, ids, key, keep_cache={} if keep_cache else None, **kw)
+        err |= e
+        roots.append(root)
+
     ts = sorted(request() for _ in range(hash_repeats))
-    fns = {"plain": lambda: forward(model, ids, past, keep_cache=keep_cache), "serve": request}
+    fns = {"plain": lambda: forward(model, ids, past, keep_cache=keep_cache), "serve": served}
     times = interleaved(fns, n)
     med = {k: sorted(v)[len(v) // 2] for k, v in times.items()}
     root = roots[0]
