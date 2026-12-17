@@ -51,13 +51,14 @@ use crate::fp32::{self, MulCols};
 use crate::hidden::{BUS, MIN_HEIGHT};
 use crate::range::{self, checked_value, range_check};
 
-/// Keys per tile.
+/// Keys per tile. The AIR takes the tile width W as a parameter, this by default; the split-KV
+/// decode kernel's tiles are 128 keys (`splitkv.rs`).
 pub const TILE: usize = 64;
 const ONE: u32 = 0x3F80_0000;
 /// The largest high half of a finite FP32 pattern without its sign.
 const FINITE_HI: u64 = 0x7F7F;
 
-/// One tile: its keys (1..=64), its position among the head's tiles, and whether a tile was
+/// One tile: its keys (1..=W), its position among the head's tiles, and whether a tile was
 /// processed before it (the tile after it: tiles go last to first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tile {
@@ -67,7 +68,7 @@ pub struct Tile {
 }
 
 #[derive(Clone, Debug)]
-pub struct StateAir {
+pub struct StateAir<const W: usize = TILE> {
     pub tiles: Vec<Tile>,
     /// c, an FP32 pattern.
     pub scale: u32,
@@ -163,7 +164,7 @@ fn fill_parts<F: Field>(p: &mut Parts<F>, bits: u32) {
     range::fill(&mut p.hi, i64::from((bits >> 16) & 0x7FFF));
 }
 
-impl StateAir {
+impl<const W: usize> StateAir<W> {
     pub fn num_rows(&self) -> usize {
         self.tiles.iter().map(|t| t.keys + usize::from(t.prev)).sum()
     }
@@ -181,7 +182,7 @@ impl StateAir {
         // the gadgets: on (prev, 1, -mx) and c if the row rescales, else on zeros
         let idle = |row: &mut StateCols<F>, rescale: Option<(u32, u32)>| fill_gadgets(row, rescale.map(|(prev, mx)| (prev, ONE, mx ^ 1 << 31, self.scale)));
         for (tile, (scores, prev)) in self.tiles.iter().zip(inputs) {
-            assert!(scores.len() == tile.keys && prev.is_some() == tile.prev && (1..=TILE).contains(&tile.keys));
+            assert!(scores.len() == tile.keys && prev.is_some() == tile.prev && (1..=W).contains(&tile.keys));
             let (mx, r) = state(scores, *prev, self.scale).map_err(|e| OutOfScope(format!("tile {}: {}", tile.index, e.0)))?;
             let mut cur = u32::MAX; // below every finite value
             let n = scores.len() + usize::from(tile.prev);
@@ -219,7 +220,7 @@ impl StateAir {
     }
 }
 
-impl<F: Field> BaseAir<F> for StateAir {
+impl<F: Field, const W: usize> BaseAir<F> for StateAir<W> {
     fn width(&self) -> usize {
         NUM_COLS
     }
@@ -237,7 +238,7 @@ impl<F: Field> BaseAir<F> for StateAir {
                 let s: &mut ScheduleCols<F> = view_mut(rows.next().unwrap());
                 let (score, last) = (i < tile.keys, i + 1 == n);
                 (s.start, s.link) = (F::from_bool(i == 0), F::from_bool(!last));
-                (s.score, s.score_at) = (F::from_bool(score), if score { F::from_usize(2 * (TILE * tile.index + i)) } else { F::ZERO });
+                (s.score, s.score_at) = (F::from_bool(score), if score { F::from_usize(2 * (W * tile.index + i)) } else { F::ZERO });
                 (s.prev, s.last, s.rescale) = (F::from_bool(!score), F::from_bool(last), F::from_bool(last && tile.prev));
                 s.prev_at = if score { F::ZERO } else { F::from_usize(4 * (tile.index + 1)) };
                 s.state_at = if last { F::from_usize(4 * tile.index) } else { F::ZERO };
@@ -264,7 +265,7 @@ impl<F: Field> BaseAir<F> for StateAir {
 /// The fields of an FP32 pattern as expressions: (sign, low half, high half without the sign).
 type Fields<E> = [E; 3];
 
-impl<AB: InteractionBuilder> Air<AB> for StateAir
+impl<AB: InteractionBuilder, const W: usize> Air<AB> for StateAir<W>
 where
     AB::F: Field,
 {

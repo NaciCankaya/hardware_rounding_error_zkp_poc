@@ -71,6 +71,8 @@ def expected_compressions(tok, pl, C):
     for key, k in n.items():
         a, b = C[key[0]]
         by[key[0]][0] += k
+        # expected batches ~ max(P(N > 0), E[N] / cap): a lower bound on E[ceil(N / cap)], as the coefficients were
+        # fitted (README: the cost model)
         by[key[0]][1] += a * max(1 - math.exp(empty[key]), k / CAPS[key[0]]) + b * k
     return by
 
@@ -101,7 +103,7 @@ def expected(fam, lam):
     for key, k in n.items():
         a, b, cap = info[key]
         by[key[0]][0] += k
-        by[key[0]][1] += a * max(1 - math.exp(empty[key]), k / cap) + b * k
+        by[key[0]][1] += a * max(1 - math.exp(empty[key]), k / cap) + b * k     # batches: as expected_compressions
     return by
 
 

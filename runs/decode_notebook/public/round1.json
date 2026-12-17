@@ -1,0 +1,71 @@
+{
+ "sequences": [
+  {
+   "root": "836712f51375274d8d44b15fded6106257bf40cb20b0bb7b5ccfb47f19cee2b5",
+   "kernel_error_flag": 0,
+   "positions": 543,
+   "token_ids": 544,
+   "data_bytes": 82851840,
+   "key_commitment": "33e448b5b7c38516c9218808b7bf91f5331009fe85c4337d2a6cb05c3e895aba",
+   "tokens": {
+    "root": "be53f155540119027e12e33094b4845503ccda7a954153c0fa5ec8b64386d83c",
+    "key_commitment": "89bb49f3855dc451bee6d7ad7e11e0f522ba7ebe680e8506e60fb0288ec80872"
+   }
+  },
+  {
+   "root": "6e6e44d38abaa1d9af73e4490b3d34f06a38cebb567644e6bc0c9a17922d2375",
+   "kernel_error_flag": 0,
+   "positions": 985,
+   "token_ids": 986,
+   "data_bytes": 150291456,
+   "key_commitment": "d1057b6e64aaf8591793141229eb1d426cc3ad33e6583f84c9b72a0aaea4b9c4",
+   "tokens": {
+    "root": "79a796f925104e923414647148cead8ee3ecc5466438d8b02dca236e4965e542",
+    "key_commitment": "e9c9dcab4c49719c723c1587dbeafe7f9f400cc8c60b5a13307ad0f024b5229f"
+   }
+  },
+  {
+   "root": "a33b2473b6640f84e4bb2d08494f388e1b0427ae54498ff962426c7644a2eaab",
+   "kernel_error_flag": 0,
+   "positions": 1402,
+   "token_ids": 1403,
+   "data_bytes": 213917696,
+   "key_commitment": "944642fc365aa73e018f9ef725cc449ba25a4bb118a5afb8dc706e9dcba0a730",
+   "tokens": {
+    "root": "c442d2d4b9c82217164dccde48fe7bd7b58a91e8361623648e7bc745dc0e1107",
+    "key_commitment": "a3cfc9fb6df27df7d9882773aa0f69b4ec3b1917dfe6410facbaaaf7d4226600"
+   }
+  },
+  {
+   "root": "47d7b05a3a26def12b97304c4d7606ef65d319f25d5d7c3b5af2eb13e349e0c6",
+   "kernel_error_flag": 0,
+   "positions": 1874,
+   "token_ids": 1875,
+   "data_bytes": 285935616,
+   "key_commitment": "8c61b6ef97d42e95e5ef336c3e97c7292a950c606bac101121d65fbb1e71bb02",
+   "tokens": {
+    "root": "85ae6ea824033d2052d57b1ac78e0854f943834ba4c548dc7ac0469494970a06",
+    "key_commitment": "ae1c95562f5fa95ff620ccb3b32c4e7d4aaf9c07367107e1929d2b222fc9cfa4"
+   }
+  }
+ ],
+ "generate_seconds": 1.7786977289943025,
+ "hash_seconds": 0.0023691840134561063,
+ "data_bytes": 732996608,
+ "every_token_is_its_logits_argmax": true,
+ "shape": {
+  "lens": [
+   520,
+   962,
+   1379,
+   1851
+  ],
+  "new": 24
+ },
+ "gpu": "NVIDIA H100 NVL",
+ "weights": {
+  "root": "e939d49603b9e17d4fcbc9503c664781ad5e57e7f8015bf93b51695782a554ca",
+  "key_commitment": "4b3b28d8ffb45fc52144337172a960effac5b7e026ee34e3307a2749a5faadaf"
+ },
+ "hash_gpu_bytes_per_second": 309387790832.9809
+}

@@ -1,0 +1,40 @@
+{
+ "columns": [
+  [
+   3,
+   768
+  ],
+  [
+   3,
+   1248
+  ],
+  [
+   3,
+   1276
+  ],
+  [
+   3,
+   1860
+  ]
+ ],
+ "population": 4804,
+ "layer0_columns": [
+  [
+   2,
+   1057
+  ],
+  [
+   3,
+   565
+  ],
+  [
+   3,
+   1753
+  ]
+ ],
+ "randomness": {
+  "fresh": false,
+  "pinned_seed": 7,
+  "note": "challenges from a pinned verifier_seed: predictable to the prover, for a reproducible demonstration only"
+ }
+}

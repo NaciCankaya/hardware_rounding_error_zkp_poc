@@ -794,6 +794,11 @@ mod tests {
         triples.extend(patterns.chunks(3).map(|p| (p[0], p[1], p[2])));
         // the product near the addend, with either sign: cancellation
         triples.extend(patterns.chunks(3).take(120).map(|p| (p[0], p[1], (f32::from_bits(p[0]) * f32::from_bits(p[1])).to_bits() ^ ((p[2] & 1) << 31) ^ (p[2] >> 8 & 3))));
+        // the last row: the exponent of the split-KV soft circuit's key that is its tile's only key
+        // (`zk/tests/splitkv.rs`, `export`, key 4096): score · c - RN(score · c), the product's
+        // rounding error. The uniqueness check of that soft row takes this row's output as given
+        // (`research/constraint_uniqueness.py --pin`)
+        triples.push((0xC166_556D, 0x3E02_93EE, 0x3FEA_F8F5));
         let mut rows = vec![];
         for (a, b, c) in triples {
             if fma(a, b, c).is_ok() {

@@ -59,11 +59,13 @@ def compute(E, d, M, token_id, vals, cos_j, sin_j):
     return kr, v
 
 
-def interior(E, d, M, w):
-    """What the check's commitment holds (slices.l0_groups).  w(group): W's values, of "embed.w" the token id's row."""
+def interior(E, d, M, w, gemv=_gemv):
+    """What the check's commitment holds (slices.l0_groups).  w(group): W's values, of "embed.w" the token id's row.
+    M: the rows of the forward that computed the token (RMSNorm's and QK-norm's schedules); gemv: k_proj's kernel
+    (a decode column's: cuBLAS's split-K, if its table splits k_proj at the forward's rows)."""
     e = w("embed.w").reshape(-1)
     x = rmsnorm(E, e, w("L0/rms1.w").reshape(-1), d.eps, M)
-    k = _gemv(E, x, w("L0/k.w"))
+    k = gemv(E, x, w("L0/k.w"))
     kn = [rmsnorm(E, k[d.head_dim * g:d.head_dim * (g + 1)], w("L0/k_norm.w").reshape(-1), d.eps, M * d.kv_heads)
           for g in range(d.kv_heads)]
     return {"embed": e, "L0/rms1": x, "L0/k_proj": k, "L0/k_norm": np.stack(kn)}

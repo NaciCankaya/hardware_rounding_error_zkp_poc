@@ -108,9 +108,10 @@ def w_param_name(group):
     return f"model.layers.{layer}.{sub}.weight"
 
 
-def r1_groups(d, M, kv=True):
-    """kv=False: the protocol variant without key/value rows in round one (they move to R2)."""
-    g = {"tokens": (M, U4, 1), "hidden": (M, U2, d.hidden)}
+def r1_groups(d, M, kv=True, n_tokens=None):
+    """kv=False: the protocol variant without key/value rows in round one (they move to R2).  n_tokens: token ids
+    committed (M unless given; poc/r1.py)."""
+    g = {"tokens": (n_tokens or M, U4, 1), "hidden": (M, U2, d.hidden)}
     for l in range(d.layers if kv else 0):
         for h in range(d.kv_heads):
             g[f"k/{l}/{h}"] = (M, U2, d.head_dim)

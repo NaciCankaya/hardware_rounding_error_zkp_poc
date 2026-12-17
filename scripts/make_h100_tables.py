@@ -11,6 +11,9 @@ Tables (POC_TABLES/H100/):
       instructions on the GPU for every input when a table is missing
   silu_bf16.npy                                       torch.nn.functional.silu on the GPU for all 65,536
                                                       BF16 inputs (the op Qwen3's MLP runs), as BF16 bits
+  mufu_lg2.npy                                        MUFU.LG2 (lg2.approx.ftz.f32), the fixed-point log2 of every
+                                                      mantissa (64 MB), measured by poc/lg2.py on all 2^32 inputs,
+                                                      which also checks its emulator on every input
 """
 import argparse
 import hashlib
@@ -50,6 +53,10 @@ def build(d):
         y = torch.nn.functional.silu(x)
         np.save(path, y.view(torch.int16).cpu().numpy().view(np.uint16))
         print(f"SiLU: measured on {name}, saved to {path}")
+    from poc import lg2
+    path = os.path.join(d, lg2.TABLE)
+    if not os.path.exists(path):
+        lg2.build(path)
 
 
 def check(d):
@@ -81,7 +88,8 @@ def main():
     if a.write_sums:
         with open(SUMS, "w") as f:
             f.write("# SHA-256 of each table's array data (scripts/make_h100_tables.py), name, dtype, shape\n")
-            for name in ("mufu_rsq_even.npy", "mufu_rsq_odd.npy", "mufu_rcp.npy", "mufu_ex2_full.npy", "silu_bf16.npy"):
+            for name in ("mufu_rsq_even.npy", "mufu_rsq_odd.npy", "mufu_rcp.npy", "mufu_ex2_full.npy", "silu_bf16.npy",
+                         "mufu_lg2.npy"):
                 h, dt, shape = digest(os.path.join(d, name))
                 f.write(f"{h}  {name}  {dt} {'x'.join(map(str, shape))}\n")
         print(open(SUMS).read())

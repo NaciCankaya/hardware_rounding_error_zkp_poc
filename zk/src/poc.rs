@@ -10,7 +10,8 @@
 //! Rms          rms2      = rmsnorm(res1, rms2.w)                       ("rms", l, 2)
 //! Gemm(proj)   proj[n]   = bf16(dot(x, proj.w[n]))                     ("gemm", l, proj, n)
 //!                          x = rms2 for gate and up, mul for down,
-//!                              rms1 for q and k, fa2_out for o
+//!                              rms1 for q and k, fa2_out for o;
+//!                          split-K (`Statement::splits` > 1): `splitk.rs`
 //! Silu         silu[j]   = silu(gate[j])                               ("silu", l, j)
 //! Mul          mul[j]    = bf16(silu[j] · up[j])                       ("mul", l, j)
 //! Res          res2[j]   = bf16(res1[j] + down[j])                     ("res", l, 2, j)
@@ -40,6 +41,30 @@
 //!                          the value rows of its keys in R1, or in R0 if cached (or R2)
 //! Norm         out[h]    = bf16(acc[h] · rcp(sum[h])), one head row     ("fa2_norm", l, h)
 //!                          `state.rs`, `soft.rs`, `value.rs`, `norm.rs`
+//!
+//! A column of a generated batch (`Statement::column`, `poc/decode_column.py`) whose decode step
+//! runs FlashAttention's split-KV kernel: State, Soft and Value on 128-key tiles within their
+//! split (`splitkv.rs`), no Norm, and
+//! End(h)       o[s], lse[s] of split s                                 ("fa2_end" | "fa2_lse", l, h, s)
+//! Weights      weight[h] = the combine's weights of head h's splits    ("fa2_weights", l, h)
+//! Combine      out[h]    = bf16(Σ_s weight[s] · o[s]), one head row     ("fa2_combine", l, h)
+//!                          `splitkv.rs`, `combine.rs`
+//! ```
+//!
+//! and in a column the LM head runs on (`Column::head`), the next token:
+//!
+//! ```text
+//! Argmax       tokens[t + 1] = first index of the maximum of logits    ("argmax",)
+//!                          `argmax.rs`; the token id of the next position in R1; the last layer's
+//! ```
+//!
+//! and for every sequence, prefill's or a generated batch's, the binding of its token ids to the
+//! client's commitment T of them (`bind.rs`): R1's token section opened from R1, the same words
+//! from T, a third flat commitment whose root and key commitment round one publishes
+//! (`Statement::t_root`); no R2, no W:
+//!
+//! ```text
+//! Tokens       T[j] = R1.tokens[j], every word of R1's token section       ("tokens",)
 //! ```
 //!
 //! Statement: for public roots and key commitments of W and R2 (the challenged token's),
@@ -71,8 +96,20 @@
 //! witness is what the elements' openings give (`Opened`): the keys, the opened chunks of
 //! each message with the siblings on their paths, and the weight rows.
 //!
-//! Not covered: RMSNorm's sum for fewer than 16 tokens and QK-norm's for fewer than 16 head
-//! rows (PyTorch then reduces with another tree).
+//! A column of a generated batch differs from a prefill token in what the batch's public shape
+//! gives (`Column`): the forward's row count, which RMSNorm's and QK-norm's tree depends on;
+//! one more token id in R1 than positions (the last generated token); no logits in R2 where the
+//! LM head does not run; and in a decode step with split-KV, the split schedule (NS splits of
+//! 128-key tiles, sized from the batch's longest row) and R2's tensors of the splits' ends and
+//! the combine's weights (per head row, after the token's other tensors: `slices.r2_groups` as
+//! `decode_column.r2_groups` extends it). A GEMM's split-K (`Statement::splits`) is the
+//! measured table's for the forward's rows.
+//!
+//! RMSNorm's sum over fewer than 16 tensor rows (the forward's rows, times the heads for
+//! QK-norm) takes another reduction tree in PyTorch: a column's Rms, Rms1, FinalNorm and QkNorm
+//! then run `rmsnorm_tree.rs`'s AIR for that row count (`Statement::small_tree`), which the
+//! column's public rows give. From 16 rows on, and for every prefill token, they run
+//! `rmsnorm.rs`'s; a prefill token of fewer than 16 tokens is out of scope.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -83,21 +120,27 @@ use p3_lookup::{Count, InteractionBuilder};
 use p3_matrix::dense::RowMajorMatrix;
 use serde::Deserialize;
 
+use crate::argmax::{self, ArgmaxAir};
+use crate::bind::{self, BindAir};
 use crate::b3tree::{Compression, Cv, Message, cv_of};
 use crate::bf16_add::{self, Bf16AddCols};
 use crate::b3tree::{BLOCK_BYTES, CHUNK_BYTES};
 use crate::blake3_open::{Builder, Chunk, EXTERNAL, OpenAir, WordRange, chunks_of};
 use crate::cols::{view, view_mut};
+use crate::combine::{self, CombineOutAir, CombineWeightsAir, HeadRow, OutRow};
 use crate::decode::OutOfScope;
 use crate::embed::{self, EmbedAir, ID_STREAM, ROW_STREAM};
 use crate::epilogue::{self, EpilogueCols, fp32_to_bf16_rne};
 use crate::fp32::{self, MulCols};
 use crate::hidden::{self, BUS, HiddenKWalkAir, MIN_HEIGHT, Shape};
 use crate::norm::{self, NormAir};
-use crate::rmsnorm::{self, HiddenRmsNormAir, STREAM_W, STREAM_X, STREAM_Y};
+use crate::rmsnorm::{self, HiddenRmsNormAir, RmsNormWitness, STREAM_W, STREAM_X, STREAM_Y};
+use crate::rmsnorm_tree::{self, RmsNormTreeAir};
 use crate::rope::{self, RopeAir, RopeRow};
 use crate::silu::silu;
 use crate::soft::{self, SoftAir};
+use crate::splitk::SplitKAir;
+use crate::splitkv::{self, SPLIT_TILE, Split, SplitEndAir, SplitSoftAir, SplitStateAir, SplitValueAir};
 use crate::stark::{self, FriChoice, HiddenProof, HidingConfig, Val};
 use crate::state::{StateAir, TILE, Tile};
 use crate::table::SILU;
@@ -107,7 +150,8 @@ use crate::value::{self, Block, STREAM_R0, STREAM_R1, ValueAir};
 const CHUNK_VALUES: usize = 512;
 
 /// RMSNorm's sum is one warp's tree (`rmsnorm.rs`) from this many tokens on: PyTorch's
-/// reduce_kernel then has blocks of 16 rows of 32 threads.
+/// reduce_kernel then has blocks of 16 rows of 32 threads. Below, a block's threads per row
+/// depend on the rows (`rmsnorm_tree.rs`).
 pub const RMS_MIN_TOKENS: usize = 16;
 
 /// The model's shapes (`slices.Dims`), and where the key and value rows are committed.
@@ -193,6 +237,12 @@ pub enum R2 {
     Key(usize),
     /// The value rows of a KV head of the layer, likewise.
     Val(usize),
+    /// FlashAttention's split-KV kernel, per head (a decode column's, `Column::kv_split`): the
+    /// splits' outputs o (NS × D FP32 values), their log-sum-exps (NS) and the combine's
+    /// weights (NS).
+    SplitO(usize),
+    Lse(usize),
+    Weight(usize),
 }
 
 /// A tensor of W in a layer, or of none (`Norm`, `Embed`).
@@ -289,6 +339,9 @@ impl R2 {
             Self::Logits => return "logits".into(),
             Self::Key(g) => return format!("k/{l}/{g}"),
             Self::Val(g) => return format!("v/{l}/{g}"),
+            Self::SplitO(h) => return format!("L{l}/fa2/{h}/o"),
+            Self::Lse(h) => return format!("L{l}/fa2/{h}/lse"),
+            Self::Weight(h) => return format!("L{l}/fa2/{h}/weight"),
         };
         format!("L{l}/{short}")
     }
@@ -416,13 +469,14 @@ impl Dims {
             R2::Logits => self.r2_groups() - 1,
             R2::Key(g) => 1 + 2 * (self.kv_heads * layer + g),
             R2::Val(g) => 2 + 2 * (self.kv_heads * layer + g),
+            R2::SplitO(_) | R2::Lse(_) | R2::Weight(_) => unreachable!("a split-KV tensor is a decode column's (Statement::r2_index)"),
         }
     }
 
     /// The BF16 values of a tensor of R2; 0 for a tensor of other values (`r2_bytes`).
     pub fn r2_values(&self, g: R2) -> usize {
         match g {
-            R2::Score(_) | R2::State(_) | R2::Soft(_) | R2::Acc(_) | R2::Key(_) | R2::Val(_) => 0,
+            R2::Score(_) | R2::State(_) | R2::Soft(_) | R2::Acc(_) | R2::Key(_) | R2::Val(_) | R2::SplitO(_) | R2::Lse(_) | R2::Weight(_) => 0,
             R2::Gate | R2::Up | R2::Silu | R2::Mul => self.ffn,
             R2::Prev | R2::Rms1 | R2::OProj | R2::Res1 | R2::Rms2 | R2::Down | R2::Res2 | R2::FinalNorm => self.hidden,
             R2::Logits => self.vocab,
@@ -439,8 +493,14 @@ impl Dims {
             R2::Soft(_) => 6 * keys,
             R2::Acc(_) => 4 * self.head_dim * keys.div_ceil(norm::BLOCK),
             R2::Key(_) | R2::Val(_) => 2 * self.head_dim * keys,
+            R2::SplitO(_) | R2::Lse(_) | R2::Weight(_) => unreachable!("a split-KV tensor's size is its column's (Statement::bytes)"),
             g => 2 * self.r2_values(g),
         }
+    }
+
+    /// The softmax scale 1 / sqrt(head_dim), an FP32 pattern (`decode_column.Column.scale`).
+    pub fn softmax_scale(&self) -> u32 {
+        ((1.0 / (self.head_dim as f64).sqrt()) as f32).to_bits()
     }
 
     /// FlashAttention's c = softmax scale · log2(e), an FP32 pattern (`slices.Dims.scale_log2`):
@@ -457,7 +517,13 @@ impl Dims {
     /// The bytes of a round-one message of `tokens` tokens (`r1.segments`): the token ids, padded
     /// to whole chunks, the last hidden states, and with `kv` every layer's key and value rows.
     pub fn flat_bytes(&self, tokens: usize, kv: bool) -> usize {
-        self.flat_hidden(tokens) + 2 * self.hidden * tokens + if kv { 4 * self.kv_dim() * tokens * self.layers } else { 0 }
+        self.flat_bytes_of(tokens, tokens, kv)
+    }
+
+    /// `flat_bytes` of a message with `ids` token ids (a generated sequence commits one more id
+    /// than it has positions: `r1.segments`' n_tokens).
+    pub fn flat_bytes_of(&self, ids: usize, tokens: usize, kv: bool) -> usize {
+        self.flat_hidden(ids) + 2 * self.hidden * tokens + if kv { 4 * self.kv_dim() * tokens * self.layers } else { 0 }
     }
 
     /// The byte offset of the last hidden states in a round-one message of `tokens` tokens:
@@ -469,8 +535,13 @@ impl Dims {
     /// The byte offset, in a round-one message of `tokens` tokens, of the key (or value) row of
     /// KV head `group` at position `pos` of layer `layer` (`r1.leaf_range`).
     pub fn flat_kv_offset(&self, tokens: usize, layer: usize, value: bool, pos: usize, group: usize) -> usize {
+        self.flat_kv_offset_of(tokens, tokens, layer, value, pos, group)
+    }
+
+    /// `flat_kv_offset` in a message with `ids` token ids (`flat_bytes_of`).
+    pub fn flat_kv_offset_of(&self, ids: usize, tokens: usize, layer: usize, value: bool, pos: usize, group: usize) -> usize {
         let segment = 2 * self.kv_dim() * tokens;
-        self.flat_bytes(tokens, false) + (2 * layer + usize::from(value)) * segment + 2 * self.kv_dim() * pos + 2 * self.head_dim * group
+        self.flat_bytes_of(ids, tokens, false) + (2 * layer + usize::from(value)) * segment + 2 * self.kv_dim() * pos + 2 * self.head_dim * group
     }
 }
 
@@ -511,15 +582,32 @@ pub enum Op {
     FinalNorm,
     /// ("lm_head", n): logit n.
     LmHead(Vec<usize>),
+    /// ("fa2_end" | "fa2_lse", l, head, s): split s's output o and its log-sum-exp, both written
+    /// by one statement (`splitkv::SplitEndAir`); a split-KV column's.
+    End(usize, Vec<usize>),
+    /// ("fa2_weights", l, head): the combine's weights of a head row's splits
+    /// (`combine::CombineWeightsAir`); a split-KV column's.
+    Weights(Vec<usize>),
+    /// ("fa2_combine", l, head): a head row's outputs, its splits' o under their weights
+    /// (`combine::CombineOutAir`); a split-KV column's.
+    Combine(Vec<usize>),
+    /// ("argmax",): the next position's token id in R1, the first index of the maximum of the
+    /// column's logits (`argmax::ArgmaxAir`); a column's where the LM head runs.
+    Argmax,
+    /// ("tokens",): R1's token ids are those of the client's commitment T (`bind::BindAir`).
+    Tokens,
 }
 
 impl Op {
     /// The operation's name in the jobs (`poc/zk.py`).
     pub fn parse(name: &str, head: Option<usize>, elements: Vec<usize>) -> Result<Self, Error> {
-        if head.is_some() != matches!(name, "score" | "state" | "soft" | "value") {
+        if head.is_some() != matches!(name, "score" | "state" | "soft" | "value" | "end") {
             return Err(Error::Statement(format!("operation {name} with head {head:?}")));
         }
         Ok(match name {
+            "end" => Self::End(head.unwrap(), elements),
+            "weights" => Self::Weights(elements),
+            "combine" => Self::Combine(elements),
             "score" => Self::Score(head.unwrap(), elements),
             "state" => Self::State(head.unwrap(), elements),
             "soft" => Self::Soft(head.unwrap(), elements),
@@ -545,6 +633,8 @@ impl Op {
             "embed" if elements.is_empty() => Self::Embed,
             "final_norm" if elements.is_empty() => Self::FinalNorm,
             "lm_head" => Self::LmHead(elements),
+            "argmax" if elements.is_empty() => Self::Argmax,
+            "tokens" if elements.is_empty() => Self::Tokens,
             _ => return Err(Error::Statement(format!("no operation {name} on elements {elements:?}"))),
         })
     }
@@ -577,13 +667,19 @@ impl Op {
             Self::Embed => "embed",
             Self::FinalNorm => "final_norm",
             Self::LmHead(_) => "lm_head",
+            Self::End(..) => "end",
+            Self::Weights(_) => "weights",
+            Self::Combine(_) => "combine",
+            Self::Argmax => "argmax",
+            Self::Tokens => "tokens",
         }
     }
 
     pub fn elements(&self) -> &[usize] {
         match self {
-            Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm => &[],
+            Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax | Self::Tokens => &[],
             Self::Gemm(_, e) | Self::Silu(e) | Self::Mul(e) | Self::Res(e) | Self::Res1(e) | Self::QkNorm(_, e) | Self::GemmV(e) | Self::Score(_, e) | Self::Rope(_, e) | Self::State(_, e) | Self::Soft(_, e) | Self::Norm(e) | Self::Value(_, e) | Self::LmHead(e) => e,
+            Self::End(_, e) | Self::Weights(e) | Self::Combine(e) => e,
         }
     }
 
@@ -608,12 +704,17 @@ impl Op {
             Self::Embed => Self::Embed,
             Self::FinalNorm => Self::FinalNorm,
             Self::LmHead(_) => Self::LmHead(elements),
+            Self::End(h, _) => Self::End(*h, elements),
+            Self::Weights(_) => Self::Weights(elements),
+            Self::Combine(_) => Self::Combine(elements),
+            Self::Argmax => Self::Argmax,
+            Self::Tokens => Self::Tokens,
         }
     }
 
     /// The operation has no elements: one whole row.
     pub fn whole(&self) -> bool {
-        matches!(self, Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm)
+        matches!(self, Self::Rms | Self::Rms1 | Self::Embed | Self::FinalNorm | Self::Argmax | Self::Tokens)
     }
 }
 
@@ -699,6 +800,10 @@ pub struct Statement {
     pub r1_key: Cv,
     pub r0_root: Cv,
     pub r0_key: Cv,
+    /// The root and key commitment of T, the client's commitment of the sequence's token ids
+    /// (`bind.rs`); unused but by Tokens.
+    pub t_root: Cv,
+    pub t_key: Cv,
     /// The public RoPE tables of the token's position, one BF16 pattern per value of a head row;
     /// empty but for Rope.
     pub cos: Vec<u16>,
@@ -706,6 +811,47 @@ pub struct Statement {
     /// An element of the layer-0 spot check of the token (`token`): R2's root and key
     /// commitment are the check's commitment's, of the tensors `L0_GROUPS`.
     pub layer0: bool,
+    /// A GEMM's split-K (`splitk.rs`): K in this many chunks, each its own chain from +0, the
+    /// FP32 partials added in chunk order. 1: one chain over all of K, and every other
+    /// operation. Public, from a table per shape and batch size.
+    pub splits: usize,
+    /// A column of a generated batch (`poc/decode_column.py`); none: a prefill token. Public,
+    /// from the batch's shape.
+    pub column: Option<Column>,
+}
+
+/// What a column of a generated batch has that a prefill token does not, all from the batch's
+/// public shape (`decode_column.Column`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Column {
+    /// The rows of the forward that computes the column (B · P in the batch's prefill, B in a
+    /// decode step): RMSNorm's and QK-norm's reduction tree depends on them (`RMS_MIN_TOKENS`).
+    pub rows: usize,
+    /// The token ids in R1: the sequence's positions (`Statement::tokens`) and its last
+    /// generated token, which no forward reads.
+    pub ids: usize,
+    /// The LM head runs on the column: R2 holds its logits.
+    pub head: bool,
+    /// FlashAttention's split-KV kernel, in a decode step that runs it; none: the standard
+    /// kernel, as in prefill.
+    pub kv_split: Option<KvSplit>,
+}
+
+/// A decode step's split-KV schedule (`splitkv::splits`): `ns` splits of tiles of `tile` keys,
+/// sized from the batch's longest row of `max_keys` keys (FlashAttention's seqlen_k).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvSplit {
+    pub ns: usize,
+    pub max_keys: usize,
+    pub tile: usize,
+}
+
+impl Column {
+    /// R2's tensors before the split-KV ones: a prefill token's, without the logits if the LM
+    /// head does not run on the column.
+    fn r2_base(&self, d: &Dims) -> usize {
+        d.r2_groups() - usize::from(!self.head)
+    }
 }
 
 /// The tensors of a layer-0 spot check's commitment, in its order (`slices.l0_groups`): what
@@ -741,9 +887,11 @@ pub struct Opened {
     pub r2_top: Message,
     /// The rows `Statement::weights`.
     pub w: Option<Weights>,
-    /// R1 and R0, if the statement reads them (`Statement::flats`).
+    /// R1 and R0, if the statement reads them (`Statement::flats`); T, if it reads it
+    /// (`Statement::token_flat`).
     pub r1: Option<Flat>,
     pub r0: Option<Flat>,
+    pub t: Option<Flat>,
 }
 
 /// What an operation opens: tensors of R2 with their chunks, rows of a tensor of W, and chunks
@@ -757,6 +905,7 @@ struct Plan {
     indexed: Option<W>,
     r1: Vec<Chunk>,
     r0: Vec<Chunk>,
+    t: Vec<Chunk>,
 }
 
 impl Plan {
@@ -768,7 +917,7 @@ impl Plan {
     /// of several (`bundle.rs`).
     fn shift(&mut self, base: usize) {
         let rows = self.w.iter_mut().flat_map(|(_, rows)| rows.iter_mut().map(|(_, chunks)| chunks));
-        for chunks in self.r2.iter_mut().map(|(_, chunks)| chunks).chain(rows).chain([&mut self.r1, &mut self.r0]) {
+        for chunks in self.r2.iter_mut().map(|(_, chunks)| chunks).chain(rows).chain([&mut self.r1, &mut self.r0, &mut self.t]) {
             for c in chunks.iter_mut() {
                 let streams = c.values.iter_mut().map(|v| &mut v.1).chain(c.ranges.iter_mut().map(|r| &mut r.stream)).chain([&mut c.stream]);
                 for stream in streams {
@@ -922,13 +1071,49 @@ impl Statement {
             Op::GemmV(e) => (e, d.kv_dim()),
             Op::Score(_, e) => (e, self.token + 1),
             Op::Rope(qk, e) => (e, qk.heads(d) * d.head_dim),
-            Op::State(_, e) => (e, (self.token + 1).div_ceil(TILE)),
+            Op::State(_, e) => (e, (self.token + 1).div_ceil(self.tile())),
             Op::Soft(_, e) => (e, self.token + 1),
             Op::Norm(e) => (e, d.heads),
             Op::Value(_, e) => (e, (self.token + 1).div_ceil(norm::BLOCK)),
-            Op::Embed | Op::FinalNorm => (&[], 0),
+            Op::Embed | Op::FinalNorm | Op::Argmax | Op::Tokens => (&[], 0),
             Op::LmHead(e) => (e, d.vocab),
+            Op::End(_, e) => (e, self.schedule().map_or(0, |s| splitkv::filled(&s))),
+            Op::Weights(e) | Op::Combine(e) => (e, d.heads),
         }
+    }
+
+    /// The rows of the forward that computes the token: a column's, else the request's tokens.
+    pub fn rows(&self) -> usize {
+        self.column.map_or(self.tokens, |c| c.rows)
+    }
+
+    /// The token ids in R1: a column's, else one per token.
+    pub fn ids(&self) -> usize {
+        self.column.map_or(self.tokens, |c| c.ids)
+    }
+
+    /// The split-KV schedule of a decode step that runs it.
+    pub fn kv_split(&self) -> Option<KvSplit> {
+        self.column.and_then(|c| c.kv_split)
+    }
+
+    /// Keys per tile of FlashAttention's main loop: 128 in a split-KV column, 64 else.
+    pub fn tile(&self) -> usize {
+        if self.kv_split().is_some() { SPLIT_TILE } else { TILE }
+    }
+
+    /// The splits of the head rows of a split-KV column (`splitkv::splits`), if its schedule is
+    /// one: NS of at most `combine::MAX_SPLITS`, 128-key tiles, the longest row at least this
+    /// one.
+    pub fn schedule(&self) -> Option<Vec<Split>> {
+        let s = self.kv_split()?;
+        let keys = self.token + 1;
+        ((2..=combine::MAX_SPLITS).contains(&s.ns) && s.tile == SPLIT_TILE && s.max_keys >= keys).then(|| splitkv::splits(keys, s.ns, s.max_keys))
+    }
+
+    /// The split of a split-KV column that holds tile j.
+    fn split_of(splits: &[Split], j: usize) -> &Split {
+        splits.iter().find(|s| s.tiles.contains(&j)).expect("every tile of a row is in one split")
     }
 
     /// The operation reads or writes key and value rows.
@@ -944,22 +1129,86 @@ impl Statement {
     /// The operation reads or writes R1 at the token's position, or the key and value rows of
     /// positions up to it.
     fn reads_r1(&self) -> bool {
-        self.reads_kv() || self.last_res() || matches!(self.op, Op::Embed | Op::FinalNorm)
+        self.reads_kv() || self.last_res() || matches!(self.op, Op::Embed | Op::FinalNorm | Op::Argmax | Op::Tokens)
     }
 
     /// The layer an operation of none takes: layer 0's for the embedding, the last one's for
-    /// the final norm and the LM head; any of the model's for the others.
+    /// the final norm, the LM head and the next token; any of the model's for the others.
     fn layer_ok(&self) -> bool {
         self.layer < self.dims.layers
             && match self.op {
-                Op::Embed => self.layer == 0,
-                Op::FinalNorm | Op::LmHead(_) => self.layer + 1 == self.dims.layers,
+                Op::Embed | Op::Tokens => self.layer == 0,
+                Op::FinalNorm | Op::LmHead(_) | Op::Argmax => self.layer + 1 == self.dims.layers,
                 _ => true,
             }
     }
 
+    /// The rows of the tensor of which an RMSNorm statement normalises one row: the forward's
+    /// rows, times the heads for QK-norm (each token has a row per head); none for another
+    /// operation.
+    pub fn norm_rows(&self) -> Option<usize> {
+        match &self.op {
+            Op::Rms | Op::Rms1 | Op::FinalNorm => Some(self.rows()),
+            Op::QkNorm(qk, _) => Some(self.rows() * qk.heads(&self.dims)),
+            _ => None,
+        }
+    }
+
+    /// The tensor rows of a column's RMSNorm over fewer than 16 of them, whose sum PyTorch
+    /// reduces with the tree of `rmsnorm_tree.rs` for that row count; none: `rmsnorm.rs`'s tree,
+    /// from 16 rows on and for every prefill token. From the column's rows, which are public.
+    pub fn small_tree(&self) -> Option<usize> {
+        self.column.and(self.norm_rows()).filter(|&rows| rows < RMS_MIN_TOKENS)
+    }
+
+    /// The witness of an RMSNorm row of x and w on the statement's tree (`small_tree`).
+    fn rms_trace(&self, x: &[u16], w: &[u16]) -> Result<RmsNormWitness<Val>, OutOfScope> {
+        match self.small_tree() {
+            Some(rows) => rmsnorm_tree::trace(x, w, rows),
+            None => rmsnorm::trace(x, w),
+        }
+    }
+
+    /// RMSNorm's AIR for a row of h values on the statement's tree (`small_tree`).
+    fn rms_air(&self, h: usize) -> Result<PocAir, OutOfScope> {
+        Ok(match self.small_tree() {
+            Some(rows) => PocAir::RmsTree(RmsNormTreeAir::new(h, rows)?),
+            None => PocAir::Rms(HiddenRmsNormAir::new(h)?),
+        })
+    }
+
+    /// The index in R1, as a BF16 value, of the low half of the next position's token id: the
+    /// token the column's logits choose (`Op::Argmax`).
+    pub fn next_id_value(&self) -> usize {
+        2 * (self.leaf() + 1)
+    }
+
     pub fn check(&self) -> Result<(), Error> {
         let d = &self.dims;
+        // a column of a generated batch: its R1 holds its key and value rows and its token ids,
+        // one at least per position; no cached context. A layer-0 spot check of one of its
+        // positions is a column too: the kernels of the forward that computed it
+        if let Some(c) = self.column {
+            if self.ctx > 0 || d.kv_rows || c.ids < self.tokens || c.rows == 0 {
+                return Err(Error::Statement(format!("a column of {} rows with {} token ids for {} positions, {} cached, key and value rows in R2 {}", c.rows, c.ids, self.tokens, self.ctx, d.kv_rows)));
+            }
+            if c.kv_split.is_some() && self.schedule().is_none() {
+                return Err(Error::Statement(format!("a split-KV schedule {:?} for a row of {} keys", c.kv_split.unwrap(), self.token + 1)));
+            }
+            if matches!(self.op, Op::LmHead(_) | Op::Argmax) && !c.head {
+                return Err(Error::Statement(format!("{} of a column the LM head does not run on", self.op.name())));
+            }
+        }
+        // the next token of a prefill token is the request's, not its logits' argmax
+        if self.op == Op::Argmax && (self.column.is_none() || self.leaf() + 1 >= self.ids()) {
+            return Err(Error::Statement(format!("the next token of position {} with {} token ids in R1, column {}", self.token, self.ids(), self.column.is_some())));
+        }
+        // FlashAttention's split-KV kernel ends each split and combines them; the standard one
+        // normalises the head row
+        let split = self.kv_split().is_some();
+        if (split && matches!(self.op, Op::Norm(_))) || (!split && matches!(self.op, Op::End(..) | Op::Weights(_) | Op::Combine(_))) {
+            return Err(Error::Statement(format!("{} in a column {} FlashAttention's split-KV kernel", self.op.name(), if split { "of" } else { "without" })));
+        }
         if self.reads_kv() && d.kv_rows && self.ctx > 0 {
             return Err(Error::Statement("a cached context with the key and value rows in R2 (no KV in round one)".into()));
         }
@@ -971,6 +1220,10 @@ impl Statement {
         let spot = matches!(self.op, Op::Embed | Op::Rms1 | Op::Gemm(Proj::K, _) | Op::GemmV(_) | Op::QkNorm(Qk::K, _) | Op::Rope(Qk::K, _));
         if self.layer0 && (!spot || self.layer != 0 || self.ctx > 0 || d.kv_rows) {
             return Err(Error::Statement(format!("{} of layer {} after {} cached is no element of a layer-0 spot check", self.op.name(), self.layer, self.ctx)));
+        }
+        if self.splits != 1 {
+            let Op::Gemm(proj, _) = &self.op else { return Err(Error::Statement(format!("{} with split-K over {} chunks", self.op.name(), self.splits))) };
+            crate::splitk::chunks(d.r2_values(proj.io().0), self.splits).map_err(Error::Statement)?;
         }
         let (e, n) = self.elements();
         let mut sorted = e.to_vec();
@@ -999,22 +1252,27 @@ impl Statement {
                 }
                 Shape::new(self.dims.head_dim, 1, e.len())?;
             }
-            Op::State(h, _) | Op::Soft(h, _) | Op::Value(h, _) if *h >= self.dims.heads => return Err(Error::Statement(format!("head {h} of {}", self.dims.heads))),
-            Op::Rms | Op::Rms1 | Op::FinalNorm if self.tokens < RMS_MIN_TOKENS => {
-                return Err(Error::OutOfScope(format!("RMSNorm's sum over {} tokens takes another reduction tree", self.tokens)));
+            Op::State(h, _) | Op::Soft(h, _) | Op::Value(h, _) | Op::End(h, _) if *h >= self.dims.heads => return Err(Error::Statement(format!("head {h} of {}", self.dims.heads))),
+            // fewer than 16 rows: a column's tree for them (`small_tree`); a prefill token's is out
+            // of scope
+            Op::Rms | Op::Rms1 | Op::FinalNorm if self.rows() < RMS_MIN_TOKENS && self.column.is_none() => {
+                return Err(Error::OutOfScope(format!("RMSNorm's sum over {} rows takes another reduction tree", self.rows())));
             }
             Op::Rms | Op::Rms1 | Op::FinalNorm => {
-                HiddenRmsNormAir::new(self.dims.hidden)?;
+                self.rms_air(self.dims.hidden)?;
             }
             Op::QkNorm(qk, e) => {
                 if e.len() != 1 {
                     return Err(Error::Statement(format!("QK-norm takes one head row per statement, not {}", e.len())));
                 }
-                let rows = self.tokens * qk.heads(&self.dims);
-                if rows < RMS_MIN_TOKENS {
+                let rows = self.rows() * qk.heads(&self.dims);
+                if rows < RMS_MIN_TOKENS && self.column.is_none() {
                     return Err(Error::OutOfScope(format!("QK-norm's sum over {rows} head rows takes another reduction tree")));
                 }
-                HiddenRmsNormAir::new(self.dims.head_dim)?;
+                self.rms_air(self.dims.head_dim)?;
+            }
+            Op::Argmax => {
+                ArgmaxAir::new(d.vocab)?;
             }
             _ => {}
         }
@@ -1038,12 +1296,30 @@ impl Statement {
     /// The tensors of R2: the token's (`Dims::r2_groups`), or a layer-0 spot check's
     /// commitment's (`L0_GROUPS`).
     pub fn r2_groups(&self) -> usize {
-        if self.layer0 { L0_GROUPS.len() } else { self.dims.r2_groups() }
+        let d = &self.dims;
+        match self.column {
+            _ if self.op == Op::Tokens => 0,
+            _ if self.layer0 => L0_GROUPS.len(),
+            // a column's: the split-KV tensors of every head row after the others
+            Some(c) => c.r2_base(d) + if c.kv_split.is_some() { 3 * d.layers * d.heads } else { 0 },
+            None => d.r2_groups(),
+        }
     }
 
     /// The index of a tensor of R2 the statement opens.
     pub fn r2_index(&self, g: R2) -> usize {
-        if self.layer0 { L0_GROUPS.iter().position(|&x| x == g).expect("a tensor of the check's commitment") } else { self.dims.r2_index(self.layer, g) }
+        if self.layer0 {
+            return L0_GROUPS.iter().position(|&x| x == g).expect("a tensor of the check's commitment");
+        }
+        let (d, l) = (&self.dims, self.layer);
+        // a split-KV column's tensors of head h: o, lse, weight, after the column's others
+        let split = |h: usize, i: usize| self.column.expect("a split-KV column").r2_base(d) + 3 * (d.heads * l + h) + i;
+        match g {
+            R2::SplitO(h) => split(h, 0),
+            R2::Lse(h) => split(h, 1),
+            R2::Weight(h) => split(h, 2),
+            _ => d.r2_index(l, g),
+        }
     }
 
     /// The token's position in the request: its leaf in R1.
@@ -1054,7 +1330,7 @@ impl Statement {
     /// The index in R1, as a BF16 value, of value j of the token's last hidden state.
     pub fn hidden_value(&self, j: usize) -> usize {
         let d = &self.dims;
-        (d.flat_hidden(self.tokens) + 2 * d.hidden * self.leaf()) / 2 + j
+        (d.flat_hidden(self.ids()) + 2 * d.hidden * self.leaf()) / 2 + j
     }
 
     /// The index in R1, as a BF16 value, of the low half of the token's id (uint32).
@@ -1080,17 +1356,23 @@ impl Statement {
         if pos < self.ctx {
             (true, d.flat_kv_offset(self.ctx, self.layer, value, pos, group))
         } else {
-            (false, d.flat_kv_offset(self.tokens, self.layer, value, pos - self.ctx, group))
+            (false, d.flat_kv_offset_of(self.ids(), self.tokens, self.layer, value, pos - self.ctx, group))
         }
     }
 
     /// Streams of `hidden::BUS`. Rms, FinalNorm: `rmsnorm`'s. Gemm and LmHead with N outputs:
     /// 0 = x, 1 + c = weight row c, 1 + N = the outputs. Score with N keys: 0 = the query row,
     /// 1 + c = key row c, 1 + N = the scores' halves. Embed: `embed::ID_STREAM` = the token id's
-    /// halves, `ROW_STREAM` = the row's words. The others: the inputs, then the output.
+    /// halves, `ROW_STREAM` = the row's words. Argmax: `argmax::LOGIT_STREAM` = the logits,
+    /// `argmax::ID_STREAM` = the next token id's halves. The others: the inputs, then the output.
     fn plan(&self) -> Plan {
         let d = &self.dims;
         match &self.op {
+            Op::Tokens => {
+                // every word of R1's token section, and of T: word j as word j of each's stream
+                let words = d.flat_hidden(self.ids()) / 4;
+                Plan { r1: self::words(2 * words, bind::R1_STREAM, 1), t: self::words(2 * words, bind::T_STREAM, 1), ..Plan::default() }
+            }
             Op::Embed => {
                 // the token id's halves in R1; R2's embed received as the words the AIR hashes
                 // as the row of embed.w at the private index
@@ -1103,6 +1385,13 @@ impl Statement {
                 let mut plan = Plan::new(vec![(R2::FinalNorm, each(0, d.hidden, STREAM_Y))], Some((W::Norm, vec![(0, each(0, d.hidden, STREAM_W))])));
                 plan.r1 = each(self.hidden_value(0), d.hidden, STREAM_X);
                 plan
+            }
+            Op::Argmax => {
+                // every logit, value i as value i of the logits' stream; the next position's
+                // token id in R1, as its two 16-bit halves
+                let mut r1 = Vec::new();
+                pick(&mut r1, [(self.next_id_value(), 0), (self.next_id_value() + 1, 1)], argmax::ID_STREAM);
+                Plan { r1, ..Plan::new(vec![(R2::Logits, each(0, d.vocab, argmax::LOGIT_STREAM))], None) }
             }
             Op::LmHead(e) => {
                 let k = d.hidden;
@@ -1187,9 +1476,9 @@ impl Statement {
             Op::State(h, e) => {
                 // the halves of the tile's scores (stream 0) and of the states read and written
                 // (stream 1), each under its position in its tensor
-                let (mut scores, mut states) = (Vec::new(), Vec::new());
+                let (mut scores, mut states, w) = (Vec::new(), Vec::new(), self.tile());
                 for t in self.tiles(e) {
-                    pick(&mut scores, (2 * TILE * t.index..2 * (TILE * t.index + t.keys)).map(|v| (v, v)), 0);
+                    pick(&mut scores, (2 * w * t.index..2 * (w * t.index + t.keys)).map(|v| (v, v)), 0);
                     let read = if t.prev { 4 * t.index + 4..4 * t.index + 6 } else { 0..0 };
                     pick(&mut states, read.chain(4 * t.index..4 * t.index + 4).map(|v| (v, v)), 1);
                 }
@@ -1199,8 +1488,8 @@ impl Statement {
                 // per key: its score (stream 0), its tile's maximum and, for a fused add, factor
                 // (stream 1), the sum of the entry before and the entry written (stream 2)
                 let (mut scores, mut states, mut entries) = (Vec::new(), Vec::new(), Vec::new());
-                for key in e.iter().map(|&n| soft::lane(n, self.token + 1)) {
-                    let (n, j) = (key.index, key.index / TILE);
+                for key in self.keys(e) {
+                    let (n, j) = (key.index, key.index / self.tile());
                     pick(&mut scores, (2 * n..2 * n + 2).map(|v| (v, v)), 0);
                     pick(&mut states, (4 * j..4 * j + if key.fused { 4 } else { 2 }).map(|v| (v, v)), 1);
                     let before = key.prev.map_or(0..0, |q| 3 * q + 1..3 * q + 3);
@@ -1229,7 +1518,7 @@ impl Statement {
                 let (mut probs, mut factors, mut acc, mut vals) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 let mut plan = Plan::default();
                 for b in self.blocks(*h, e) {
-                    let at = 4 * (b.index / 4) + 2;
+                    let at = 4 * (b.index / (self.tile() / norm::BLOCK)) + 2;
                     for _ in 0..n {
                         pick(&mut probs, (0..b.keys).map(|i| 3 * (norm::BLOCK * b.index + i)).map(|v| (v, v)), 1);
                         pick(&mut factors, (if b.rescale { at..at + 2 } else { 0..0 }).map(|v| (v, v)), 2);
@@ -1251,6 +1540,51 @@ impl Statement {
                 plan.r2.push((R2::Acc(*h), acc));
                 plan
             }
+            Op::End(h, e) => {
+                // per split: the accumulators of its last block (stream 0), its lanes' final sums
+                // (1), its max (2); the outputs o (3) and lse (4)
+                let (n, splits) = (d.head_dim, self.schedule().unwrap_or_default());
+                let (mut acc, mut lanes, mut max, mut o, mut lse) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for end in e.iter().filter_map(|&s| splits.get(s)).map(Split::split_end) {
+                    let s = end.split;
+                    pick(&mut acc, (2 * n * end.block..2 * n * (end.block + 1)).map(|v| (v, v)), splitkv::STREAM_ACC);
+                    pick(&mut lanes, end.lanes.iter().flatten().flat_map(|&q| [3 * q + 1, 3 * q + 2]).map(|v| (v, v)), splitkv::STREAM_SOFT);
+                    pick(&mut max, (4 * end.tile..4 * end.tile + 2).map(|v| (v, v)), splitkv::STREAM_STATE);
+                    pick(&mut o, (2 * n * s..2 * n * (s + 1)).map(|v| (v, v)), splitkv::STREAM_O);
+                    pick(&mut lse, (2 * s..2 * s + 2).map(|v| (v, v)), splitkv::STREAM_LSE);
+                }
+                Plan::new(vec![(R2::Acc(*h), acc), (R2::Soft(*h), lanes), (R2::State(*h), max), (R2::SplitO(*h), o), (R2::Lse(*h), lse)], None)
+            }
+            Op::Weights(e) => {
+                // per head row k: its splits' lse (stream 2k), each sent twice (the running
+                // maximum's candidate and the weight's operand), and their weights (2k + 1)
+                let filled = self.schedule().map_or(0, |s| splitkv::filled(&s));
+                let mut r2 = Vec::new();
+                for (k, &h) in e.iter().enumerate() {
+                    let (mut lse, mut w) = (Vec::new(), Vec::new());
+                    pick(&mut lse, (0..2 * filled).chain(0..2 * filled).map(|v| (v, v)), 2 * k);
+                    pick(&mut w, (0..2 * filled).map(|v| (v, v)), 2 * k + 1);
+                    r2.extend([(R2::Lse(h), lse), (R2::Weight(h), w)]);
+                }
+                Plan::new(r2, None)
+            }
+            Op::Combine(e) => {
+                // per head row k: its splits' o (stream 1 + 2k) and their weights (2 + 2k), a
+                // weight once per value of the row; the outputs, the heads' rows of one tensor (0)
+                let (n, filled) = (d.head_dim, self.schedule().map_or(0, |s| splitkv::filled(&s)));
+                let (mut r2, mut out) = (Vec::new(), Vec::new());
+                for (k, &h) in e.iter().enumerate() {
+                    let (mut o, mut w) = (Vec::new(), Vec::new());
+                    pick(&mut o, (0..2 * n * filled).map(|v| (v, v)), 1 + 2 * k);
+                    for _ in 0..n {
+                        pick(&mut w, (0..2 * filled).map(|v| (v, v)), 2 + 2 * k);
+                    }
+                    r2.extend([(R2::SplitO(h), o), (R2::Weight(h), w)]);
+                    pick(&mut out, (n * h..n * (h + 1)).map(|v| (v, v)), 0);
+                }
+                r2.push((R2::Fa2Out, out));
+                Plan::new(r2, None)
+            }
             Op::Silu(e) => Plan::new(vec![(R2::Gate, picks(e, 0)), (R2::Silu, picks(e, 1))], None),
             Op::Mul(e) => Plan::new(vec![(R2::Silu, picks(e, 0)), (R2::Up, picks(e, 1)), (R2::Mul, picks(e, 2))], None),
             Op::Res(e) => Plan::new(vec![(R2::Res1, picks(e, 0)), (R2::Down, picks(e, 1)), (R2::Res2, picks(e, 2))], None),
@@ -1260,9 +1594,22 @@ impl Statement {
 
     /// The tiles `e` of the token's keys: tile j holds the keys 64j .. min(64j + 64, token + 1),
     /// and every tile but the last one has one processed before it (tiles go last to first).
+    /// In a split-KV column, tiles of 128 keys, each in its split (`Split::tile`).
     fn tiles(&self, e: &[usize]) -> Vec<Tile> {
         let keys = self.token + 1;
+        if let Some(splits) = self.schedule() {
+            return e.iter().map(|&j| Self::split_of(&splits, j).tile(j)).collect();
+        }
         e.iter().map(|&j| Tile { index: j, keys: TILE.min(keys.saturating_sub(TILE * j)), prev: j + 1 < keys.div_ceil(TILE) }).collect()
+    }
+
+    /// The keys `e` with their lane chains (`soft::lane`); in a split-KV column, within their
+    /// split (`Split::key`).
+    fn keys(&self, e: &[usize]) -> Vec<soft::Key> {
+        match self.schedule() {
+            Some(splits) => e.iter().map(|&n| Self::split_of(&splits, n / SPLIT_TILE).key(n)).collect(),
+            None => e.iter().map(|&n| soft::lane(n, self.token + 1)).collect(),
+        }
     }
 
     /// The blocks `e` of head h's keys, with where each key's value row is: R0 for a cached
@@ -1276,8 +1623,13 @@ impl Statement {
             let (cached, offset) = self.kv_row(true, self.dims.kv_group(h), key);
             (if cached { STREAM_R0 } else { STREAM_R1 }, offset / 2)
         };
+        let splits = self.schedule();
         let block = |&b: &usize| {
-            let block = value::block(b, self.token + 1);
+            // in a split-KV column, within the block's split (`Split::block`)
+            let block = match &splits {
+                Some(splits) => Self::split_of(splits, b / splitkv::TILE_BLOCKS).block(b),
+                None => value::block(b, self.token + 1),
+            };
             Block { rows: (0..block.keys).map(|i| place(norm::BLOCK * b + i)).collect(), ..block }
         };
         e.iter().map(block).collect()
@@ -1306,9 +1658,16 @@ impl Statement {
         self.plan().r2.into_iter().map(|(g, _)| g).collect()
     }
 
-    /// The bytes of a tensor of R2 for this token.
+    /// The bytes of a tensor of R2 for this token: in a split-KV column, the states of 128-key
+    /// tiles, and per head row NS outputs o, log-sum-exps and weights.
     pub fn bytes(&self, g: R2) -> usize {
-        self.dims.r2_bytes(g, self.token + 1)
+        let keys = self.token + 1;
+        match (g, self.kv_split()) {
+            (R2::State(_), Some(_)) => 8 * keys.div_ceil(SPLIT_TILE),
+            (R2::SplitO(_), Some(s)) => 4 * s.ns * self.dims.head_dim,
+            (R2::Lse(_) | R2::Weight(_), Some(s)) => 4 * s.ns,
+            _ => self.dims.r2_bytes(g, keys),
+        }
     }
 
     /// The tensor of W and its rows the statement opens; no rows for a matrix opened at a
@@ -1321,8 +1680,14 @@ impl Statement {
     /// The bytes of R1 and of R0, each if the statement opens it.
     pub fn flats(&self) -> (Option<usize>, Option<usize>) {
         let plan = self.plan();
-        let bytes = |chunks: &[Chunk], tokens: usize, kv: bool| (!chunks.is_empty()).then(|| self.dims.flat_bytes(tokens, kv));
-        (bytes(&plan.r1, self.tokens, !self.dims.kv_rows), bytes(&plan.r0, self.ctx, true))
+        let bytes = |chunks: &[Chunk], ids: usize, tokens: usize, kv: bool| (!chunks.is_empty()).then(|| self.dims.flat_bytes_of(ids, tokens, kv));
+        (bytes(&plan.r1, self.ids(), self.tokens, !self.dims.kv_rows), bytes(&plan.r0, self.ctx, self.ctx, true))
+    }
+
+    /// The bytes of T, the client's commitment of the token ids, if the statement opens it: R1's
+    /// token section.
+    pub fn token_flat(&self) -> Option<usize> {
+        (!self.plan().t.is_empty()).then(|| self.dims.flat_hidden(self.ids()))
     }
 
     pub fn dummy(&self) -> Opened {
@@ -1332,7 +1697,7 @@ impl Statement {
         Opened {
             r2_key: [0; 8],
             r2: self.tensors().into_iter().map(|g| Message::dummy(self.bytes(g))).collect(),
-            r2_top: Message::dummy(32 * self.r2_groups()),
+            r2_top: Message::dummy(32 * self.r2_groups().max(1)),          // Tokens: no R2, none read
             w: self.weights().map(|(w, rows)| {
                 let (n, k) = d.w_shape(w);
                 Weights {
@@ -1344,6 +1709,7 @@ impl Statement {
             }),
             r1: flat(r1),
             r0: flat(r0),
+            t: flat(self.token_flat()),
         }
     }
 
@@ -1364,17 +1730,19 @@ impl Statement {
         let at = |what: String| move |e: String| Error::Opening(format!("{part}{what}: {e}"));
         let hashes = |name: &str| format!("{part}the openings do not hash to the {name} root");
 
-        // R2: the tensors, then the token's list
+        // R2: the tensors, then the token's list (none for Tokens, which reads R1 and T only)
         if o.r2.len() != plan.r2.len() {
             return Err(Error::Opening(format!("{part}{} tensors of R2 opened, the statement reads {}", o.r2.len(), plan.r2.len())));
         }
-        let key = public.key(b, o.r2_key, self.r2_key, "R2")?;
-        let mut tensors = Vec::with_capacity(plan.r2.len());
-        for ((g, chunks), m) in plan.r2.into_iter().zip(&o.r2) {
-            tensors.push((self.r2_index(g), b.open(key, m, chunks).map_err(at(g.name(l)))?.0));
+        if self.op != Op::Tokens {
+            let key = public.key(b, o.r2_key, self.r2_key, "R2")?;
+            let mut tensors = Vec::with_capacity(plan.r2.len());
+            for ((g, chunks), m) in plan.r2.into_iter().zip(&o.r2) {
+                tensors.push((self.r2_index(g), b.open(key, m, chunks).map_err(at(g.name(l)))?.0));
+            }
+            let (root, _) = b.open(key, &o.r2_top, listed(&tensors)).map_err(at("R2's tensor digests".into()))?;
+            public.root(b, root, self.r2_root, hashes("R2"));
         }
-        let (root, _) = b.open(key, &o.r2_top, listed(&tensors)).map_err(at("R2's tensor digests".into()))?;
-        public.root(b, root, self.r2_root, hashes("R2"));
 
         // W: the rows, their tensor's list (a vector is its own digest), the model's list
         if let Some((w, rows)) = plan.w {
@@ -1405,8 +1773,8 @@ impl Statement {
             indexed = Some(key);
         }
 
-        // R1 and R0: chunks of the one message, up to its root
-        for (name, chunks, flat, root, commitment) in [("R1", plan.r1, &o.r1, self.r1_root, self.r1_key), ("R0", plan.r0, &o.r0, self.r0_root, self.r0_key)] {
+        // R1, R0 and T: chunks of the one message, up to its root
+        for (name, chunks, flat, root, commitment) in [("R1", plan.r1, &o.r1, self.r1_root, self.r1_key), ("R0", plan.r0, &o.r0, self.r0_root, self.r0_key), ("T", plan.t, &o.t, self.t_root, self.t_key)] {
             if chunks.is_empty() {
                 continue;
             }
@@ -1424,17 +1792,39 @@ impl Statement {
         let d = &self.dims;
         match &self.op {
             Op::Embed => PocAir::Embed(self.embed_air(key.unwrap_or_default())),
+            // a column's RMSNorm over fewer than 16 tensor rows: the tree for them
+            Op::Rms | Op::Rms1 | Op::FinalNorm if self.small_tree().is_some() => self.rms_air(d.hidden).expect("a checked statement"),
+            Op::QkNorm(..) if self.small_tree().is_some() => self.rms_air(d.head_dim).expect("a checked statement"),
             Op::Rms | Op::Rms1 | Op::FinalNorm => PocAir::Rms(HiddenRmsNormAir { h: d.hidden }),
             Op::QkNorm(..) => PocAir::Rms(HiddenRmsNormAir { h: d.head_dim }),
+            Op::Argmax => PocAir::Argmax(ArgmaxAir { vocab: d.vocab }),
+            Op::Tokens => PocAir::Bind(BindAir { words: d.flat_hidden(self.ids()) / 4 }),
+            Op::Gemm(proj, e) if self.splits != 1 => PocAir::SplitK(SplitKAir::new(d.r2_values(proj.io().0), e.len(), self.splits).expect("a checked statement")),
             Op::Gemm(proj, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.r2_values(proj.io().0), m: 1, n: e.len() }, fp32: false }),
             Op::LmHead(e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.hidden, m: 1, n: e.len() }, fp32: false }),
             Op::GemmV(e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.hidden, m: 1, n: e.len() }, fp32: false }),
             Op::Score(_, e) => PocAir::KWalk(HiddenKWalkAir { shape: Shape { k: d.head_dim, m: 1, n: e.len() }, fp32: true }),
             Op::Rope(_, e) => PocAir::Rope(RopeAir { rows: self.rope_rows(e) }),
+            // a split-KV column: the main loop's AIRs on 128-key tiles (`splitkv.rs`)
+            Op::State(_, e) if self.kv_split().is_some() => PocAir::SplitState(SplitStateAir { tiles: self.tiles(e), scale: d.scale_log2() }),
+            Op::Soft(_, e) if self.kv_split().is_some() => PocAir::SplitSoft(SplitSoftAir { keys: self.keys(e), scale: d.scale_log2() }),
+            Op::Value(h, e) if self.kv_split().is_some() => PocAir::SplitValue(SplitValueAir { blocks: self.blocks(*h, e), dim: d.head_dim }),
             Op::State(_, e) => PocAir::State(StateAir { tiles: self.tiles(e), scale: d.scale_log2() }),
-            Op::Soft(_, e) => PocAir::Soft(SoftAir { keys: e.iter().map(|&n| soft::lane(n, self.token + 1)).collect(), scale: d.scale_log2() }),
+            Op::Soft(_, e) => PocAir::Soft(SoftAir { keys: self.keys(e), scale: d.scale_log2() }),
             Op::Norm(e) => PocAir::Norm(NormAir { heads: e.iter().map(|&h| norm::head(h, self.token + 1)).collect(), dim: d.head_dim }),
             Op::Value(h, e) => PocAir::Value(ValueAir { blocks: self.blocks(*h, e), dim: d.head_dim }),
+            Op::End(_, e) => {
+                let splits = self.schedule().expect("a checked statement");
+                PocAir::SplitEnd(SplitEndAir { ends: e.iter().map(|&s| splits[s].split_end()).collect(), dim: d.head_dim, scale: d.softmax_scale() })
+            }
+            Op::Weights(e) => {
+                let (ns, filled) = (self.kv_split().expect("a checked statement").ns, self.schedule().map_or(0, |s| splitkv::filled(&s)));
+                PocAir::CombineWeights(CombineWeightsAir { rows: e.iter().map(|_| HeadRow { splits: ns, filled }).collect() })
+            }
+            Op::Combine(e) => {
+                let filled = self.schedule().map_or(0, |s| splitkv::filled(&s));
+                PocAir::CombineOut(CombineOutAir { rows: e.iter().map(|&h| OutRow { head: h, filled }).collect(), dim: d.head_dim })
+            }
             Op::Silu(e) => PocAir::Point(PointAir { kind: Kind::Silu, n: e.len() }),
             Op::Mul(e) => PocAir::Point(PointAir { kind: Kind::Mul, n: e.len() }),
             Op::Res(e) | Op::Res1(e) => PocAir::Point(PointAir { kind: Kind::Add, n: e.len() }),
@@ -1455,6 +1845,21 @@ impl Statement {
     /// The trace of the operation's AIR on the opened inputs, and whether the committed
     /// outputs are what it computes. Fails if the inputs are out of the AIR's scope.
     pub(crate) fn op_trace(&self, o: &Opened) -> Result<(RowMajorMatrix<Val>, Result<(), Error>), Error> {
+        if let PocAir::Bind(air) = self.op_air(None) {
+            // R1's words of the token section, and T's, as (first half, second half)
+            let words = |f: &Option<Flat>, name: &str| -> Result<Vec<(u16, u16)>, Error> {
+                let f = f.as_ref().ok_or_else(|| Error::Opening(format!("{name} is not opened")))?;
+                let v = span(&f.msg, 0, 2 * air.words).map_err(|e| Error::Opening(format!("{name}: {e}")))?;
+                Ok(v.chunks(2).map(|h| (h[0], h[1])).collect())
+            };
+            let (r1, t) = (words(&o.r1, "R1")?, words(&o.t, "T")?);
+            let id = |(lo, hi): (u16, u16)| u32::from(lo) | u32::from(hi) << 16;
+            let relation = match r1.iter().zip(&t).position(|(a, b)| a != b) {
+                Some(j) => Err(Error::Relation(format!("word {j} of the token ids is {} in R1, {} in T", id(r1[j]), id(t[j])))),
+                None => Ok(()),
+            };
+            return Ok((air.trace::<Val>(&r1), relation));
+        }
         let (d, l, tensors) = (&self.dims, self.layer, self.tensors());
         if o.r2.len() != tensors.len() {
             return Err(Error::Opening(format!("{} tensors of R2 opened, the statement reads {}", o.r2.len(), tensors.len())));
@@ -1517,12 +1922,19 @@ impl Statement {
                 let row = values(row).map_err(at)?;
                 (trace, all(0)?.into_iter().zip(row).enumerate().map(|(j, (committed, computed))| (j, committed.into(), computed.into())).collect())
             }
-            (Op::FinalNorm, PocAir::Rms(air)) => {
+            (Op::FinalNorm, PocAir::Rms(HiddenRmsNormAir { h }) | PocAir::RmsTree(RmsNormTreeAir { h, .. })) => {
                 // x: the token's hidden state in R1
-                let x = flat(false, self.hidden_value(0), air.h)?;
+                let x = flat(false, self.hidden_value(0), h)?;
                 let y = all(0)?;
-                let wit = rmsnorm::trace::<Val>(&x, &rows(0)?)?;
+                let wit = self.rms_trace(&x, &rows(0)?)?;
                 (wit.trace, (0..y.len()).map(|j| (j, y[j].into(), wit.y[j].into())).collect())
+            }
+            (Op::Argmax, PocAir::Argmax(_)) => {
+                // the first index of the maximum of the logits, and the next position's token id
+                let wit = argmax::trace::<Val>(&all(0)?)?;
+                let id = flat(false, self.next_id_value(), 2)?;
+                what = "R1's token ids".into();
+                (wit.trace, vec![(self.token + 1, u32::from(id[0]) | u32::from(id[1]) << 16, wit.token as u32)])
             }
             (Op::Res(e), PocAir::Point(air)) if self.last_res() => {
                 // the output: the token's hidden state in R1
@@ -1532,18 +1944,24 @@ impl Statement {
                 let outputs = e.iter().zip(&results).map(|(&j, &r)| Ok((j, flat(false, self.hidden_value(j), 1)?[0].into(), r.into())));
                 (trace, outputs.collect::<Result<_, Error>>()?)
             }
-            (Op::Rms | Op::Rms1 | Op::QkNorm(..), PocAir::Rms(air)) => {
-                // one row of air.h values: the whole tensor, or head e of it
-                let start = if let Op::QkNorm(_, e) = &self.op { air.h * e[0] } else { 0 };
-                let row = |t: usize| (start..start + air.h).map(|j| at(t, j)).collect::<Result<Vec<u16>, Error>>();
+            (Op::Rms | Op::Rms1 | Op::QkNorm(..), PocAir::Rms(HiddenRmsNormAir { h }) | PocAir::RmsTree(RmsNormTreeAir { h, .. })) => {
+                // one row of h values: the whole tensor, or head e of it
+                let start = if let Op::QkNorm(_, e) = &self.op { h * e[0] } else { 0 };
+                let row = |t: usize| (start..start + h).map(|j| at(t, j)).collect::<Result<Vec<u16>, Error>>();
                 let (x, y) = (row(0)?, row(1)?);
-                let wit = rmsnorm::trace::<Val>(&x, &rows(0)?)?;
+                let wit = self.rms_trace(&x, &rows(0)?)?;
                 (wit.trace, (0..y.len()).map(|j| (start + j, y[j].into(), wit.y[j].into())).collect())
             }
             (Op::Gemm(_, e) | Op::LmHead(e), PocAir::KWalk(air)) => {
                 let b: Vec<Vec<u16>> = e.iter().map(|&n| rows(n)).collect::<Result<_, _>>()?;
                 let (trace, results) = kwalk(&all(0)?, &b, air.height())?;
                 let outputs = e.iter().zip(&results).map(|(&n, &r)| Ok((n, at(out, n)?.into(), fp32_to_bf16_rne(r).into())));
+                (trace, outputs.collect::<Result<_, Error>>()?)
+            }
+            (Op::Gemm(_, e), PocAir::SplitK(air)) => {
+                let b: Vec<Vec<u16>> = e.iter().map(|&n| rows(n)).collect::<Result<_, _>>()?;
+                let (trace, results) = air.trace::<Val>(&all(0)?, &b.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+                let outputs = e.iter().zip(&results).map(|(&n, r)| Ok((n, at(out, n)?.into(), r.bf16.into())));
                 (trace, outputs.collect::<Result<_, Error>>()?)
             }
             (Op::GemmV(e), PocAir::KWalk(air)) => {
@@ -1574,27 +1992,40 @@ impl Statement {
                 let outputs = e.iter().zip(&results).map(|(&j, &r)| Ok((j, committed(j)?.into(), r.into())));
                 (trace, outputs.collect::<Result<_, Error>>()?)
             }
-            (Op::State(..), PocAir::State(air)) => {
-                let inputs = air.tiles.iter().map(|t| {
-                    let scores = (0..t.keys).map(|i| fp32(0, 2 * (TILE * t.index + i))).collect::<Result<Vec<u32>, Error>>()?;
+            (Op::State(_, e), air @ (PocAir::State(_) | PocAir::SplitState(_))) => {
+                // 64-key tiles, or 128 in a split-KV column
+                let (tiles, w) = (self.tiles(e), self.tile());
+                let inputs = tiles.iter().map(|t| {
+                    let scores = (0..t.keys).map(|i| fp32(0, 2 * (w * t.index + i))).collect::<Result<Vec<u32>, Error>>()?;
                     Ok((scores, if t.prev { Some(fp32(1, 4 * t.index + 4)?) } else { None }))
                 });
-                let (trace, states) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let inputs = inputs.collect::<Result<Vec<_>, Error>>()?;
+                let (trace, states) = match air {
+                    PocAir::State(air) => air.trace::<Val>(&inputs)?,
+                    PocAir::SplitState(air) => air.trace::<Val>(&inputs)?,
+                    _ => unreachable!(),
+                };
                 let mut outputs = Vec::new();
-                for (t, (mx, r)) in air.tiles.iter().zip(states) {
+                for (t, (mx, r)) in tiles.iter().zip(states) {
                     outputs.extend([(2 * t.index, fp32(1, 4 * t.index)?, mx), (2 * t.index + 1, fp32(1, 4 * t.index + 2)?, r)]);
                 }
                 (trace, outputs)
             }
-            (Op::Soft(..), PocAir::Soft(air)) => {
-                let inputs = air.keys.iter().map(|key| {
-                    let (n, j) = (key.index, key.index / TILE);
+            (Op::Soft(_, e), air @ (PocAir::Soft(_) | PocAir::SplitSoft(_))) => {
+                let keys = self.keys(e);
+                let inputs = keys.iter().map(|key| {
+                    let (n, j) = (key.index, key.index / self.tile());
                     let r = if key.fused { fp32(1, 4 * j + 2)? } else { 0 };
                     Ok((fp32(0, 2 * n)?, fp32(1, 4 * j)?, r, key.prev.map(|q| fp32(2, 3 * q + 1)).transpose()?))
                 });
-                let (trace, entries) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let inputs = inputs.collect::<Result<Vec<_>, Error>>()?;
+                let (trace, entries) = match air {
+                    PocAir::Soft(air) => air.trace::<Val>(&inputs)?,
+                    PocAir::SplitSoft(air) => air.trace::<Val>(&inputs)?,
+                    _ => unreachable!(),
+                };
                 let mut outputs = Vec::new();
-                for (key, (p16, l)) in air.keys.iter().zip(entries) {
+                for (key, (p16, l)) in keys.iter().zip(entries) {
                     let n = key.index;
                     outputs.extend([(n, at(2, 3 * n)?.into(), p16.into()), (n, fp32(2, 3 * n + 1)?, l)]);
                 }
@@ -1619,21 +2050,81 @@ impl Statement {
                 }
                 (trace, outputs)
             }
-            (Op::Value(h, _), PocAir::Value(air)) => {
+            (Op::Value(h, e), air @ (PocAir::Value(_) | PocAir::SplitValue(_))) => {
                 // the tensors: the entries, the states if a block rescales, the accumulators
-                let n = air.dim;
-                let inputs = air.blocks.iter().map(|b| {
+                let (n, blocks, per) = (d.head_dim, self.blocks(*h, e), self.tile() / norm::BLOCK);
+                let inputs = blocks.iter().map(|b| {
                     let acc = b.prev.map(|p| (0..n).map(|i| fp32(out, 2 * (n * p + i))).collect::<Result<Vec<u32>, Error>>()).transpose()?;
-                    let r = if b.rescale { Some(fp32(1, 4 * (b.index / 4) + 2)?) } else { None };
+                    let r = if b.rescale { Some(fp32(1, 4 * (b.index / per) + 2)?) } else { None };
                     let p = (0..b.keys).map(|i| at(0, 3 * (norm::BLOCK * b.index + i))).collect::<Result<Vec<u16>, Error>>()?;
                     let v = (0..b.keys).map(|i| kv(true, d.kv_group(*h), norm::BLOCK * b.index + i, 0, n)).collect::<Result<Vec<_>, Error>>()?;
                     Ok(value::Inputs { acc, r, p, v })
                 });
-                let (trace, after) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let inputs = inputs.collect::<Result<Vec<_>, Error>>()?;
+                let (trace, after) = match air {
+                    PocAir::Value(air) => air.trace::<Val>(&inputs)?,
+                    PocAir::SplitValue(air) => air.trace::<Val>(&inputs)?,
+                    _ => unreachable!(),
+                };
                 let mut outputs = Vec::new();
-                for (b, acc) in air.blocks.iter().zip(after) {
+                for (b, acc) in blocks.iter().zip(after) {
                     for (i, y) in acc.into_iter().enumerate() {
                         outputs.push((n * b.index + i, fp32(out, 2 * (n * b.index + i))?, y));
+                    }
+                }
+                (trace, outputs)
+            }
+            (Op::End(h, _), PocAir::SplitEnd(air)) => {
+                // the tensors: acc, soft, state (the inputs), o, lse (the outputs)
+                let n = air.dim;
+                let inputs = air.ends.iter().map(|e| {
+                    let acc = (0..n).map(|i| fp32(0, 2 * (n * e.block + i))).collect::<Result<Vec<u32>, Error>>()?;
+                    let mut lanes = [None; norm::LANES];
+                    for (lane, key) in lanes.iter_mut().zip(e.lanes) {
+                        *lane = key.map(|q| fp32(1, 3 * q + 1)).transpose()?;
+                    }
+                    Ok((acc, lanes, fp32(2, 4 * e.tile)?))
+                });
+                let (trace, ends) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                // o[s][i] as value n·s + i, lse[s] as n·NS + s
+                let ns = self.kv_split().map_or(0, |s| s.ns);
+                what = format!("L{l}/fa2/{h}/o and lse (lse[s] as value {} + s)", n * ns);
+                let mut outputs = Vec::new();
+                for (e, (o, lse)) in air.ends.iter().zip(ends) {
+                    for (i, y) in o.into_iter().enumerate() {
+                        outputs.push((n * e.split + i, fp32(3, 2 * (n * e.split + i))?, y));
+                    }
+                    outputs.push((n * ns + e.split, fp32(4, 2 * e.split)?, lse));
+                }
+                (trace, outputs)
+            }
+            (Op::Weights(e), PocAir::CombineWeights(air)) => {
+                // per head row k: its lse (tensor 2k) and its weights (2k + 1)
+                let inputs = air.rows.iter().enumerate().map(|(k, r)| (0..r.filled).map(|s| fp32(2 * k, 2 * s)).collect::<Result<Vec<u32>, Error>>());
+                let (trace, weights) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let ns = self.kv_split().map_or(0, |s| s.ns);
+                what = format!("the combine's weights of L{l} (head h's split s as value {ns}·h + s)");
+                let mut outputs = Vec::new();
+                for (k, (&h, w)) in e.iter().zip(weights).enumerate() {
+                    for (s, &y) in w.w.iter().enumerate() {
+                        outputs.push((ns * h + s, fp32(2 * k + 1, 2 * s)?, y));
+                    }
+                }
+                (trace, outputs)
+            }
+            (Op::Combine(e), PocAir::CombineOut(air)) => {
+                // per head row k: its splits' o (tensor 2k) and weights (2k + 1); the outputs last
+                let n = air.dim;
+                let inputs = air.rows.iter().enumerate().map(|(k, r)| {
+                    let w = (0..r.filled).map(|s| fp32(2 * k + 1, 2 * s)).collect::<Result<Vec<u32>, Error>>()?;
+                    let o = (0..r.filled).map(|s| (0..n).map(|i| fp32(2 * k, 2 * (n * s + i))).collect::<Result<Vec<u32>, Error>>()).collect::<Result<Vec<_>, Error>>()?;
+                    Ok((w, o))
+                });
+                let (trace, rows) = air.trace::<Val>(&inputs.collect::<Result<Vec<_>, Error>>()?)?;
+                let mut outputs = Vec::new();
+                for (&h, row) in e.iter().zip(rows) {
+                    for (i, y) in row.into_iter().enumerate() {
+                        outputs.push((n * h + i, at(out, n * h + i)?.into(), y.into()));
                     }
                 }
                 (trace, outputs)
@@ -1843,12 +2334,26 @@ pub enum PocAir {
     Embed(EmbedAir),
     Rms(HiddenRmsNormAir),
     KWalk(HiddenKWalkAir),
+    SplitK(SplitKAir),
     Point(PointAir),
     Rope(RopeAir),
     State(StateAir),
     Soft(SoftAir),
     Norm(NormAir),
     Value(ValueAir),
+    /// FlashAttention's split-KV kernel (`splitkv.rs`, `combine.rs`).
+    SplitState(SplitStateAir),
+    SplitSoft(SplitSoftAir),
+    SplitValue(SplitValueAir),
+    SplitEnd(SplitEndAir),
+    CombineWeights(CombineWeightsAir),
+    CombineOut(CombineOutAir),
+    /// RMSNorm over fewer than 16 tensor rows (`rmsnorm_tree.rs`), and the next token
+    /// (`argmax.rs`): a column's.
+    RmsTree(RmsNormTreeAir),
+    Argmax(ArgmaxAir),
+    /// The binding of the token ids to the client's commitment (`bind.rs`).
+    Bind(BindAir),
     Open(OpenAir),
 }
 
@@ -1858,12 +2363,22 @@ macro_rules! each_air {
             PocAir::Embed($a) => $e,
             PocAir::Rms($a) => $e,
             PocAir::KWalk($a) => $e,
+            PocAir::SplitK($a) => $e,
             PocAir::Point($a) => $e,
             PocAir::Rope($a) => $e,
             PocAir::State($a) => $e,
             PocAir::Soft($a) => $e,
             PocAir::Norm($a) => $e,
             PocAir::Value($a) => $e,
+            PocAir::SplitState($a) => $e,
+            PocAir::SplitSoft($a) => $e,
+            PocAir::SplitValue($a) => $e,
+            PocAir::SplitEnd($a) => $e,
+            PocAir::CombineWeights($a) => $e,
+            PocAir::CombineOut($a) => $e,
+            PocAir::RmsTree($a) => $e,
+            PocAir::Argmax($a) => $e,
+            PocAir::Bind($a) => $e,
             PocAir::Open($a) => $e,
         }
     };
@@ -1966,7 +2481,7 @@ pub fn shared_compressions(parts: &[Statement]) -> Result<usize, Error> {
             read("W top".into(), 32 * d.w_groups(), &mut [slot(d.w_index(l, w))].into_iter());
         }
         let (r1, r0) = st.flats();
-        for (name, bytes, chunks) in [("R1", r1, &plan.r1), ("R0", r0, &plan.r0)] {
+        for (name, bytes, chunks) in [("R1", r1, &plan.r1), ("R0", r0, &plan.r0), ("T", st.token_flat(), &plan.t)] {
             if let Some(bytes) = bytes {
                 read(name.into(), bytes, &mut chunks.iter().map(|c| c.index));
             }

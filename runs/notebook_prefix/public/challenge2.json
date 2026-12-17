@@ -11096,8 +11096,7 @@
    "sampled_bits_fraction": 0.0004809678722127712,
    "work_weighted_mean_element": 4294.388565980475,
    "sampled": 953,
-   "skippable_work_if_token_challenged": 6911551.768812485,
-   "skippable_work_overall": 1727887942.2031212
+   "skippable_work_if_token_challenged": 6911551.768812485
   },
   "435": {
    "lam": 2.3823513080915513e-07,
@@ -11112,9 +11111,20 @@
    "sampled_bits_fraction": 0.0004219551736704817,
    "work_weighted_mean_element": 4197.533741575157,
    "sampled": 948,
-   "skippable_work_if_token_challenged": 6755669.942412419,
-   "skippable_work_overall": 1688917485.603105
+   "skippable_work_if_token_challenged": 6755669.942412419
   }
  },
- "layer0_tokens": []
+ "request": {
+  "positions": 500,
+  "challenged": 2,
+  "forced": 1,
+  "evasion": 0.2,
+  "positions_for_detection": 400
+ },
+ "layer0_tokens": [],
+ "randomness": {
+  "fresh": false,
+  "pinned_seed": 7,
+  "note": "challenges from a pinned verifier_seed: predictable to the prover, for a reproducible demonstration only"
+ }
 }

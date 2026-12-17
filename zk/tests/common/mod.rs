@@ -16,10 +16,12 @@ pub use poc_zk::poc::Proj;
 use poc_zk::rope;
 use poc_zk::norm;
 use poc_zk::soft;
-use poc_zk::state::{self, TILE};
+use poc_zk::splitkv;
+use poc_zk::state::{self, TILE, Tile};
 use poc_zk::value;
+use poc_zk::combine;
 use poc_zk::stark::Val;
-use poc_zk::{rmsnorm, silu};
+use poc_zk::{argmax, rmsnorm, rmsnorm_tree, silu};
 use serde_json::{Value, json};
 
 /// A deterministic byte stream (xorshift).
@@ -220,12 +222,67 @@ pub fn flat_spot(st: &Statement) -> Option<(bool, usize)> {
         _ if d.kv_rows && matches!(st.op, Op::Score(..) | Op::GemmV(_) | Op::Rope(Qk::K, _) | Op::Value(..)) => None,
         Op::Embed => Some((false, 2 * st.id_value())),
         Op::FinalNorm => Some((false, 2 * st.hidden_value(17))),
+        Op::Argmax => Some((false, 2 * st.next_id_value())),
         Op::Res(e) if st.layer + 1 == d.layers => Some((false, 2 * st.hidden_value(e[0]))),
         Op::Score(h, e) => Some(st.kv_row(false, d.kv_group(*h), e[0])),
         Op::GemmV(e) => Some((false, st.kv_row(true, e[0] / d.head_dim, st.token).1 + 2 * (e[0] % d.head_dim))),
         Op::Rope(Qk::K, e) => Some((false, 2 * st.key_value(e[0]))),
         Op::Value(h, e) => Some(st.kv_row(true, d.kv_group(*h), norm::BLOCK * e[0])),
         _ => None,
+    }
+}
+
+/// Tile j of the token's keys as the statement's AIR has it: 64 keys, or in a split-KV column 128
+/// within the tile's split.
+pub fn tile_of(st: &Statement, j: usize) -> Tile {
+    let keys = st.token + 1;
+    match st.schedule() {
+        Some(splits) => splits.iter().find(|s| s.tiles.contains(&j)).unwrap().tile(j),
+        None => Tile { index: j, keys: TILE.min(keys - TILE * j), prev: j + 1 < keys.div_ceil(TILE) },
+    }
+}
+
+/// Key n's lane chain as the statement's AIR has it.
+pub fn key_of(st: &Statement, n: usize) -> soft::Key {
+    match st.schedule() {
+        Some(splits) => splits.iter().find(|s| s.tiles.contains(&(n / splitkv::SPLIT_TILE))).unwrap().key(n),
+        None => soft::lane(n, st.token + 1),
+    }
+}
+
+/// Block b as the statement's AIR has it (without its value rows).
+pub fn block_of(st: &Statement, b: usize) -> value::Block {
+    match st.schedule() {
+        Some(splits) => splits.iter().find(|s| s.tiles.contains(&(b / splitkv::TILE_BLOCKS))).unwrap().block(b),
+        None => value::block(b, st.token + 1),
+    }
+}
+
+/// The splits with keys of a split-KV column's head rows.
+pub fn filled(st: &Statement) -> usize {
+    splitkv::filled(&st.schedule().unwrap())
+}
+
+/// An FP32 value's halves at v, v + 1 of a tensor of them.
+fn fp32_of(t: &[u16], v: usize) -> u32 {
+    u32::from(t[v]) | u32::from(t[v + 1]) << 16
+}
+
+fn set_fp32(t: &mut [u16], v: usize, x: u32) {
+    (t[v], t[v + 1]) = (x as u16, (x >> 16) as u16);
+}
+
+/// The high half of a random FP32 value made a magnitude in [1, 16): a log-sum-exp of a real row.
+fn moderate(hi: u16) -> u16 {
+    (hi & 0x807F) | ((127 + (hi >> 7 & 3)) << 7)
+}
+
+/// RMSNorm's output for a row of x and w on the statement's tree: a column's for fewer than 16
+/// tensor rows (`Statement::small_tree`), else `rmsnorm.rs`'s.
+pub fn rms_y(st: &Statement, x: &[u16], w: &[u16]) -> Vec<u16> {
+    match st.small_tree() {
+        Some(rows) => rmsnorm_tree::trace::<Val>(x, w, rows).unwrap().y,
+        None => rmsnorm::trace::<Val>(x, w).unwrap().y,
     }
 }
 
@@ -256,6 +313,8 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
     };
     let mut rows: BTreeMap<usize, Vec<u16>> = st.weights().map_or(BTreeMap::new(), |(w, rows)| rows.iter().map(|&n| (n, bf16(100 + n as u64, d.w_shape(w).1))).collect());
     match &st.op {
+        // T: R1's token section (`commit`)
+        Op::Tokens => {}
         Op::Embed => {
             // R1's token id, the row of embed.w at it, and R2's embed that row
             let id = token_id(st, salt);
@@ -266,7 +325,13 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
         }
         Op::FinalNorm => {
             let x = bf16_at(&r1, 2 * st.hidden_value(0), d.hidden);
-            r2[0] = rmsnorm::trace::<Val>(&x, &rows[&0]).unwrap().y;
+            r2[0] = rms_y(st, &x, &rows[&0]);
+        }
+        Op::Argmax => {
+            // R1's id at the next position: the first index of the maximum of the logits
+            let id = argmax::argmax(&r2[0]).unwrap() as u32;
+            let at = 2 * st.next_id_value();
+            r1[at..at + 4].copy_from_slice(&id.to_le_bytes());
         }
         Op::Res(e) if st.layer + 1 == d.layers => {
             for &j in e {
@@ -274,12 +339,20 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
                 r1[at..at + 2].copy_from_slice(&add(r2[0][j], r2[1][j]).to_le_bytes());
             }
         }
-        Op::Rms | Op::Rms1 => r2[1] = rmsnorm::trace::<Val>(&r2[0], &rows[&0]).unwrap().y,
+        Op::Rms | Op::Rms1 => r2[1] = rms_y(st, &r2[0], &rows[&0]),
         Op::QkNorm(_, e) => {
             for &h in e {
                 let (lo, hi) = (d.head_dim * h, d.head_dim * (h + 1));
-                let y = rmsnorm::trace::<Val>(&r2[0][lo..hi], &rows[&0]).unwrap().y;
+                let y = rms_y(st, &r2[0][lo..hi], &rows[&0]);
                 r2[1][lo..hi].copy_from_slice(&y);
+            }
+        }
+        Op::Gemm(_, e) if st.splits > 1 => {
+            // split-K: the chunks' chains and the partials' sum (`splitk.rs`)
+            let b: Vec<&[u16]> = e.iter().map(|n| rows[n].as_slice()).collect();
+            let (_, results) = poc_zk::splitk::SplitKAir::new(r2[0].len(), e.len(), st.splits).unwrap().trace::<Val>(&r2[0], &b).unwrap();
+            for (&n, r) in e.iter().zip(&results) {
+                r2[1][n] = r.bf16;
             }
         }
         Op::Gemm(_, e) | Op::LmHead(e) => {
@@ -325,13 +398,14 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
         }
         Op::State(_, e) => {
             // tiles go last to first: a tile reads the state of the one after it
-            let keys = st.token + 1;
+            let w = st.tile();
             let mut tiles = e.clone();
             tiles.sort_unstable_by(|a, b| b.cmp(a));
             let fp32 = |t: &[u16], v: usize| u32::from(t[v]) | u32::from(t[v + 1]) << 16;
             for j in tiles {
-                let scores: Vec<u32> = (TILE * j..keys.min(TILE * (j + 1))).map(|n| fp32(&r2[0], 2 * n)).collect();
-                let prev = (j + 1 < keys.div_ceil(TILE)).then(|| fp32(&r2[1], 4 * j + 4));
+                let tile = tile_of(st, j);
+                let scores: Vec<u32> = (w * j..w * j + tile.keys).map(|n| fp32(&r2[0], 2 * n)).collect();
+                let prev = tile.prev.then(|| fp32(&r2[1], 4 * j + 4));
                 let (mx, r) = state::state(&scores, prev, d.scale_log2()).unwrap();
                 r2[1][4 * j..4 * j + 4].copy_from_slice(&[mx as u16, (mx >> 16) as u16, r as u16, (r >> 16) as u16]);
             }
@@ -339,15 +413,14 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
         Op::Soft(_, e) => {
             // a lane adds its keys tile by tile from the last one, in the order of `soft::lane`:
             // a key that continues another of the statement takes the sum written there
-            let keys = st.token + 1;
-            let fp32 = |t: &[u16], v: usize| u32::from(t[v]) | u32::from(t[v + 1]) << 16;
-            let mut order: Vec<soft::Key> = e.iter().map(|&n| soft::lane(n, keys)).collect();
-            order.sort_by_key(|k| (std::cmp::Reverse(k.index / TILE), k.index % TILE));
+            let (fp32, w) = (|t: &[u16], v: usize| u32::from(t[v]) | u32::from(t[v + 1]) << 16, st.tile());
+            let mut order: Vec<soft::Key> = e.iter().map(|&n| key_of(st, n)).collect();
+            order.sort_by_key(|k| (std::cmp::Reverse(k.index / w), k.index % w));
             // the states and sums read are random patterns: make them non-negative normal numbers
             r2[1].iter_mut().skip(1).step_by(2).for_each(|v| *v &= 0x7FFF);
             r2[2].iter_mut().skip(2).step_by(3).for_each(|v| *v &= 0x7FFF);
             for key in order {
-                let (n, j) = (key.index, key.index / TILE);
+                let (n, j) = (key.index, key.index / w);
                 let entry = soft::soft(fp32(&r2[0], 2 * n), fp32(&r2[1], 4 * j), fp32(&r2[1], 4 * j + 2), key.prev.map(|q| fp32(&r2[2], 3 * q + 1)), key.fused, d.scale_log2());
                 let (p16, l) = entry.unwrap();
                 r2[2][3 * n..3 * n + 3].copy_from_slice(&[p16, l as u16, (l >> 16) as u16]);
@@ -368,12 +441,12 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
         Op::Value(h, e) => {
             // blocks go tile by tile from the last one: a block of the statement that follows
             // another takes the accumulators written there
-            let (n, keys, acc_t) = (d.head_dim, st.token + 1, r2.len() - 1);
+            let (n, acc_t, per) = (d.head_dim, r2.len() - 1, st.tile() / norm::BLOCK);
             let fp32 = |t: &[u16], v: usize| u32::from(t[v]) | u32::from(t[v + 1]) << 16;
             let mut order = e.clone();
-            order.sort_by_key(|&b| (std::cmp::Reverse(b / 4), b));
+            order.sort_by_key(|&b| (std::cmp::Reverse(b / per), b));
             for b in order {
-                let block = value::block(b, keys);
+                let block = block_of(st, b);
                 let row = |i: usize| {
                     if d.kv_rows {
                         let (t, at) = kv(true, d.kv_group(*h), norm::BLOCK * b + i);
@@ -384,13 +457,53 @@ pub fn data_with(st: &Statement, salt: u64) -> Data {
                 };
                 let x = value::Inputs {
                     acc: block.prev.map(|p| (0..n).map(|i| fp32(&r2[acc_t], 2 * (n * p + i))).collect()),
-                    r: block.rescale.then(|| fp32(&r2[1], 4 * (b / 4) + 2)),
+                    r: block.rescale.then(|| fp32(&r2[1], 4 * (b / per) + 2)),
                     p: (0..block.keys).map(|i| r2[0][3 * (norm::BLOCK * b + i)]).collect(),
                     v: (0..block.keys).map(row).collect(),
                 };
                 for (i, y) in value::value(&x, n).unwrap().into_iter().enumerate() {
                     (r2[acc_t][2 * (n * b + i)], r2[acc_t][2 * (n * b + i) + 1]) = (y as u16, (y >> 16) as u16);
                 }
+            }
+        }
+        Op::End(_, e) => {
+            // tensors acc, soft, state, o, lse: per split its end from its last block, its
+            // lanes' final sums (non-negative normal numbers) and its max
+            let (n, splits) = (d.head_dim, st.schedule().unwrap());
+            r2[1].iter_mut().skip(2).step_by(3).for_each(|v| *v &= 0x7FFF);
+            for &s in e {
+                let end = splits[s].split_end();
+                let acc: Vec<u32> = (0..n).map(|i| fp32_of(&r2[0], 2 * (n * end.block + i))).collect();
+                let lanes = end.lanes.map(|q| q.map(|q| fp32_of(&r2[1], 3 * q + 1)));
+                let (o, lse) = splitkv::split_end(&acc, lanes, fp32_of(&r2[2], 4 * end.tile), d.softmax_scale()).unwrap();
+                for (i, &y) in o.iter().enumerate() {
+                    set_fp32(&mut r2[3], 2 * (n * s + i), y);
+                }
+                set_fp32(&mut r2[4], 2 * s, lse);
+            }
+        }
+        Op::Weights(e) => {
+            // per head row: its lse (tensor 2k), made the log-sum-exps of a real row, and the
+            // weights from them (2k + 1)
+            let (ns, filled) = (st.kv_split().unwrap().ns, filled(st));
+            for k in 0..e.len() {
+                r2[2 * k].iter_mut().skip(1).step_by(2).for_each(|v| *v = moderate(*v));
+                let lse: Vec<u32> = (0..filled).map(|s| fp32_of(&r2[2 * k], 2 * s)).collect();
+                let w = combine::combine_weights(&lse, ns).unwrap();
+                for (s, &y) in w.w.iter().enumerate() {
+                    set_fp32(&mut r2[2 * k + 1], 2 * s, y);
+                }
+            }
+        }
+        Op::Combine(e) => {
+            // per head row: its splits' o (tensor 2k) and weights (2k + 1, positive); the outputs
+            let (n, filled, out) = (d.head_dim, filled(st), r2.len() - 1);
+            for (k, &h) in e.iter().enumerate() {
+                r2[2 * k + 1].iter_mut().skip(1).step_by(2).for_each(|v| *v &= 0x7FFF);
+                let w: Vec<u32> = (0..filled).map(|s| fp32_of(&r2[2 * k + 1], 2 * s)).collect();
+                let o: Vec<Vec<u32>> = (0..filled).map(|s| (0..n).map(|i| fp32_of(&r2[2 * k], 2 * (n * s + i))).collect()).collect();
+                let y = combine::combine_out(&w, &o).unwrap();
+                r2[out][n * h..n * (h + 1)].copy_from_slice(&y);
             }
         }
         Op::Score(h, e) => {
@@ -426,12 +539,15 @@ pub struct Committed {
     pub w: Option<Hier>,
     pub r1: Option<FlatCommit>,
     pub r0: Option<FlatCommit>,
+    /// T, the client's commitment of the token ids: R1's token section under its own key.
+    pub t: Option<FlatCommit>,
 }
 
 pub const R2_KEY: u64 = 2;
 pub const W_KEY: u64 = 1;
 pub const R1_KEY: u64 = 3;
 pub const R0_KEY: u64 = 4;
+pub const T_KEY: u64 = 5;
 
 pub fn commit(st: &Statement, data: &Data) -> Committed {
     let (d, l) = (st.dims, st.layer);
@@ -451,13 +567,15 @@ pub fn commit(st: &Statement, data: &Data) -> Committed {
         Hier::new("W", key(W_KEY), d.w_groups(), 6, vec![(d.w_index(l, w), w.name(l), values, (n > 1).then_some(k))])
     });
     let flat = |tree: &'static str, seed: u64, msg: &Vec<u8>| (!msg.is_empty()).then(|| FlatCommit { tree, key: key(seed), msg: Tree::new(&key(seed), msg.clone()) });
-    Committed { r2, w, r1: flat("R1", R1_KEY, &data.r1), r0: flat("R0", R0_KEY, &data.r0) }
+    let t = st.token_flat().map(|n| FlatCommit { tree: "T", key: key(T_KEY), msg: Tree::new(&key(T_KEY), data.r1[..n].to_vec()) });
+    Committed { r2, w, r1: flat("R1", R1_KEY, &data.r1), r0: flat("R0", R0_KEY, &data.r0), t }
 }
 
 /// The statement with the roots of `c`.
 pub fn with_roots(st: &Statement, c: &Committed) -> Statement {
     let flat = |f: &Option<FlatCommit>| f.as_ref().map_or([0; 8], |f| f.msg.root());
-    Statement { r2_root: c.r2.root(), w_root: c.w.as_ref().map_or([0; 8], Hier::root), r1_root: flat(&c.r1), r0_root: flat(&c.r0), ..st.clone() }
+    let r2_root = if st.r2_groups() == 0 { [0; 8] } else { c.r2.root() };
+    Statement { r2_root, w_root: c.w.as_ref().map_or([0; 8], Hier::root), r1_root: flat(&c.r1), r0_root: flat(&c.r0), t_root: flat(&c.t), ..st.clone() }
 }
 
 /// Each element's openings, as `Prover.prove` makes them: the inputs, then the output.
@@ -471,6 +589,11 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
     // the token's hidden state in R1, from value j on
     let hidden = |j: usize, n: usize| c.r1.as_ref().unwrap().open("hidden", st.token - st.ctx, 2 * st.hidden_value(j), 2 * st.hidden_value(j + n));
     match &st.op {
+        Op::Tokens => {
+            // R1's token section and T's message, whole
+            let n = st.token_flat().unwrap();
+            vec![(None, vec![c.r1.as_ref().unwrap().open("tokens", 0, 0, n), c.t.as_ref().unwrap().open("tokens", 0, 0, n)])]
+        }
         Op::Embed => {
             // the row committed whole: the data's, at R1's token id as the prover opens it
             let rows = c.w.as_ref().unwrap().groups[&d.w_index(l, W::Embed)].rows.as_ref().unwrap();
@@ -479,6 +602,11 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
             vec![(None, vec![r1.open("tokens", st.token - st.ctx, at, at + 4), w(W::Embed, id), r2(R2::Prev, 0, 1, 2 * d.hidden)])]
         }
         Op::FinalNorm => vec![(None, vec![hidden(0, d.hidden), w(W::Norm, 0), row(R2::FinalNorm)])],
+        Op::Argmax => {
+            // every logit, and the token id of the next position in R1
+            let at = 2 * st.next_id_value();
+            vec![(None, vec![r2(R2::Logits, 0, d.vocab, 2), c.r1.as_ref().unwrap().open("tokens", st.token - st.ctx + 1, at, at + 4)])]
+        }
         Op::LmHead(e) => e.iter().map(|&n| (Some(n), vec![row(R2::FinalNorm), w(W::Embed, n), one(R2::Logits, n)])).collect(),
         Op::Res(e) if l + 1 == d.layers => e.iter().map(|&j| (Some(j), vec![one(R2::Res1, j), one(R2::Down, j), hidden(j, 1)])).collect(),
         Op::Rms => vec![(None, vec![row(R2::Res1), w(W::Rms2, 0), row(R2::Rms2)])],
@@ -507,10 +635,11 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
             e.iter().map(|&j| (Some(j), vec![row(R2::Rms1), w(W::V, j), out(j)])).collect()
         }
         Op::State(h, e) => {
-            let keys = st.token + 1;
+            let w = st.tile();
             let open = |j: usize| {
-                let mut o = vec![r2(R2::Score(*h), TILE * j, TILE.min(keys - TILE * j), 4)];
-                if j + 1 < keys.div_ceil(TILE) {
+                let tile = tile_of(st, j);
+                let mut o = vec![r2(R2::Score(*h), w * j, tile.keys, 4)];
+                if tile.prev {
                     o.push(r2(R2::State(*h), j + 1, 1, 8));
                 }
                 o.push(r2(R2::State(*h), j, 1, 8));
@@ -520,8 +649,8 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
         }
         Op::Soft(h, e) => {
             let open = |n: usize| {
-                let key = soft::lane(n, st.token + 1);
-                let mut o = vec![r2(R2::Score(*h), n, 1, 4), r2(R2::State(*h), n / TILE, 1, 8)];
+                let key = key_of(st, n);
+                let mut o = vec![r2(R2::Score(*h), n, 1, 4), r2(R2::State(*h), n / st.tile(), 1, 8)];
                 o.extend(key.prev.map(|q| r2(R2::Soft(*h), q, 1, 6)));
                 o.push(r2(R2::Soft(*h), n, 1, 6));
                 o
@@ -540,7 +669,7 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
         Op::Value(h, e) => {
             let (n, g) = (d.head_dim, d.kv_group(*h));
             let open = |b: usize| {
-                let block = value::block(b, st.token + 1);
+                let block = block_of(st, b);
                 let mut o = vec![r2(R2::Soft(*h), norm::BLOCK * b, block.keys, 6)];
                 for key in norm::BLOCK * b..norm::BLOCK * b + block.keys {
                     if d.kv_rows {
@@ -553,12 +682,33 @@ pub fn openings(st: &Statement, c: &Committed) -> Vec<(Option<usize>, Vec<Value>
                 }
                 o.extend(block.prev.map(|p| r2(R2::Acc(*h), p, 1, 4 * n)));
                 if block.rescale {
-                    o.push(r2(R2::State(*h), b / 4, 1, 8));
+                    o.push(r2(R2::State(*h), b / (st.tile() / norm::BLOCK), 1, 8));
                 }
                 o.push(r2(R2::Acc(*h), b, 1, 4 * n));
                 o
             };
             e.iter().map(|&b| (Some(b), open(b))).collect()
+        }
+        Op::End(h, e) => {
+            // as `decode_column.Column.inputs`: the last block's accumulators, the lanes' final
+            // keys, the state of the split's lowest tile; the outputs o and lse
+            let (n, splits) = (d.head_dim, st.schedule().unwrap());
+            let open = |s: usize| {
+                let end = splits[s].split_end();
+                let mut o = vec![r2(R2::Acc(*h), end.block, 1, 4 * n)];
+                o.extend(end.lanes.iter().flatten().map(|&q| r2(R2::Soft(*h), q, 1, 6)));
+                o.extend([r2(R2::State(*h), end.tile, 1, 8), r2(R2::SplitO(*h), s, 1, 4 * n), r2(R2::Lse(*h), s, 1, 4)]);
+                o
+            };
+            e.iter().map(|&s| (Some(s), open(s))).collect()
+        }
+        Op::Weights(e) => {
+            let (ns, filled) = (st.kv_split().unwrap().ns, filled(st));
+            e.iter().map(|&h| (Some(h), vec![r2(R2::Lse(h), 0, filled, 4), r2(R2::Weight(h), 0, 1, 4 * ns)])).collect()
+        }
+        Op::Combine(e) => {
+            let (n, ns, filled) = (d.head_dim, st.kv_split().unwrap().ns, filled(st));
+            e.iter().map(|&h| (Some(h), vec![r2(R2::Weight(h), 0, 1, 4 * ns), r2(R2::SplitO(h), 0, filled, 4 * n), r2(R2::Fa2Out, h, 1, 2 * n)])).collect()
         }
         Op::Rope(qk, e) => {
             let (n, norm) = (d.head_dim, qk.io().1);
@@ -616,9 +766,13 @@ pub fn blank(layer: usize, op: Op, tokens: usize, token: usize, ctx: usize) -> S
         r1_key: kc(R1_KEY),
         r0_root: [0; 8],
         r0_key: kc(R0_KEY),
+        t_root: [0; 8],
+        t_key: kc(T_KEY),
         cos,
         sin,
         layer0: false,
+        splits: 1,
+        column: None,
     }
 }
 

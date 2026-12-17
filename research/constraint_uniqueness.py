@@ -17,7 +17,8 @@ Inputs and outputs of a row:
     value it sends over the trace is one of them.  The schedule of an operation's rows is preprocessed, so a prover
     cannot move a message to another row; with every row's outputs fixed by its inputs, the trace's are, row after
     row.  The first row has no row before it: a column that every row hands on unchanged (RMSNorm's r, fixed on
-    its tail row) is given to it by the row after.
+    its tail row) is given to it by the row after; so is the first row of a segment the row before hands nothing
+    on to (a head row of the split-KV combine, whose logsum is fixed on its l-row).
 
 What it shows and what not.  Per row the answer is exact over the field (every equation is modulo the Goldilocks
 prime, every column a field element, a lookup is membership in its table).  It is a statement about the rows checked,
@@ -53,8 +54,14 @@ through, not that another output exists; "OTHER" is another output, with the wit
 constraints out: the check must then find another output wherever the constraint is needed.  `--verbose` prints the
 steps of every row.
 
+A row the solver does not get through can be split along a gadget it contains: `--ask COLS` checks whether the row's
+inputs fix the gadget's input columns, the gadget's own export with that row's operands checks its output, and `--pin
+COLS` gives the row the columns that output fixes, at their honest values.  The gadget's constraints in the row are
+its own (the same `eval`), so the three together prove the row's outputs fixed.
+
     POC_ZK_EXPORT=/tmp/x cargo test --release export      (in zk/; writes /tmp/x/*.json)
     python research/constraint_uniqueness.py /tmp/x [--jobs N] [--only NAME] [--limit ROWS | --kinds N | --rows R,..] [--verbose]
+        [--ask COLS | --pin COLS]
 
 needs z3-solver.
 """
@@ -270,13 +277,13 @@ def system(air, r, known):
     prev = air.polys(air.prev_order, r, "prev", known) if air.linked else {}
     cons = [own[c] for c in air.constraints if not air.next[c]] + [prev[c] for c in air.linked]
     outs = [(own[c], 0) for c in air.linked]                   # what the row hands to the next one
-    if r == 0:
-        # the first row has no row before it: a column that every row hands on unchanged (next.c = c, a value
-        # fixed on another row, like RMSNorm's r) is given to it by the next row
-        for c in air.linked:
-            s = single(own[c])
-            if s and air.repeats(c):
-                cons.append(own[c])
+    # the first row has no row before it: a column that every row hands on unchanged (next.c = c, a value fixed on
+    # another row, like RMSNorm's r) is given to it by the next row.  So is the first row of a segment of rows that
+    # hand a column on (a head row of the split-KV combine: the row before hands it nothing, its constraint vanishes)
+    for c in air.linked:
+        s = single(own[c])
+        if s and air.repeats(c) and (r == 0 or const(prev[c]) == 0):
+            cons.append(own[c])
     lookups = []
     for k, m in enumerate(air.messages):
         bus, fields, count = m["bus"], [own[f] for f in m["fields"]], own[m["count"]]
@@ -414,7 +421,7 @@ def check_row(air, r, timeout):
 
 def attempt(air, r, timeout, large):
     honest = air.rows[r]
-    known = {i: honest[i] for i in air.inputs}
+    known = {i: honest[i] for i in list(air.inputs) + PINNED_COLUMNS}
     pinned, rounds, hopeless, at_once = 0, 0, set(), large is None
     cons, lookups, _ = system(air, r, {})
     if any(value(p, honest) for p in cons) or not all(member(air, look, honest) for look in lookups):
@@ -427,8 +434,8 @@ def attempt(air, r, timeout, large):
         for p, v in outs:
             if const(p) not in (None, v):
                 return "BROKEN", "an output is fixed to another value than the honest one"
-        outs = [(p, v) for p, v in outs if const(p) is None]
-        open_outputs = [o for o in air.outputs if o not in known]
+        outs = [(p, v) for p, v in outs if const(p) is None and not ASKED_COLUMNS]
+        open_outputs = [o for o in (ASKED_COLUMNS or air.outputs) if o not in known]
         if not outs and not open_outputs:
             return "fixed", f"pinned {pinned}" if pinned else ""
         problem = Problem(air, cons, lookups, outs, timeout)
@@ -837,6 +844,8 @@ class Problem:
 
 
 AIRS = {}
+PINNED_COLUMNS = []                                            # --pin
+ASKED_COLUMNS = []                                             # --ask
 START = time.time()
 
 
@@ -890,11 +899,17 @@ def main():
     ap.add_argument("--kinds", type=int, default=0, help="rows of every kind of row (by the selectors) instead of --limit")
     ap.add_argument("--rows", default="", help="these rows instead of a sample, e.g. 0,128,255")
     ap.add_argument("--verbose", action="store_true", help="the steps of every row")
+    ap.add_argument("--pin", default="", help="columns every checked row takes as known, at its honest values: a claim "
+                    "another check proves (a gadget's output, by the gadget's own check on that row's inputs)")
+    ap.add_argument("--ask", default="", help="these columns instead of the outputs: whether the row's inputs (and --pin) "
+                    "fix them, e.g. a gadget's inputs inside an operation's row")
     ap.add_argument("--without", default="", help="constraints (by place in eval) and lookups (L and place) to leave out, "
                     "e.g. 30,L7: the check must then find another output where the constraint is needed")
     a = ap.parse_args()
     if a.verbose:
         os.environ["UNIQUENESS_VERBOSE"] = "1"
+    PINNED_COLUMNS.extend(int(c) for c in filter(None, a.pin.split(",")))
+    ASKED_COLUMNS.extend(int(c) for c in filter(None, a.ask.split(",")))
     for k in filter(None, a.without.split(",")):
         DROP["lookups" if k[0] == "L" else "constraints"].add(int(k.lstrip("L")))
     paths = sorted(p for p in glob.glob(os.path.join(a.dir, "*.json")) if not a.only or a.only in os.path.basename(p))

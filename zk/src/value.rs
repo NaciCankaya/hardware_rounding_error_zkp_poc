@@ -63,15 +63,21 @@ pub struct Block {
 /// `prev_block` and the rescale of `fa2_row`, for block b of a token with `keys` keys; `rows`
 /// are filled by the caller.
 pub fn block(b: usize, keys: usize) -> Block {
-    let (blocks, tiles, tile) = (keys.div_ceil(BLOCK), keys.div_ceil(TILE), b / 4);
-    let prev = if b % 4 != 0 {
+    block_in::<TILE>(b, keys)
+}
+
+/// `block` for tiles of W keys, W / 16 blocks each.
+pub fn block_in<const W: usize>(b: usize, keys: usize) -> Block {
+    let per = W / BLOCK;
+    let (blocks, tiles, tile) = (keys.div_ceil(BLOCK), keys.div_ceil(W), b / per);
+    let prev = if b % per != 0 {
         Some(b - 1)
     } else if tile + 1 == tiles {
         None
     } else {
-        Some((4 * tile + 7).min(blocks - 1))
+        Some((per * tile + 2 * per - 1).min(blocks - 1))
     };
-    Block { index: b, keys: BLOCK.min(keys.saturating_sub(BLOCK * b)), prev, rescale: b % 4 == 0 && tile + 1 < tiles, rows: vec![] }
+    Block { index: b, keys: BLOCK.min(keys.saturating_sub(BLOCK * b)), prev, rescale: b % per == 0 && tile + 1 < tiles, rows: vec![] }
 }
 
 /// The inputs of one block: the accumulators before it, the factor, the keys' probabilities
@@ -102,7 +108,7 @@ pub fn value(x: &Inputs, dim: usize) -> Result<Vec<u32>, OutOfScope> {
 }
 
 #[derive(Clone, Debug)]
-pub struct ValueAir {
+pub struct ValueAir<const W: usize = TILE> {
     pub blocks: Vec<Block>,
     /// Values per head row.
     pub dim: usize,
@@ -140,7 +146,7 @@ struct ValueCols<T> {
 
 const NUM_COLS: usize = size_of::<ValueCols<u8>>();
 
-impl ValueAir {
+impl<const W: usize> ValueAir<W> {
     pub fn height(&self) -> usize {
         (self.blocks.len() * self.dim).max(MIN_HEIGHT).next_power_of_two()
     }
@@ -175,7 +181,7 @@ impl ValueAir {
     }
 }
 
-impl<F: Field> BaseAir<F> for ValueAir {
+impl<F: Field, const W: usize> BaseAir<F> for ValueAir<W> {
     fn width(&self) -> usize {
         NUM_COLS
     }
@@ -193,7 +199,7 @@ impl<F: Field> BaseAir<F> for ValueAir {
                 (s.active, s.chained, s.rescale) = (F::ONE, F::from_bool(block.prev.is_some()), F::from_bool(block.rescale));
                 s.acc_in_at = F::from_usize(block.prev.map_or(0, |b| 2 * (self.dim * b + d)));
                 s.acc_out_at = F::from_usize(2 * (self.dim * block.index + d));
-                s.r_at = if block.rescale { F::from_usize(4 * (block.index / 4) + 2) } else { F::ZERO };
+                s.r_at = if block.rescale { F::from_usize(4 * (block.index / (W / BLOCK)) + 2) } else { F::ZERO };
                 for (i, &(stream, at)) in block.rows.iter().enumerate() {
                     (s.key[i], s.p_at[i]) = (F::ONE, F::from_usize(3 * (BLOCK * block.index + i)));
                     (s.v_stream[i], s.v_at[i]) = (F::from_usize(stream), F::from_usize(at + d));
@@ -216,7 +222,7 @@ impl<F: Field> BaseAir<F> for ValueAir {
     }
 }
 
-impl<AB: InteractionBuilder> Air<AB> for ValueAir
+impl<AB: InteractionBuilder, const W: usize> Air<AB> for ValueAir<W>
 where
     AB::F: Field,
 {

@@ -1,0 +1,48 @@
+{
+ "sequences": {
+  "0": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.25772762298583984
+  },
+  "1": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.18884730339050293
+  },
+  "2": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.23934674263000488
+  },
+  "3": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.280609130859375
+  }
+ },
+ "columns": {
+  "3/1860": {
+   "root": "8531c0f93d9eb4facaa91dbd1a590f28a84b7e176a510ee829502774587beba0",
+   "key_commitment": "b045faf31f411668e09659546b9248274baad0ed403ad04b56393ccf81ca48c0",
+   "groups": 8642,
+   "leaves": 6712682,
+   "chunks": 103334,
+   "data_bytes": 100922368,
+   "tree_bytes_kept": 1185888,
+   "hash_seconds_python": 17.315706729888916,
+   "column": {
+    "sequence": 3,
+    "position": 1860,
+    "forward": 10,
+    "rows": 4,
+    "fa2_splits": 8,
+    "split_k": {
+     "o": 2,
+     "down": 3
+    },
+    "lm_head": true
+   },
+   "commit_seconds": 17.394914150238037,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  }
+ },
+ "replay_kernels_as_schedule_implies": true
+}

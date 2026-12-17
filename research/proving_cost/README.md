@@ -19,7 +19,11 @@ BLAKE3 AIR's quotient and the commitments of its trace), so
   its row length, RMSNorm rows to the hidden size, and log2(weight bytes / Qwen3-4B's) more Merkle-path
   compressions per weight opening. Attention elements are those of the PoC (head dimension 128).
 - **Elements per operation**: the PoC's own sampling (`poc/sampling.py`: work-weighted, p = min(1,
-  λ × work)) and batching (`poc/zk.py`).
+  λ × work)) and batching (`poc/zk.py`). The expected number of batches of an operation, whose sampled
+  count N is random, is approximated by max(P(N > 0), E[N] / cap). That is a lower bound on the exact
+  E[⌈N / cap⌉] = Σⱼ P(N > j × cap). The coefficients were fitted with the approximation. With them held
+  fixed, the exact count raises a Qwen3-4B token's predicted compressions by 1.0% at 500 positions,
+  1.3% at 8,000 and 0.4% at 32,000 (work weighting, `phi` = 0.1%; computed in an independent review).
 - **K**: measured (`measure_prove.py`): CPU time of the prove phase (the proof processes and the Python
   prover, from getrusage, equal to Slurm's TotalCPU) per compression.
 
@@ -27,12 +31,13 @@ BLAKE3 AIR's quotient and the commitments of its trace), so
 
 64 Slurm CPUs = 32 cores of a Xeon Platinum 8480CL (two hardware threads each), 16 proofs at a time
 on 4 threads each; AVX-512 build, the patched p3-fri (no hangs), the Python prover's thread pools at
-1 (`poc/jobs.py`). Two challenged tokens per run; per challenged token below. Threshold: the share of
-a token's computation whose faking is caught with the stated confidence. Predicted: compressions the
+1 (`poc/jobs.py`). Two challenged tokens per run. Compressions are the run's (both tokens); samples,
+core-hours and CPU-hours are per challenged token. Threshold: the share of a token's computation whose
+faking is caught with the stated confidence once that token is challenged. Predicted: compressions the
 model predicted from the sampled elements, before proving (`data/predictions/`). Every run verified
 and accepted.
 
-| model | context | confidence | threshold | samples per token | compressions | predicted | CPU-s per compression | core-h per token | CPU-h per token |
+| model | context | confidence | threshold | samples per token | compressions, both tokens | predicted | CPU-s per compression | core-h per token | CPU-h per token |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Qwen3-32B | 500 | 90% | 1% | 234 | 300,982 | +9.0% | 0.0139 | 0.29 | 0.0052 |
 | Qwen3-32B | 500 | 70% | 0.1% | 1,194 | 1,187,214 | +3.0% | 0.0146 | 1.20 | 0.0214 |

@@ -1,0 +1,114 @@
+{
+ "sequences": {
+  "0": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.25858163833618164
+  },
+  "1": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.14296269416809082
+  },
+  "2": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.22783589363098145
+  },
+  "3": {
+   "replay_reproduces_root": true,
+   "rebuild_seconds_cpu": 0.2860281467437744
+  }
+ },
+ "columns": {
+  "3/768": {
+   "root": "05359db95c657b9d336bb60d7581dc387dba10ca8d1121d9121767e83962790c",
+   "key_commitment": "afaf1e94876b3ff4861c0376ac609dd72fcfe9659c840600d34d729269e42fdc",
+   "groups": 5185,
+   "leaves": 3944554,
+   "chunks": 45437,
+   "data_bytes": 43119872,
+   "tree_bytes_kept": 586624,
+   "hash_seconds_python": 40.870490312576294,
+   "column": {
+    "sequence": 3,
+    "position": 768,
+    "forward": 0,
+    "rows": 7404,
+    "fa2_splits": 1,
+    "split_k": {},
+    "lm_head": false
+   },
+   "commit_seconds": 40.92660164833069,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  },
+  "3/1248": {
+   "root": "d2c7aae74b2fec23e1f36ca7427d484ffcbe43a7fb4ceec97a181dbffe8316c2",
+   "key_commitment": "cc40436892c2733230d9f0d07dd131f191ab00a7393c8108667d6b83ca670094",
+   "groups": 5185,
+   "leaves": 5093098,
+   "chunks": 67325,
+   "data_bytes": 66408704,
+   "tree_bytes_kept": 734080,
+   "hash_seconds_python": 33.85245966911316,
+   "column": {
+    "sequence": 3,
+    "position": 1248,
+    "forward": 0,
+    "rows": 7404,
+    "fa2_splits": 1,
+    "split_k": {},
+    "lm_head": false
+   },
+   "commit_seconds": 33.8968620300293,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  },
+  "3/1276": {
+   "root": "4bd6c973318cb34fe83a6278634a7937f40f1d5c19c77f62be32b9a1cd35d84d",
+   "key_commitment": "74959202afa445e1bcfb1fd7d81cfb7d1efb5c19965d3daf6d5f4a1957a07f47",
+   "groups": 5185,
+   "leaves": 5158762,
+   "chunks": 67325,
+   "data_bytes": 67321088,
+   "tree_bytes_kept": 734080,
+   "hash_seconds_python": 71.6414942741394,
+   "column": {
+    "sequence": 3,
+    "position": 1276,
+    "forward": 0,
+    "rows": 7404,
+    "fa2_splits": 1,
+    "split_k": {},
+    "lm_head": false
+   },
+   "commit_seconds": 71.79366540908813,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  },
+  "3/1860": {
+   "root": "65371ec99372a601c1ca741f609468f08a3c0bd52a382e2e918e2a0fa6d7e9df",
+   "key_commitment": "773800d35683d5e13184d32016eb35ce160ded22d83c1d9fb30a26c21c685720",
+   "groups": 8642,
+   "leaves": 6712682,
+   "chunks": 103334,
+   "data_bytes": 100922368,
+   "tree_bytes_kept": 1185888,
+   "hash_seconds_python": 61.33927917480469,
+   "column": {
+    "sequence": 3,
+    "position": 1860,
+    "forward": 10,
+    "rows": 4,
+    "fa2_splits": 8,
+    "split_k": {
+     "o": 2,
+     "down": 3
+    },
+    "lm_head": true
+   },
+   "commit_seconds": 61.41780924797058,
+   "fa2_rows_computed": 1152,
+   "fa2_heads_differing_from_hardware": 0
+  }
+ },
+ "replay_kernels_as_schedule_implies": true
+}

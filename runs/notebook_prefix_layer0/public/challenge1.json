@@ -2,5 +2,10 @@
  "tokens": [
   385,
   434
- ]
+ ],
+ "randomness": {
+  "fresh": false,
+  "pinned_seed": 7,
+  "note": "challenges from a pinned verifier_seed: predictable to the prover, for a reproducible demonstration only"
+ }
 }

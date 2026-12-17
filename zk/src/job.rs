@@ -11,29 +11,40 @@
 //!  "layer0": bool,                                                           the token's layer-0 spot check: R2 is
 //!                                                                            the check's commitment (`poc::L0_GROUPS`)
 //!  "scale": c,                                                               the softmax's c, an FP32 pattern
+//!  "column": {"rows", "n_tokens", "lm_head",                                 a column of a generated batch
+//!             "fa2": {"splits", "t_max", "tile"}},                           (`poc::Column`): the forward's rows,
+//!                                                                            R1's token ids, the LM head's run,
+//!                                                                            FlashAttention's split-KV schedule
+//!                                                                            (null: the standard kernel); absent
+//!                                                                            for a prefill token
 //!  "bundle": {"rows": R, "parts": P},                                        the caps of `plan`; default `BUNDLE`
 //!  "batches": [{"layer": l,
 //!               "op": "rms" | "gate" | "up" | "down" | "silu" | "mul" | "res" | "rms1" | "q" | "k" | "v" | "o"
 //!                     | "qnorm" | "knorm" | "res1" | "score" | "qrope" | "krope" | "state" | "soft" | "norm" | "value"
-//!                     | "embed" | "final_norm" | "lm_head",                 `poc::Op::parse`; the layer of embed
-//!                                                                            is 0, of final_norm and lm_head the last
-//!               "head": h,                                                   score, state, soft, value
+//!                     | "embed" | "final_norm" | "lm_head"                  `poc::Op::parse`; the layer of embed
+//!                     | "end" | "weights" | "combine" | "argmax",           is 0, of final_norm, lm_head and argmax
+//!                                                                            the last
+//!               "head": h,                                                   score, state, soft, value, end
 //!               "rope": {"cos": [...], "sin": [...]},                        qrope, krope: the position's tables
-//!               "elements": [...],                                           none for rms, rms1, embed, final_norm
+//!               "splits": s,                                                 a GEMM's split-K (`splitk.rs`): K in
+//!                                                                            s chunks; 1 if absent
+//!               "elements": [...],                                           none for rms, rms1, embed, final_norm,
+//!                                                                            argmax, tokens
 //!               "challenge": [...],                                          verify: the challenged elements, if more
 //!               "absent": bool,                                              verify: the prover gave no proof of it
-//!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them
-//!                         "R1", "R1key", "R0", "R0key"},                     if the batch reads them
+//!               "roots": {"W", "Wkey", "R2", "R2key",                        hex, as the PoC publishes them (no R2
+//!                         "R1", "R1key", "R0", "R0key", "T", "Tkey"},        for tokens); R1, R0, T if the batch
+//!                                                                            reads them
 //!               "layout": {"r2_groups", "w_groups",
 //!                          "index": {"R2": {tensor: index}, "W": {tensor: index}},
-//!                          "flat": {"R1" | "R0": {"bytes", "leaves": [[group, leaf, offset]]}}},
+//!                          "flat": {"R1" | "R0" | "T": {"bytes", "leaves": [[group, leaf, offset]]}}},
 //!               "proof": path,                                               of a bundle's first batch: written by
 //!                                                                            prove, read by verify
 //!               "witness": path}]}                                           prove only
 //! ```
 //!
 //! `layout` is the PoC's (`b3commit.Hier`, `r1.Layout`): the number of tensors of R2 and W, the
-//! index of every tensor the statement opens, and for R1 and R0 the message's length and the
+//! index of every tensor the statement opens, and for R1, R0 and T the message's length and the
 //! byte offset of every leaf read. A statement is rejected unless it is what `poc::Dims` gives. A witness file is `{"elements": [{"element", "openings"}]}`: the
 //! batch's elements in order (`null` for rms, rms1, embed and final_norm), each with its
 //! openings as the placeholder's witness holds them (`b3commit.open_hier`), bytes in hex (the
@@ -41,7 +52,7 @@
 //!
 //! ```text
 //! {"tree", "group", "start", "count", "key",
-//!  "chunks": [{"index", "bytes", "path"}], "rows", "top": {"index", "bytes", "path"}}     no rows, no top for R1, R0
+//!  "chunks": [{"index", "bytes", "path"}], "rows", "top": {"index", "bytes", "path"}}     no rows, no top for R1, R0, T
 //! ```
 //!
 //! A path lists the sibling chaining values from the chunk up, `null` where the node is
@@ -100,7 +111,40 @@ pub struct Jobs {
     /// The caps of a bundle; `BUNDLE` if none.
     #[serde(default)]
     pub bundle: Option<Caps>,
+    /// A column of a generated batch (`poc::Statement::column`); none: a prefill token.
+    #[serde(default)]
+    pub column: Option<ColumnJob>,
     pub batches: Vec<Batch>,
+}
+
+/// A column of a generated batch as `poc/decode_column.py` describes it, from the batch's shape.
+#[derive(Deserialize)]
+pub struct ColumnJob {
+    /// The rows of the forward that computes the column.
+    pub rows: usize,
+    /// The token ids in R1.
+    pub n_tokens: usize,
+    /// The LM head runs on the column.
+    pub lm_head: bool,
+    /// FlashAttention's split-KV schedule; none: the standard kernel.
+    #[serde(default)]
+    pub fa2: Option<Fa2Job>,
+}
+
+/// A decode step's split-KV schedule: its splits, the batch's longest row in keys
+/// (params.seqlen_k), and the keys per tile.
+#[derive(Deserialize)]
+pub struct Fa2Job {
+    pub splits: usize,
+    pub t_max: usize,
+    pub tile: usize,
+}
+
+impl ColumnJob {
+    pub fn column(&self) -> poc::Column {
+        let kv_split = self.fa2.as_ref().map(|f| poc::KvSplit { ns: f.splits, max_keys: f.t_max, tile: f.tile });
+        poc::Column { rows: self.rows, ids: self.n_tokens, head: self.lm_head, kv_split }
+    }
 }
 
 #[derive(Deserialize)]
@@ -113,6 +157,9 @@ pub struct Batch {
     /// The RoPE tables of the token's position, for the RoPE operations.
     #[serde(default)]
     pub rope: Option<RopeTables>,
+    /// A GEMM's split-K: K in this many chunks (`poc::Statement::splits`); none: 1.
+    #[serde(default)]
+    pub splits: Option<usize>,
     #[serde(default)]
     pub elements: Vec<usize>,
     /// The challenged elements, where `elements` are only those the prover could prove.
@@ -140,10 +187,11 @@ pub struct Roots {
     pub w: String,
     #[serde(rename = "Wkey")]
     pub w_key: String,
-    #[serde(rename = "R2")]
-    pub r2: String,
-    #[serde(rename = "R2key")]
-    pub r2_key: String,
+    /// R2's; none for Tokens, which reads no tensor of R2.
+    #[serde(rename = "R2", default)]
+    pub r2: Option<String>,
+    #[serde(rename = "R2key", default)]
+    pub r2_key: Option<String>,
     #[serde(rename = "R1", default)]
     pub r1: Option<String>,
     #[serde(rename = "R1key", default)]
@@ -152,6 +200,11 @@ pub struct Roots {
     pub r0: Option<String>,
     #[serde(rename = "R0key", default)]
     pub r0_key: Option<String>,
+    /// T, the client's commitment of the token ids (`bind.rs`), if the batch reads it.
+    #[serde(rename = "T", default)]
+    pub t: Option<String>,
+    #[serde(rename = "Tkey", default)]
+    pub t_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -240,15 +293,19 @@ impl Batch {
             op: Op::parse(&self.op, self.head, elements)?,
             w_root: root(&self.roots.w)?,
             w_key: root(&self.roots.w_key)?,
-            r2_root: root(&self.roots.r2)?,
-            r2_key: root(&self.roots.r2_key)?,
+            r2_root: flat(&self.roots.r2)?,
+            r2_key: flat(&self.roots.r2_key)?,
             r1_root: flat(&self.roots.r1)?,
             r1_key: flat(&self.roots.r1_key)?,
             r0_root: flat(&self.roots.r0)?,
             r0_key: flat(&self.roots.r0_key)?,
+            t_root: flat(&self.roots.t)?,
+            t_key: flat(&self.roots.t_key)?,
             cos: self.rope.as_ref().map_or(vec![], |r| r.cos.clone()),
             sin: self.rope.as_ref().map_or(vec![], |r| r.sin.clone()),
             layer0: jobs.layer0,
+            splits: self.splits.unwrap_or(1),
+            column: jobs.column.as_ref().map(ColumnJob::column),
         };
         st.check()?;
         let (d, l) = (&st.dims, st.layer);
@@ -275,7 +332,7 @@ impl Batch {
         // R1 and R0: the roots are named, and the message length and the offsets of the leaves the
         // PoC reads are this crate's
         let (r1, r0) = st.flats();
-        for (tree, bytes, tokens, named) in [("R1", r1, st.tokens, &self.roots.r1), ("R0", r0, st.ctx, &self.roots.r0)] {
+        for (tree, bytes, ids, tokens, named) in [("R1", r1, st.ids(), st.tokens, &self.roots.r1), ("R0", r0, st.ctx, st.ctx, &self.roots.r0)] {
             let Some(bytes) = bytes else { continue };
             let theirs = self.layout.flat.get(tree).ok_or_else(|| Error::Statement(format!("the statement reads {tree}, the batch has no layout of it")))?;
             if named.is_none() || theirs.bytes != bytes {
@@ -285,9 +342,9 @@ impl Batch {
                 let parts: Vec<&str> = group.split('/').collect();
                 let ours = match parts.as_slice() {
                     ["tokens"] => Some(4 * leaf),
-                    ["hidden"] => Some(d.flat_hidden(tokens) + 2 * d.hidden * leaf),
+                    ["hidden"] => Some(d.flat_hidden(ids) + 2 * d.hidden * leaf),
                     [kind @ ("k" | "v"), layer, g] => match (layer.parse::<usize>(), g.parse::<usize>()) {
-                        (Ok(layer), Ok(g)) => Some(d.flat_kv_offset(tokens, layer, *kind == "v", *leaf, g)),
+                        (Ok(layer), Ok(g)) => Some(d.flat_kv_offset_of(ids, tokens, layer, *kind == "v", *leaf, g)),
                         _ => None,
                     },
                     _ => None,
@@ -296,6 +353,19 @@ impl Batch {
                     return Err(Error::Statement(format!("leaf {leaf} of {tree}:{group} is at byte {ours:?}, in the PoC's layout at {offset}")));
                 }
             }
+        }
+        // T: R1's token section, its leaves the token ids
+        if let Some(bytes) = st.token_flat() {
+            let theirs = self.layout.flat.get("T").ok_or_else(|| Error::Statement("the statement reads T, the batch has no layout of it".into()))?;
+            if self.roots.t.is_none() || theirs.bytes != bytes {
+                return Err(Error::Statement(format!("T has {bytes} bytes, in the PoC's layout {}; root named: {}", theirs.bytes, self.roots.t.is_some())));
+            }
+            if let Some((group, leaf, offset)) = theirs.leaves.iter().find(|(g, leaf, offset)| g != "tokens" || 4 * leaf != *offset) {
+                return Err(Error::Statement(format!("leaf {leaf} of T:{group} is at byte {offset} in the PoC's layout, not a token id's")));
+            }
+        }
+        if st.op != Op::Tokens && (self.roots.r2.is_none() || self.roots.r2_key.is_none()) {
+            return Err(Error::Statement("the batch names no R2 root".into()));
         }
         Ok(st)
     }
@@ -311,7 +381,8 @@ pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpen
     let (r1, r0) = st.flats();
     let mut r1 = r1.map(|n| Flat { key: [0; 8], msg: Message::new(n) });
     let mut r0 = r0.map(|n| Flat { key: [0; 8], msg: Message::new(n) });
-    let mut r2_top = Message::new(32 * st.r2_groups());
+    let mut t = st.token_flat().map(|n| Flat { key: [0; 8], msg: Message::new(n) });
+    let mut r2_top = Message::new(32 * st.r2_groups().max(1));        // Tokens: no R2, none read
     let mut w: Option<Weights> = weights.map(|(_, (n, _))| Weights {
         key: [0; 8],
         rows: BTreeMap::new(),
@@ -328,8 +399,13 @@ pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpen
         }
         let top = || o.top.as_ref().ok_or_else(|| at("no chunk of the tensor digests".into()));
         match (o.tree.as_str(), weights, w.as_mut()) {
-            ("R1" | "R0", _, _) => {
-                let flat = if o.tree == "R1" { r1.as_mut() } else { r0.as_mut() }.ok_or_else(|| at("the statement does not read it".into()))?;
+            ("R1" | "R0" | "T", _, _) => {
+                let flat = match o.tree.as_str() {
+                    "R1" => r1.as_mut(),
+                    "R0" => r0.as_mut(),
+                    _ => t.as_mut(),
+                }
+                .ok_or_else(|| at("the statement does not read it".into()))?;
                 for c in &o.chunks {
                     c.add_to(&mut flat.msg).map_err(at)?;
                 }
@@ -380,12 +456,13 @@ pub fn opened<'a>(st: &Statement, openings: impl IntoIterator<Item = &'a PocOpen
         w.key = key("W")?;
         w.rows.extend(rows.iter().map(|(&n, bytes)| (n, Message::whole(bytes))));
     }
-    for (tree, flat) in [("R1", r1.as_mut()), ("R0", r0.as_mut())] {
+    for (tree, flat) in [("R1", r1.as_mut()), ("R0", r0.as_mut()), ("T", t.as_mut())] {
         if let Some(flat) = flat {
             flat.key = key(tree)?;
         }
     }
-    Ok(Opened { r2_key: key("R2")?, r2, r2_top, w, r1, r0 })
+    let r2_key = if st.op == Op::Tokens { [0; 8] } else { key("R2")? };
+    Ok(Opened { r2_key, r2, r2_top, w, r1, r0, t })
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {

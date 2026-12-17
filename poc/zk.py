@@ -9,7 +9,21 @@ value rows in R1 and, for cached positions, R0 (in R2 without them in round one:
 layers: ("embed",), the lookup at a private row of embed.w (zk/src/embed.rs), ("final_norm",) and
 ("lm_head", n); they take the layer whose elements they follow (0 for embed, the last for the others).  And
 the elements of the layer-0 spot checks (poc/layer0.py), whose token's "R2" is the check's own commitment.
-No element keeps the placeholder (poc/placeholder.py), the plaintext reference of the relations.
+No element of a prefill token keeps the placeholder (poc/placeholder.py), the plaintext reference of the
+relations.
+
+A column of a generated batch (poc/decode_column.py) is proven as a token is, with what its batch's shape
+gives (`Column.zk_column`, the job's "column": the forward's rows, R1's token ids, whether the LM head
+runs, FlashAttention's split-KV schedule) and the GEMMs' split-K ("splits" of a batch, from the measured
+table).  In a decode step with split-KV, ("fa2_state" | "fa2_soft" | "fa2_value", l, head, i) are on
+128-key tiles within their split, ("fa2_end" | "fa2_lse", l, head, s) are one operation that writes both of
+split s's outputs (o and its log-sum-exp; its batch holds the split once, and its witness opens both:
+`extra_outputs`), and ("fa2_weights", l, head) and ("fa2_combine", l, head) are the combine's two.  Where
+the LM head runs, ("argmax",) proves that round one's next token id (position i + 1 of R1's token ids) is the
+first index of the maximum of the column's logits (zk/src/argmax.rs; the last layer's, one per batch).  RMSNorm
+and QK-norm over fewer than 16 tensor rows (the forward's rows, times the heads for QK-norm: a decode step of a
+small batch) take PyTorch's tree for that many rows (zk/src/rmsnorm_tree.rs), which poc-zk derives from the
+column's rows.  No element of a decode column keeps the placeholder either (`uncovered`).
 
 A *batch* is one statement: covered elements of one operation in one layer of one token (and, for
 FlashAttention's per-head tensors, one head), in challenge order, at most CAPS[operation] of them (an
@@ -49,19 +63,37 @@ from . import config
 CAPS = {"rms": 1, "gate": 32, "up": 32, "down": 8, "silu": 64, "mul": 64, "res": 64,
         "rms1": 1, "q": 32, "k": 32, "v": 32, "o": 16, "qnorm": 1, "knorm": 1, "res1": 64, "score": 64,
         "qrope": 64, "krope": 64, "state": 32, "soft": 48, "norm": 16, "value": 8,
-        "embed": 1, "final_norm": 1, "lm_head": 28}
+        "embed": 1, "final_norm": 1, "lm_head": 28,
+        "end": 8, "weights": 32, "combine": 4, "argmax": 1, "tokens": 1}
 
 # The most a bundle holds, as zk/src/job.rs has it (`BUNDLE`): compressions of its openings, batches.
 BUNDLE = {"rows": 4096, "parts": 32}
+
+
+def uncovered(tok, spec):
+    """Why an element has no circuit, or None.  Such an element would keep the placeholder, and the verdict counts
+    it apart (`by_system`).  Every element of a prefill token and of a decode column has one: the next token's
+    argmax (zk/src/argmax.rs) and RMSNorm or QK-norm over fewer than 16 rows (zk/src/rmsnorm_tree.rs) too."""
+    return None
 
 
 def operation(tok, spec):
     """(operation, layer) of a covered element, or (operation, layer, head) if the operation is on one
     head's tensors; else None.  Elements with the same one share batches."""
     k, last = spec[0], tok.d.layers - 1
+    if uncovered(tok, spec):
+        return None
+    if k in ("fa2_end", "fa2_lse"):                              # a split-KV column's: one statement, both outputs
+        return "end", spec[1], spec[2]
+    if k == "fa2_weights":
+        return "weights", spec[1]
+    if k == "fa2_combine":
+        return "combine", spec[1]
     if k == "embed":
         return "embed", 0
-    if k in ("final_norm", "lm_head"):
+    if k == "tokens":                                          # the binding of the ids to the client's T (poc/tokens.py)
+        return "tokens", 0
+    if k in ("final_norm", "lm_head", "argmax"):                # the next token: the last layer's, as the LM head
         return k, last
     if k == "gemm" and spec[2] == "v":                        # the key and value rows: R1's (R0's), or R2's
         return "v", spec[1]
@@ -111,8 +143,22 @@ def groups(tok, specs, caps=None):
 
 
 def _index(spec):
-    """The element's index within its operation (none for a row: RMSNorm, the embedding lookup, the final norm)."""
-    return None if spec[0] in ("rms", "embed", "final_norm") else spec[-1]
+    """The element's index within its operation (none for a row: RMSNorm, the embedding lookup, the final norm; and
+    for the next token)."""
+    return None if spec[0] in ("rms", "embed", "final_norm", "argmax", "tokens") else spec[-1]
+
+
+def _elements(specs):
+    """The elements of a batch's specs, each once: a split's end and its log-sum-exp are one element."""
+    return list(dict.fromkeys(e for e in map(_index, specs) if e is not None))
+
+
+def extra_outputs(tok, spec):
+    """Outputs the element's statement writes besides its own (tok.output): a split's end writes its o and its
+    log-sum-exp together (zk/src/splitkv.rs, SplitEndAir), so the witness of either opens both."""
+    if spec[0] not in ("fa2_end", "fa2_lse"):
+        return []
+    return [tok.output(("fa2_lse" if spec[0] == "fa2_end" else "fa2_end",) + tuple(spec[1:]))]
 
 
 def _dims(tok):
@@ -122,8 +168,10 @@ def _dims(tok):
 
 
 def _proofs(run, tok):
-    """The directory of the token's proofs: of its layer-0 spot check, or of its challenged elements."""
-    return os.path.abspath(os.path.join(run, "proofs", f"zk_layer0_{tok.t}" if tok.layer0 else f"zk_{tok.t}"))
+    """The directory of the token's proofs: of its layer-0 spot check, or of its challenged elements (a decode
+    column's: zk_<sequence>_<position>)."""
+    name = getattr(tok, "proof_name", None) or (f"zk_layer0_{tok.t}" if tok.layer0 else f"zk_{tok.t}")
+    return os.path.abspath(os.path.join(run, "proofs", name))
 
 
 def _batch(tok, op, layer, specs, roots, proof):
@@ -131,21 +179,25 @@ def _batch(tok, op, layer, specs, roots, proof):
     (poc-zk checks it against its own)."""
     index, flat = {"R2": {}, "W": {}}, {}
     for s in specs:
-        out = tok.output(s)
-        for tree, group, start, count in tok.inputs(s) + [(out[0], out[1], out[2], 1)]:
+        outs = [(o[0], o[1], o[2], 1) for o in [tok.output(s)] + extra_outputs(tok, s)]
+        for tree, group, start, count in tok.inputs(s) + outs:
             if tree in index:
                 index[tree][group] = tok.layouts[tree].index[group]
             else:                                             # R1, R0: one message; where its leaves are
                 f = flat.setdefault(tree, {"bytes": tok.layouts[tree].size, "leaves": []})
                 f["leaves"] += [[group, i, tok.layouts[tree].leaf(group, i)[0]] for i in range(start, start + count)]
-    used = ("W", "Wkey", "R2", "R2key") + tuple(k for t in flat for k in (t, t + "key"))
+    used = tuple(k for k in ("W", "Wkey", "R2", "R2key") if k in roots) + tuple(k for t in flat for k in (t, t + "key"))
     tables = {"cos": [int(x) for x in tok.cos], "sin": [int(x) for x in tok.sin]} if op in ("qrope", "krope") else None
-    return {"layer": layer, "op": op, "head": specs[0][2] if op in ("score", "state", "soft", "value") else None, "rope": tables,
-            "elements": [e for e in map(_index, specs) if e is not None],
-            "roots": {k: roots[k] for k in used},
-            "layout": {"r2_groups": len(tok.layouts["R2"].names), "w_groups": len(tok.layouts["W"].names), "index": index,
-                       "flat": flat},
-            "proof": proof}
+    job = {"layer": layer, "op": op, "head": specs[0][2] if op in ("score", "state", "soft", "value", "end") else None, "rope": tables,
+           "elements": _elements(specs),
+           "roots": {k: roots[k] for k in used},
+           "layout": {"r2_groups": len(tok.layouts["R2"].names), "w_groups": len(tok.layouts["W"].names), "index": index,
+                      "flat": flat},
+           "proof": proof}
+    splits = getattr(tok, "splits", {}).get(op, 1)               # a decode column's GEMM: cuBLAS's split-K, by the table
+    if splits > 1:
+        job["splits"] = splits
+    return job
 
 
 def _chunk(c):
@@ -168,8 +220,11 @@ def _run(cmd, tok, batches, where, bundle=None):
     path = os.path.join(where, f"{cmd}.json")
     with open(path, "w") as f:
         scale = int(np.float32(tok.c).view(np.uint32))                                      # the softmax's c, an FP32 pattern
-        json.dump({"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "layer0": tok.layer0, "scale": scale,
-                   "bundle": {**BUNDLE, **(bundle or {})}, "batches": batches}, f)
+        job = {"dims": _dims(tok), "tokens": tok.M, "token": tok.t, "ctx": tok.ctx, "layer0": tok.layer0, "scale": scale,
+               "bundle": {**BUNDLE, **(bundle or {})}, "batches": batches}
+        if hasattr(tok, "zk_column"):                                                     # a decode column
+            job["column"] = tok.zk_column()
+        json.dump(job, f)
     p = subprocess.run([config.ZK, cmd, path, "--workers", str(config.ZK_WORKERS)], stdout=subprocess.PIPE, text=True)
     if p.returncode:
         raise RuntimeError(f"poc-zk {cmd} exited with {p.returncode}")
@@ -194,10 +249,14 @@ def prove_token(run, cfg, tok, proofs, cmd="prove"):
         try:
             jobs = []
             for i, (op, layer, specs) in enumerate(batches):
-                elements = []
+                elements, seen = [], set()
                 for s in specs:
+                    if _index(s) in seen:                       # the same element (a split's end and its lse)
+                        continue
+                    seen.add(_index(s))
                     w = by_spec[s][1]["witness"]
-                    elements.append({"element": _index(s), "openings": [_opening(o) for o in w["inputs"] + [w["output"]]]})
+                    openings = w["inputs"] + [w["output"]] + w.get("extra", [])
+                    elements.append({"element": _index(s), "openings": [_opening(o) for o in openings]})
                 with open(os.path.join(tmp, f"{i}.json"), "w") as f:
                     json.dump({"elements": elements}, f)
                 jobs.append({**_batch(tok, op, layer, specs, by_spec[specs[0]][0]["roots"], os.path.join(out_dir, f"{i}.bin")),
@@ -250,7 +309,7 @@ def verify_token(run, cfg, tok, specs, roots, proofs):
         # proved; the layout is that of all its challenged elements
         job = _batch(tok, op, layer, batch, roots, os.path.join(_proofs(run, tok), f"{i}.bin"))
         job["challenge"] = job["elements"]
-        job["elements"] = [e for e in map(_index, proven) if e is not None]
+        job["elements"] = _elements(proven)
         job["absent"] = not proven
         jobs.append(job)
         members.append(proven)
