@@ -43,9 +43,14 @@ batched forward for decode only. `research/vllm_overhead/` estimates round one i
 prefills in chunks of up to 16,384 tokens per forward alongside up to 256 concurrent requests: from
 vLLM's measured times and the hash kernels' measured speed, round one would take 0.4–0.5% of a whole
 batch's time for Qwen3-4B, 0.1% for Qwen3-32B on one GPU and 0.12–0.15% on two. The estimate counts
-GPU time only, about 30 µs per launch, and no integration is built. On HF, round one also costs about
-0.9 ms of CPU time per 500-token prefill beyond its kernels; vLLM prefills 512 tokens of Qwen3-4B in
-13 ms, so an integration that paid that time on the critical path would add about 7% there.
+GPU time only, about 30 µs per launch. On HF, round one also costs about 0.9 ms of CPU time per 500-token
+prefill beyond its kernels; vLLM prefills 512 tokens of Qwen3-4B in 13 ms, so an integration that paid
+that time on the critical path would add about 7% there. A separate vLLM worker that commits every
+token's keys, values and hidden output at each step measured it in serving: Qwen3-32B FP8 on one
+H100 NVL, chunked prefill at 8,192 tokens per step, 64 and 48 concurrent requests. Committing the tokens
+it computed took 0.21% of prefill's serving time and 0.42–0.46% of decode's, its CPU work included
+(0.25 ms per prefill step, 0.07 ms per decode step); [`research/vllm_overhead/`](../research/vllm_overhead/README.md#measured-inside-a-vllm-worker)
+has the figures.
 
 Until these measurements the `benchmark` phase and decode's timing ran the serving path with CUDA
 events around every hash launch inside the timed rounds. The events cost 0.2 ms at 500 tokens and

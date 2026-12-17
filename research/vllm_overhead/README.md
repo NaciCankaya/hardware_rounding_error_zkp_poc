@@ -68,6 +68,35 @@ most of it. This was not tried.
 **Skipped batches.** Their keys and values don't fit in vLLM's cache at once. Qwen3-32B on one GPU has room for
 76,624 positions next to its 65.5 GB of weights. On two GPUs it has room for 422,960.
 
+## Measured inside a vLLM worker
+
+A separate vLLM serving worker, not part of this repository, commits every token while it serves: per token, keyed
+BLAKE3 over its FP8 keys and values (128 KiB for Qwen3-32B) and its hidden output, written as the token's record,
+then one hash over all records (12 MiB) per step. Its runs on 17 December 2026 used one H100 NVL at 400 W, Qwen3-32B FP8 with an FP8 cache, vLLM
+`0.28.1rc1.dev472+gd9105ea80`, chunked prefill at 8,192 tokens per step, 64 requests in prefill and 48 in decode, two
+runs each. CUDA events around the commitment calls, read after the worker's own stream synchronization, give their
+GPU time; a host timer gives the CPU work that chains each step's commitment. `measured/` keeps only these timing
+fields and each run's setup; `in_engine.py` computes the shares below.
+
+| Share of serving time | Prefill (60 steps, 488,159 tokens) | Decode (2,811 steps, 50,801 tokens) |
+|---|---|---|
+| Records of the tokens computed, GPU | 0.175–0.176% | 0.124–0.127% |
+| Hash over all records each step, GPU | 0.006% | 0.136–0.138% |
+| CPU chain per step | 0.025–0.027% | 0.155–0.200% |
+| **Computed tokens, all of the above** | **0.21%** | **0.42–0.46%** |
+| Records of imported tokens, GPU | 0.221–0.222% (561,152 tokens) | 0.109–0.111% (638,976 tokens) |
+
+The imported tokens' keys and values arrive from another worker and are committed on arrival; round one here has
+no such tokens. The hash over all records each step is that worker's design: round one has one tree per request,
+finished when the request's forward ends. Prefill's share for the computed tokens, 0.18% on the GPU, lands in the
+estimate's range for Qwen3-32B on one GPU (0.14–0.20% of prefill); decode's records, 0.12–0.13%, are above the
+estimate's 0.06–0.09% of a decode step. The CPU work stays at 0.25 ms per prefill step of 8,192 tokens and 0.07 ms
+per decode step, against about 1 ms per 500-token prefill in the PoC's HuggingFace path.
+
+These are the time spent in the calls over the serving time, not a run without commitment against one with it;
+leaving the calls out could change scheduling. The worker also answered its own protocol's checks, four per second,
+and that time is in the serving time.
+
 ## What the estimate assumes
 
 - **The hash kernels run in line on the serving GPU and add no CPU work**, as they would inside vLLM's CUDA graphs.
