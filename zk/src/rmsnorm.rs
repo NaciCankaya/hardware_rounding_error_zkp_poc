@@ -452,3 +452,181 @@ pub fn trace_from<F: Field>(x: &[u16], w: &[u16], foreign: Option<u32>) -> Resul
     }
     Ok(RmsNormWitness { trace: RowMajorMatrix::new(values, NUM_COLS), y, sumsq: own })
 }
+
+#[cfg(test)]
+mod tests {
+    //! A witness per constraint that holds every other one (`faults.rs`).
+    //!
+    //! One constraint of `eval_row` has none: the square's `nan_a` = 0. The square's operands
+    //! are both x_j (the two constraints before it), and `fp32::eval_mul` refuses two NaN
+    //! operands (`nan_a · nan_b` = 0), so a NaN x_j breaks the gadget whatever this constraint
+    //! says. It states the scope; removing it admits no other witness.
+
+    use std::collections::BTreeSet;
+
+    use p3_field::PrimeField64;
+
+    use super::*;
+    use crate::faults::breaks;
+    use crate::stark::Val;
+
+    /// H = 256: two rows per chain, so that a chain row links to the next.
+    const H: usize = 256;
+
+    fn bf16(v: f32) -> u16 {
+        (v.to_bits() >> 16) as u16
+    }
+
+    /// x_j from -4 to 4 in steps of 1/64, w_j from 0.5 up.
+    fn inputs() -> (Vec<u16>, Vec<u16>) {
+        let x = (0..H).map(|j| bf16((j as f32 - 128.0) / 64.0)).collect();
+        let w = (0..H).map(|j| bf16(0.5 + j as f32 / 512.0)).collect();
+        (x, w)
+    }
+
+    /// What a prover puts in the gadgets instead of what the constraints tie them to; `None`:
+    /// the honest operand for what the gadgets before it give. Element j's chain row, unless
+    /// named otherwise.
+    #[derive(Clone, Copy, Default)]
+    struct Lie {
+        /// The square's operands (BF16 patterns, widened) instead of x_j.
+        square: Option<(usize, Option<u16>, Option<u16>)>,
+        /// The add's first operand: instead of +0 on a chain's first row, else of the row
+        /// before's result.
+        add_a: Option<(usize, u32)>,
+        /// The add's second operand instead of the square.
+        add_b: Option<(usize, u32)>,
+        /// The operands of x_j · r.
+        scale: Option<(usize, Option<u32>, Option<u32>)>,
+        /// The tail: the factor of the mean, v's operands, MUFU.RSQ's argument, and the r every
+        /// row holds.
+        mean: Option<u32>,
+        var: Option<u32>,
+        eps: Option<u32>,
+        rsq_in: Option<u32>,
+        r: Option<u32>,
+        /// Another r on rows 0 ..= k.
+        r_before: Option<(usize, u32)>,
+        /// The operands of nb_j · w_j (FP32 patterns).
+        weight: Option<(usize, Option<u32>, Option<u32>)>,
+    }
+
+    /// `trace_from` with the lie, every gadget on the results of those before it; w may hold a
+    /// NaN.
+    fn forge(x: &[u16], w: &[u16], lie: Lie) -> RowMajorMatrix<Val> {
+        let at = |o: Option<(usize, Option<u32>, Option<u32>)>, j: Option<usize>| o.filter(|o| Some(o.0) == j).map_or((None, None), |o| (o.1, o.2));
+        let roles = roles(H);
+        let mut values = Val::zero_vec(height(H) * NUM_COLS);
+        let mut rows: Vec<&mut RmsNormCols<Val>> = values.chunks_mut(NUM_COLS).map(view_mut).collect();
+
+        let mut wires = vec![0u32; NUM_CHAINS + NUM_COMBINES];
+        let mut acc = 0;
+        for (role, row) in roles.iter().zip(rows.iter_mut()) {
+            if let Some(j) = role.element {
+                let wide = u32::from(x[j]) << 16;
+                let (sa, sb) = lie.square.filter(|s| s.0 == j).map_or((None, None), |s| (s.1, s.2));
+                let widen = |p: Option<u16>| p.map_or(wide, |p| u32::from(p) << 16);
+                let square = fp32::fill_mul(&mut row.square, widen(sa), widen(sb)).unwrap();
+                let a = lie.add_a.filter(|l| l.0 == j).map_or(if role.start { 0 } else { acc }, |l| l.1);
+                let b = lie.add_b.filter(|l| l.0 == j).map_or(square, |l| l.1);
+                acc = fp32::fill_add(&mut row.add, a, b).unwrap();
+                wires[role.wire_out] = acc;
+            } else if role.combine {
+                wires[role.wire_out] = fp32::fill_add(&mut row.add, wires[role.wire_lhs], wires[role.wire_rhs]).unwrap();
+            }
+        }
+
+        let tail = roles.len() - 1;
+        let var = fp32::fill_mul(&mut rows[tail].scale, wires[roles[tail].wire_lhs], lie.mean.unwrap_or(mean_factor(H))).unwrap();
+        let v = fp32::fill_add(&mut rows[tail].add, lie.var.unwrap_or(var), lie.eps.unwrap_or(EPS)).unwrap();
+        let (rsq, segment) = mufu::fill(&mut rows[tail].rsq, lie.rsq_in.unwrap_or(v)).unwrap();
+        rows[segment].rom_count = Val::ONE;
+        let r = lie.r.unwrap_or(rsq);
+
+        for (t, row) in rows.iter_mut().enumerate() {
+            let role = roles.get(t).copied().unwrap_or_default();
+            let (xj, wj) = role.element.map_or((0, 0), |j| (x[j], w[j]));
+            let r = lie.r_before.filter(|l| t <= l.0).map_or(r, |l| l.1);
+            row.r = Val::from_u32(r);
+            decode::fill_parts(&mut row.x, xj);
+            decode::fill_parts(&mut row.w, wj);
+            if role.element.is_none() {
+                fp32::fill_mul(&mut row.square, 0, 0).unwrap();
+                if !role.combine && !role.tail {
+                    fp32::fill_add(&mut row.add, 0, 0).unwrap();
+                }
+            }
+            if !role.tail {
+                mufu::fill(&mut row.rsq, IDLE_RSQ).unwrap();
+            }
+            let scaled = if role.tail {
+                var
+            } else {
+                let (ma, mb) = at(lie.scale, role.element);
+                fp32::fill_mul(&mut row.scale, ma.unwrap_or(u32::from(xj) << 16), mb.unwrap_or(r)).unwrap()
+            };
+            let cast = epilogue::fill(&mut row.cast, scaled);
+            let (wa, wb) = at(lie.weight, role.element);
+            let weighted = fp32::fill_mul(&mut row.weight, wa.unwrap_or(u32::from(cast) << 16), wb.unwrap_or(u32::from(wj) << 16)).unwrap();
+            epilogue::fill(&mut row.cast_out, weighted);
+        }
+        RowMajorMatrix::new(values, NUM_COLS)
+    }
+
+    /// The row of element j.
+    fn row_of(j: usize) -> usize {
+        roles(H).iter().position(|r| r.element == Some(j)).unwrap()
+    }
+
+    #[test]
+    fn every_constraint_is_needed() {
+        let air = HiddenRmsNormAir::new(H).unwrap();
+        let (x, w) = inputs();
+        let honest = trace::<Val>(&x, &w).unwrap().trace;
+        assert!(breaks(&air, &honest).nothing());
+        // the honest lie is the honest trace
+        assert_eq!(forge(&x, &w, Lie::default()), honest);
+        let r = view::<Val, RmsNormCols<Val>>(&honest.values[..NUM_COLS]).r.as_canonical_u64() as u32;
+        let tail = roles(H).len() - 1;
+        let one = 1f32.to_bits();
+
+        let mut hit = BTreeSet::new();
+        let mut cheat = |w: &[u16], row: usize, lie: Lie| {
+            let t = forge(&x, w, lie);
+            assert_ne!(t, honest);
+            hit.insert(breaks(&air, &t).one_constraint(row));
+        };
+        // element 200 (x = 1.125, a chain's last row) and 60 (x = -1.0625, a chain's first,
+        // linked to element 188)
+        let (j, first, second) = (200, 60, 188);
+        // the square of another x_j, in either operand
+        cheat(&w, row_of(j), Lie { square: Some((j, Some(x[j] + 1), None)), ..Lie::default() });
+        cheat(&w, row_of(j), Lie { square: Some((j, None, Some(x[j] + 1))), ..Lie::default() });
+        // the chain adds another value than the square; starts from 1.0, not +0; continues from
+        // 1.0, not from the row before (broken on that row)
+        cheat(&w, row_of(j), Lie { add_b: Some((j, one)), ..Lie::default() });
+        cheat(&w, row_of(first), Lie { add_a: Some((first, one)), ..Lie::default() });
+        cheat(&w, row_of(first), Lie { add_a: Some((second, one)), ..Lie::default() });
+        // x_j · r of another x_j, and of another r
+        cheat(&w, row_of(j), Lie { scale: Some((j, Some(u32::from(x[j] + 1) << 16), None)), ..Lie::default() });
+        cheat(&w, row_of(j), Lie { scale: Some((j, None, Some(r + 1))), ..Lie::default() });
+        // the tail: another mean factor; v of another var, or of another eps; MUFU.RSQ of
+        // another v; another r than its result
+        cheat(&w, tail, Lie { mean: Some(mean_factor(H) + 1), ..Lie::default() });
+        cheat(&w, tail, Lie { var: Some(one), ..Lie::default() });
+        cheat(&w, tail, Lie { eps: Some(EPS + 1), ..Lie::default() });
+        cheat(&w, tail, Lie { rsq_in: Some(one), ..Lie::default() });
+        cheat(&w, tail, Lie { r: Some(one), ..Lie::default() });
+        // r changes between rows 7 and 8 (broken on row 7)
+        cheat(&w, 7, Lie { r_before: Some((7, one)), ..Lie::default() });
+        // nb_j · w_j of another nb_j, of another w_j; a NaN w_j
+        cheat(&w, row_of(j), Lie { weight: Some((j, Some(3f32.to_bits()), None)), ..Lie::default() });
+        cheat(&w, row_of(j), Lie { weight: Some((j, None, Some(u32::from(w[j] + 1) << 16))), ..Lie::default() });
+        let mut nan = w.clone();
+        nan[j] = 0x7FC1;
+        cheat(&nan, row_of(j), Lie::default());
+
+        // 16 of the row's 17 constraints, each broken alone (the square's nan_a: above)
+        assert_eq!(hit.len(), 16, "{hit:?}");
+    }
+}
